@@ -13,7 +13,13 @@ the speed is the owner's report). The serve's home moved with the swap: through 
 second card (RTX 5060 Ti) ran the user's serve and was never benchmarked on; since 08:53 the
 user's serve (the same UD-Q4_K_XL pack, ctx 204800, this repo's 07:01 engine binary) runs on
 the 4080 SUPER itself and the 5060 Ti is idle - from now on the main card's own serve is the
-confounder to account for in every series.
+confounder to account for in every series. **2026-11-29: the RAM was replaced** - the box now reads
+"192 GiB host (188 GiB)" in the owner's words, at **4000 MT/s** (the fresh kit, installed for the
+Q5_K_XL acceptance run; see the Q5_K_XL section below), and the serve's home moved again the same
+day: at 13:11 the owner put the NVFP4 serve back on the 5060 Ti (port 8080, new PIDs) and the
+4080 SUPER is idle - the Q5_K_XL acceptance ran on the 4080 SUPER in between and the Q5 serve is
+no longer up. The 5600 MT/s rows above stand as historical (the 08:47 swap row was taken on the
+old kit, which has since been replaced); do not cross-quote the Q5 rows against them.
 
 ## The harness
 
@@ -80,6 +86,65 @@ tok/s, prefill 4068** - the swap row is under the RAM verdict below. A 32-token 
 `generate` at the same commit: 27.6-27.8 tok/s decode,
 37.9-39.1 tok/s prefill, TTFT ~17 s - the short run carries the cold expert windows, the long
 runs reach the steady state; both are comparisons against themselves, not against the hand run.
+
+## Q5_K_XL on the fresh 188 GiB DDR5 host (2026-11-29, the owner's acceptance run)
+
+The UD-Q5_K_XL acceptance run on the 4080 SUPER, the owner's own method (the manual-reference shape:
+a "Привет" warm-up turn, the long Russian moon story, default sampling, rate over a **long**
+generation; then the long-prompt prefill), on the worktree sm_89 build (`--gpu 0 --kv int8
+--max-context 204800`, ctx 204800, grammar on, shipped default complement - 93.05 GiB page-locked,
+2249 pre-filled VRAM slots, `prompt chunk auto: 19200 tokens`). Hand figures, verbatim:
+
+> "Qwen3.8 Flash Next UD-Q5_K_XL 4080 Super DDR5 192GB (188 Gi) @ 4000 MT/s / Decode prose 45.8t/s /
+> Prefill agentic 3200 t/s"
+
+The engine-log receipts (`/home/ilfarpro/.cache/basalt/204066cc0553b993/engine.log`, over two
+sessions at 12:15:56 and 12:31:32; the worktree profile, `engine 0.5.7`; 93.05 GiB resident RAM,
+0 blob reads from the file at every step, 0 SSD traffic):
+
+| window | line (shortened) | tokens |
+|---|---|---|
+| 12:18:14 | `prompt 10260 tokens = 0 reused + 10260 read in 6370 ms (1610.7 tok/s), 71 generated in 2096 ms (33.9 tok/s)` | warm-up |
+| 12:25:06 | `prompt 10374 tokens = 10330 reused + 44 read in 657 ms (66.9 tok/s), 17755 generated in 387947 ms (45.8 tok/s)` | **the 45.8 figure exactly** - 6.5-minute generation, drafts 8214/11917, hit 58.9%, suffix drafts 57/121 |
+| 12:30:25 | `prompt 92357 tokens = 9418 reused + 69120 of 82939 read in 21839 ms (3165.0 tok/s), 0 generated` | the 91k prefill, cancelled mid-flight (a double-issued request - 12:30:03 was `prompt 91967 tokens = 9418 reused + 0 of 82549 read in 294 ms`, cancelled immediately) |
+| 12:43:02 | `prompt 10340 tokens = 0 reused + 10340 read in 6308 ms (1639.2 tok/s), 27851 generated in 636574 ms (43.8 tok/s)` | second window: 10.6-minute generation, drafts 10765/16317, hit 59.0% |
+| 12:53:01 | `prompt 91967 tokens = 9418 reused + 82549 read in 26306 ms (3138.0 tok/s), 3084 generated in 75867 ms (40.7 tok/s)` | the 91k prefill re-run - 3165.0 / 3138.0, both the owner's "3200" |
+
+Flags, honestly:
+
+- **Memory speed is recorded two ways across this file.** The machine section says the box ran at
+  5600 MT/s since 2026-11-26 08:53 (the 08:47 swap row: decode 67, prefill 4068). The owner's Q5
+  figures label the fresh kit **4000 MT/s** - the RAM upgrade this run unblocked replaced the old
+  kit (94 -> 192 GB), not the other way around. The 08:47 row stands as history; the Q5 row must
+  not be cross-quoted against it. (`dmidecode` needs root; the owner's label is the record.)
+- **Hand figures, not the clean series.** 45.8 tok/s decode prose / ~3165 tok/s prefill are the
+  owner's hand numbers, not a basalt-bench series or the A/B harness - no Q5_K_XL series or arm
+  has been run. The 12:43:02 window reads 43.8 tok/s (longer run: 27851 tokens, 10.6 min) - the
+  spread is recorded; the 45.8 is the better-measured run of the two and is the owner's number.
+- **The "Prefill agentic" label is the owner's own.** The engine line behind it is the ~92k-token
+  request (9418 reused + 69k-82k read, ~5 chunks of 19200). The receipts are 3165.0 and 3138.0
+  tok/s; the owner's 3200 is the rounded figure. A second attempt (12:53:01) also generated 3084
+  tokens at 40.7 tok/s after the prefill.
+- A third, older untimestamped session in the same log (top of file, `RTX 5060 Ti`, main-repo
+  profile `/home/ilfarpro/basalt/data/profiles/qwen4exp-48x512.prof`: `prompt 9995 tokens = 9951
+  reused + 44 read in 658 ms (66.8 tok/s), 19787 generated in 466466 ms (42.4 tok/s)`, prefill
+  `prompt 91310 tokens = 9084 reused + 82226 read in 40298 ms (2040.5 tok/s)`) ran the same pack
+  on the 5060 Ti with the main repo build - that is not the acceptance run and must not be quoted
+  as one. Mentioned only so the log's head does not contradict the two 4080 SUPER sessions.
+- The smoke (21.12 tok/s over a three-token prompt with `--resident-budget-gib 40`, 16 tokens decoded) must never be quoted as the acceptance;
+  this row is the acceptance.
+
+Sanity: decode 45.8 sits below the Q4_K_XL clean row (61.4 prose at 4000) and below the 5600 swap
+row (67). The pack is larger: ~98.4 GB (91.5 GiB) of experts with ~3.8-4.2 MiB blobs against the Q4 pack's
+~2.9 MB average, PLE 54.4 GB vs 28.8 GB. Directionally consistent with the RAM verdict (decode is
+RAM-bound: the pack reads more bytes per generated token); accept rates do not explain it -
+Q5 accepts 8214/11917 = 68.9% (12:25:06) vs the clean row's 68.0% (prose), near the same
+difficulty, so the decode gap is bytes moved, not acceptance. Prefill 3165 sits below the same-era
+clean row (3758 at 4000) - the same direction, bigger blobs. The Q5 expert-cache hit rate (58.9%
+this request) is not a like-for-like comparator - the clean row does not record it - and is not
+compared across packs (different slot counts: 2249 vs 3040).
+Neither direction is a regression to investigate against the smoke; both belong to the
+"bigger pack, same 4000 MT/s" regime.
 
 ## What the SM-count gates actually hold on this card (2026-11-26, at 93045a4b)
 

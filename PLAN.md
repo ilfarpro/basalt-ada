@@ -8,7 +8,9 @@ One model, one main card: a UD pack of Qwen3.8-Flash-Next (48 layers x 512 exper
 on a 4080-class Ada card (4080 SUPER) at a stock driver. The pack classes are the UD-Q4_K_XL
 (accepted and measured, see the Done note below) and **UD-Q5_K_XL, added to the scope by the owner on
 2026-11-29** (the readiness audit found no missing code; a full smoke passed 2026-11-29 on the 4080
-SUPER - see the active tasks below; the acceptance numbers are pending the owner's RAM upgrade). The no-slower-than-Strata bar is dropped by the owner (2026-11-26): the owner's own
+SUPER, and the owner ran the acceptance the same day on the fresh 188 GiB DDR5 host - see the active
+tasks below: decode prose 45.8 tok/s / prefill agentic 3200 tok/s, hand figures, recorded in
+docs/ada-optimizations.md). The no-slower-than-Strata bar is dropped by the owner (2026-11-26): the owner's own
 runs, recorded under Benchmarks in docs/ada-optimizations.md, are the acceptance. The other models
 (inkling2, hy4flash, deepseek41, qwen35) and the NVFP4 packs stay out until this ships. A probe build
 (`-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`, worktree with the arch gate opened) is the
@@ -42,9 +44,9 @@ dropped by the owner on 2026-11-26 (pinned complements do not coexist in this RA
 
 The readiness audit (2026-11-29) found no missing code - every path the pack needs already runs in this
 tree. The first smoke passed 2026-11-29 (EXIT 0, 16 tokens decoded with layer 2's Q6_K/Q8_0 pair, PLE
-Q8_0, MTP 11/11 drafts) under the current 94 GiB RAM's --resident-budget-gib 40 form - the shipped
-default of ~64 GiB complement still needs the owner's RAM upgrade before the acceptance run. Do not
-start the serve; the bench below is the bar. The pack: `/mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q5_K_XL.basalt` - architecture qwen4exp, 48 layers,
+Q8_0, MTP 11/11 drafts) under the 94 GiB RAM's --resident-budget-gib 40 form, and the owner ran the
+acceptance the same day after the RAM upgrade (fresh 192 GB / 188 GiB kit) - see the Benchmark item
+below for the recorded numbers. Do not start the serve; the bench below is the bar. The pack: `/mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q5_K_XL.basalt` - architecture qwen4exp, 48 layers,
 512 experts top-10, 640 shared/non-shared FFN, hidden 2560, context 262144, general.file_type 17,
 quantization_version 2; experts v5: 47 layers gate/up Q5_K (13) + down Q8_0 (8), blob 3,993,600 B;
 layer 2 gate/up Q6_K (14) + down Q8_0 (8), blob 4,428,800 B (98,369,536,000 B total); PLE Q8_0
@@ -58,8 +60,9 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
       the pair the Q4_K_XL pack never exercised); read the per-layer log line in `qfn_run.cpp` for
       the decode path and any Q6_K exception.
       Done 2026-11-29, EXIT 0 (`.probe/smoke-q5k-xl.log`), with `--resident-budget-gib 40` as the
-      user chose it (94 GiB RAM cannot hold the shipped ~64 GiB complement beside the live 5060 Ti
-      serve; the default form is not re-run yet): all three per-layer groups print
+      user chose it (94 GiB RAM could not hold the shipped complement beside the live 5060 Ti
+      serve; the default form was then re-run by the owner on the fresh 188 GiB kit - see the
+      Benchmark item): all three per-layer groups print
       `decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot` (log lines 3-5) -
       layer 2 included; 16 tokens in 757.7 ms (21.12 tok/s) with spec/MTP 5 rounds of 8, drafts
       accepted 11 of 11 (1.000), 3.20 tokens/round; prefill 2 tokens in 1063.0 ms (1.88 tok/s,
@@ -87,17 +90,27 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
       layout.cpp Q6_K-with-no-MMQ `exit(1)` did not fire - layer 2's Q6_K MMQ instance is built;
       no non-MMQ fallback note appears anywhere in the log. (The smoke log does not enumerate the
       instance ids; the per-group line is the confirmation.)
-- [ ] Benchmark: owner-style acceptance (warm-up turn, long story, rates over a long generation; 800
+- [x] Benchmark: owner-style acceptance (warm-up turn, long story, rates over a long generation; 800
       tokens is too short to see the ceiling) + a long-prompt prefill; record the Q5_K_XL rows in
       docs/ada-optimizations.md.
-      Not run yet: the default 64 GiB complement must fit (needs the RAM upgrade), and the owner's
-      bar is a long-generation rate - never the smoke's 3-token decode.
+      Done 2026-11-29, the owner's run on the fresh 188 GiB DDR5 host (worktree sm_89 build,
+      `--gpu 0 --kv int8 --max-context 204800`, ctx 204800, grammar on, shipped default complement -
+      93.05 GiB page-locked, 2249 pre-filled VRAM slots, 0 SSD reads): hand figures verbatim,
+      "Decode prose 45.8t/s" (12:25:06: 17755 generated in 387947 ms, drafts 8214/11917, hit 58.9% -
+      the owner's exact figure; a second window at 12:43:02 read 43.8 tok/s over 27851 tokens) and
+      "Prefill agentic 3200 t/s" (engine receipts 3165.0 tok/s 12:30:25 / 3138.0 tok/s 12:53:01 - the
+      owner rounded up). See docs/ada-optimizations.md - hand figures, not a clean series; no
+      basalt-bench run or A/B arm has been done on Q5_K_XL. The default complement is the shipped
+      default, not a 40 GiB smoke cap; the smoke's 21.12 tok/s over 3 tokens is never quoted as the
+      acceptance.
 - [ ] Implement whatever the smoke or bench exposes (layer-2 Q6_K/Q8_0 pair, the PLE footprint, the MTP
       path, MMQ fallbacks) - on the bar above (designed for Ada, bitwise where applicable), not a shortcut.
       Nothing broken by the smoke; the `mid_chain: not covered` warning (80 SMs need 16, 101376 B
       optin smem) is pre-existing, unrelated to Q5_K_XL.
-- [ ] After the first measured run: update the scope line here (and any docs row) with the Q5_K_XL result.
-      Pending: the first measured run with the shipped default complement (after the RAM upgrade).
+- [x] After the first measured run: update the scope line here (and any docs row) with the Q5_K_XL result.
+      Done 2026-11-29 with the acceptance above: the scope line and the Q5_K_XL row in
+      docs/ada-optimizations.md both carry the recorded 45.8 tok/s / ~3165 tok/s figures (and the
+      flags: hand figures, the 4000-vs-5600 MT/s discrepancy, the second window's lower read).
 
 ## Later Ada work (out of the scope above)
 
