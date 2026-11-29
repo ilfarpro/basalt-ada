@@ -7,8 +7,8 @@ The current plan of scheduled work. Read it before picking up a task; update it 
 One model, one main card: a UD pack of Qwen3.8-Flash-Next (48 layers x 512 experts) running end to end
 on a 4080-class Ada card (4080 SUPER) at a stock driver. The pack classes are the UD-Q4_K_XL
 (accepted and measured, see the Done note below) and **UD-Q5_K_XL, added to the scope by the owner on
-2026-11-29** (the readiness audit found no missing code but nothing run on the pack - see the active
-tasks below). The no-slower-than-Strata bar is dropped by the owner (2026-11-26): the owner's own
+2026-11-29** (the readiness audit found no missing code; a full smoke passed 2026-11-29 on the 4080
+SUPER - see the active tasks below; the acceptance numbers are pending the owner's RAM upgrade). The no-slower-than-Strata bar is dropped by the owner (2026-11-26): the owner's own
 runs, recorded under Benchmarks in docs/ada-optimizations.md, are the acceptance. The other models
 (inkling2, hy4flash, deepseek41, qwen35) and the NVFP4 packs stay out until this ships. A probe build
 (`-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`, worktree with the arch gate opened) is the
@@ -41,8 +41,10 @@ dropped by the owner on 2026-11-26 (pinned complements do not coexist in this RA
 ## Q5_K_XL on Ada - active tasks
 
 The readiness audit (2026-11-29) found no missing code - every path the pack needs already runs in this
-tree - but nothing has been run on the pack. Do not start the serve; the smoke and bench below are the
-bar. The pack: `/mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q5_K_XL.basalt` - architecture qwen4exp, 48 layers,
+tree. The first smoke passed 2026-11-29 (EXIT 0, 16 tokens decoded with layer 2's Q6_K/Q8_0 pair, PLE
+Q8_0, MTP 11/11 drafts) under the current 94 GiB RAM's --resident-budget-gib 40 form - the shipped
+default of ~64 GiB complement still needs the owner's RAM upgrade before the acceptance run. Do not
+start the serve; the bench below is the bar. The pack: `/mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q5_K_XL.basalt` - architecture qwen4exp, 48 layers,
 512 experts top-10, 640 shared/non-shared FFN, hidden 2560, context 262144, general.file_type 17,
 quantization_version 2; experts v5: 47 layers gate/up Q5_K (13) + down Q8_0 (8), blob 3,993,600 B;
 layer 2 gate/up Q6_K (14) + down Q8_0 (8), blob 4,428,800 B (98,369,536,000 B total); PLE Q8_0
@@ -50,25 +52,52 @@ layer 2 gate/up Q6_K (14) + down Q8_0 (8), blob 4,428,800 B (98,369,536,000 B to
 tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_0 experts
 707,788,800 B); vision mmproj 907,543,008 B (copied from the source pack).
 
-- [ ] Smoke on the 4080 SUPER: worktree sm_89 build, `CUDA_VISIBLE_DEVICES=0`,
-      `basalt generate --model /mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q5_K_XL.basalt --tokens "1,2,3"` -
+- [x] Smoke on the 4080 SUPER: worktree sm_89 build, `CUDA_VISIBLE_DEVICES=0`,
+      `basalt --model /mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q5_K_XL.basalt --tokens "1,2,3"` -
       decode through the 47 Q5_K/Q8_0 layers (every layer but 2) and layer 2 (Q6_K/Q8_0, pair (14,8) -
       the pair the Q4_K_XL pack never exercised); read the per-layer log line in `qfn_run.cpp` for
       the decode path and any Q6_K exception.
-- [ ] PLE: confirm Q8_0 [160, 320001536] loads through `ngram.cpp`'s `PleFormat::Q8_0` path (not the
+      Done 2026-11-29, EXIT 0 (`.probe/smoke-q5k-xl.log`), with `--resident-budget-gib 40` as the
+      user chose it (94 GiB RAM cannot hold the shipped ~64 GiB complement beside the live 5060 Ti
+      serve; the default form is not re-run yet): all three per-layer groups print
+      `decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot` (log lines 3-5) -
+      layer 2 included; 16 tokens in 757.7 ms (21.12 tok/s) with spec/MTP 5 rounds of 8, drafts
+      accepted 11 of 11 (1.000), 3.20 tokens/round; prefill 2 tokens in 1063.0 ms (1.88 tok/s,
+      time-to-first-token 11.4 s); no Q6_K exception, no PLE exception, no MMQ fallback in the log.
+      40.00 GiB page-locked complement + 2415 VRAM slots; 42.6 GiB / 47% of the experts still read from
+      the SSD - a smoke, not the acceptance run.
+- [x] PLE: confirm Q8_0 [160, 320001536] loads through `ngram.cpp`'s `PleFormat::Q8_0` path (not the
       IQ4_NL/Q5_0/BF16 paths the old pack saw) and that the 54.4 GB footprint with the shipped
       profile's mmap defaults fits the 16 GiB card - no resident-VRAM waste.
-- [ ] MTP: a full turn with spec/MTP on (default spec 8) - mtp/dense + index byte-identical to Q4_K_XL,
+      Done 2026-11-29 (same run): `PLE on, table 320001536 rows` (line 15), prefill `PLE 0.5 ms`
+      (line 260), `PleFormat::Q8_0` recognized at ngram.cpp:190 (the IQ4_NL/Q5_0/BF16 paths are
+      elsewhere); no PLE-VRAM line in the log - the table is mmap'd from the pack, so the 16 GiB card
+      carries nothing extra. The 40 GiB budget applies to the expert complement, not to PLE.
+- [x] MTP: a full turn with spec/MTP on (default spec 8) - mtp/dense + index byte-identical to Q4_K_XL,
       mtp/experts q2_0 verbatim; confirm the draft_vocab maps and the hc8/head path run.
-- [ ] MMQ prefill: confirm `mmq::fits(13, 1280)` and `mmq::fits(14, 1280)` (gate/up rows = 2*n_ff) and
+      Done 2026-11-29 (same run): `mtp: draft layer loaded, 773 MiB of VRAM (experts 675, dense 73)`
+      (line 19); draft head over 106811 tokens, 512 context rows, 40525 base + 65774 added tiers
+      (lines 256-258); hc8 8-bit copies, 659 MiB of copies, 194 hyper-connection matrices (line 12);
+      speculation 5 rounds of 8, drafts accepted 11 of 11 (1.000) (line 270); `mtp 1.105 ms/round
+      drafting (4 rounds), MTP prompt 12.9 ms, 805 MiB of VRAM` (line 281).
+- [x] MMQ prefill: confirm `mmq::fits(13, 1280)` and `mmq::fits(14, 1280)` (gate/up rows = 2*n_ff) and
       `mmq::fits(8, 2560)` (down rows) for both Q5_K and Q6_K layers - which MMQ instances are built,
       and any fallback to the non-MMQ path is a finding.
+      Done 2026-11-29 (same run): every layer group prints `prefill MMQ` (log lines 3-5), and the
+      layout.cpp Q6_K-with-no-MMQ `exit(1)` did not fire - layer 2's Q6_K MMQ instance is built;
+      no non-MMQ fallback note appears anywhere in the log. (The smoke log does not enumerate the
+      instance ids; the per-group line is the confirmation.)
 - [ ] Benchmark: owner-style acceptance (warm-up turn, long story, rates over a long generation; 800
       tokens is too short to see the ceiling) + a long-prompt prefill; record the Q5_K_XL rows in
       docs/ada-optimizations.md.
+      Not run yet: the default 64 GiB complement must fit (needs the RAM upgrade), and the owner's
+      bar is a long-generation rate - never the smoke's 3-token decode.
 - [ ] Implement whatever the smoke or bench exposes (layer-2 Q6_K/Q8_0 pair, the PLE footprint, the MTP
       path, MMQ fallbacks) - on the bar above (designed for Ada, bitwise where applicable), not a shortcut.
+      Nothing broken by the smoke; the `mid_chain: not covered` warning (80 SMs need 16, 101376 B
+      optin smem) is pre-existing, unrelated to Q5_K_XL.
 - [ ] After the first measured run: update the scope line here (and any docs row) with the Q5_K_XL result.
+      Pending: the first measured run with the shipped default complement (after the RAM upgrade).
 
 ## Later Ada work (out of the scope above)
 
