@@ -92,16 +92,15 @@ cmake --build build -j
 You might need to create venv first, if your linux distribution doesn't allow to install packages with pip. 
 ```sh
 python3 -m venv .venv
+```
 
+Activate venv
+```sh
 source .venv/bin/activate
 ```
 Then install dependecies
 ```sh
 pip install -r requirements.txt
-```
-Activate venv
-```sh
-source .venv/bin/activate
 ```
 
 ### 5. Download a model
