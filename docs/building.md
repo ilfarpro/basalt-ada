@@ -34,6 +34,7 @@ compiled at all: its C++ and CUDA sources, its kernels and its tests are skipped
 | Qwen3.8-Flash-Next | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
 | Qwen3.8-27B | `qwen35` |
+| Qwen3.8-35B-A3B | `qwen35moe` |
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
