@@ -7,12 +7,14 @@ The current plan of scheduled work. Read it before picking up a task; update it 
 One model, one main card: a UD pack of Qwen3.8-Flash-Next (48 layers x 512 experts) running end to end
 on a 4080-class Ada card (4080 SUPER) at a stock driver. The pack classes are the UD-Q4_K_XL
 (accepted and measured, see the Done note below) and **UD-Q5_K_XL, added to the scope by the owner on
-2026-11-29** (the readiness audit found no missing code; a full smoke passed 2026-11-29 on the 4080
-SUPER, and the owner ran the acceptance the same day on the fresh 188 GiB DDR5 host - see the active
-tasks below: decode prose 45.8 tok/s / prefill agentic 3200 tok/s, hand figures, recorded in
-docs/ada-optimizations.md). The no-slower-than-Strata bar is dropped by the owner (2026-11-26): the owner's own
-runs, recorded under Benchmarks in docs/ada-optimizations.md, are the acceptance. The other models
-(inkling2, hy4flash, deepseek41, qwen35) and the NVFP4 packs stay out until this ships. A probe build
+2026-11-29 and shipped the same day** (the readiness audit found no missing code; a full smoke passed
+2026-11-29 on the 4080 SUPER, and the owner ran the acceptance the same day on the fresh 188 GiB DDR5
+host - see the pack's Done section below: decode prose 45.8 tok/s / prefill agentic 3200 tok/s, hand
+figures, recorded in docs/ada-optimizations.md). The no-slower-than-Strata bar is dropped by the owner
+(2026-11-26): the owner's own runs, recorded under Benchmarks in docs/ada-optimizations.md, are the
+acceptance. The other models
+(inkling2, hy4flash, deepseek41, qwen35) stay out until this ships. The NVFP4 packs are out of scope -
+the owner dropped the NVFP4-on-Ada task on 2026-11-29. A probe build
 (`-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`, worktree with the arch gate opened) is the
 inventory the work below builds against - the Q5_K_XL tasks assume it.
 
@@ -40,7 +42,11 @@ DDR5-5600 host, +21.8% / +9.1%); the two-card (4080 SUPER + 5060 Ti) build passe
 with decode 67 -> 93 tok/s (+38.8%) on `--gpu 0,1 --gpu-mode peer`. The Basalt-vs-Strata face-off was
 dropped by the owner on 2026-11-26 (pinned complements do not coexist in this RAM) - not to be restaged.
 
-## Q5_K_XL on Ada - active tasks
+## Q5_K_XL on Ada - Done - shipped 2026-11-29
+
+**Shipped.** Every task below is checked; the pack runs end to end on the 4080 SUPER at the owner's
+acceptance figures (decode prose 45.8 tok/s, prefill agentic ~3200 tok/s, recorded in
+docs/ada-optimizations.md). Nothing here is on the queue.
 
 The readiness audit (2026-11-29) found no missing code - every path the pack needs already runs in this
 tree. The first smoke passed 2026-11-29 (EXIT 0, 16 tokens decoded with layer 2's Q6_K/Q8_0 pair, PLE
@@ -103,9 +109,10 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
       basalt-bench run or A/B arm has been done on Q5_K_XL. The default complement is the shipped
       default, not a 40 GiB smoke cap; the smoke's 21.12 tok/s over 3 tokens is never quoted as the
       acceptance.
-- [ ] Implement whatever the smoke or bench exposes (layer-2 Q6_K/Q8_0 pair, the PLE footprint, the MTP
+- [x] Implement whatever the smoke or bench exposes (layer-2 Q6_K/Q8_0 pair, the PLE footprint, the MTP
       path, MMQ fallbacks) - on the bar above (designed for Ada, bitwise where applicable), not a shortcut.
-      Nothing broken by the smoke; the `mid_chain: not covered` warning (80 SMs need 16, 101376 B
+      Done 2026-11-29: closed empty - nothing was exposed, the smoke and the bench broke nothing to
+      implement; the `mid_chain: not covered` warning (80 SMs need 16, 101376 B
       optin smem) is pre-existing, unrelated to Q5_K_XL.
 - [x] After the first measured run: update the scope line here (and any docs row) with the Q5_K_XL result.
       Done 2026-11-29 with the acceptance above: the scope line and the Q5_K_XL row in
@@ -114,10 +121,6 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
 
 ## Later Ada work (out of the scope above)
 
-- [ ] NVFP4 experts on Ada: decode through the `narrow_bf16` path (done), prefill through an Ada
-      design that replaces the `kind::mxf4nvf4` paths - FP8 tensor cores (Ada's full-rate path;
-      a numerics move, the quality gate decides) or BF16 to FP32 - not an FP4 emulation; each
-      measured before it replaces anything.
 - [ ] Ada main card for the other models: inkling2's `attn.cu` calls `this_cluster()` (its
       `attn_chain`-style redesign), hy4flash's tests need `dense_ops`/`mhc` cubins; their other
       files compile clean for sm_89 already.
