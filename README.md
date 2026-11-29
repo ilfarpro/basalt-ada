@@ -1,12 +1,19 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-> **Basalt Ada is a fork of [Basalt](https://github.com/jesdga95/basalt) by [jesdga95](https://github.com/jesdga95). This fork extends hardware support backwards: from Blackwell to Ada Lovelace. Fork is new, only Qwen 3.8 Flash Next UD-Q4_K_XL is implemented and tested. Treat it like project in early Alpha stage. You'll probably encounter errors and problems. Please consider opening issues and PRs to contribute. They are much appreciated!**
+> **Basalt Ada is a fork of [Basalt](https://github.com/jesdga95/basalt) by [jesdga95](https://github.com/jesdga95). This fork extends hardware support backwards: from Blackwell to Ada Lovelace. Fork is new, only Qwen 3.8 Flash Next UD-Q4_K_XL and UD-Q5_K_XL are implemented and tested. Treat it like project in early Alpha stage. You'll probably encounter errors and problems. Please consider opening issues and PRs to contribute. They are much appreciated!**
 
 *Original Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Hy4-flash** and **Inkling 2 Mini**. It runs
 only on an NVIDIA Blackwell (sm_120) GPU on Linux and Windows x64, and on the DGX Spark (GB10, Arm64), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.*
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+
+## Supported models and quants
+
+| Model | Quant | Ada Lovelace | Ada with Ada peer | Ada with Blackwell peer |
+|-------|-------|--------------|-------------------|-------------------------|
+| Qwen3.8 Flash Next | [UD-**Q4**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q4_K_XL.basalt) | ✅ | implemented, untested | ✅ |
+| Qwen3.8 Flash Next | [UD-**Q5**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q5_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 
 ## Performance
 
