@@ -947,6 +947,10 @@ int main(int argc, char** argv) {
                                    h_words + 32, h_words + 48, d_seen);
                 if (late) {   // the peer's rows land, then the pool's word
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    // Write each word once in order: glibc memcpy can issue overlapping 64-byte vector stores
+                    // that overwrite the tag word the combine kernel already restored for that line. Non-temporal
+                    // for the same reason on a GeForce: a plain store leaves the line dirty in the CPU's caches and
+                    // its write-back lands after that restore (`copy_f32_nt`'s note) - which writes each word once too.
                     for (int i = 0; i < n; ++i)
                         if (kind[i] == 2) basalt::platform::copy_f32_nt(h_peer + (size_t) i * H, peer.data() + (size_t) i * H, H);
                     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -956,21 +960,25 @@ int main(int argc, char** argv) {
                 }
                 ck(cudaStreamSynchronize(s0), "combine, own wait");
                 const auto c4 = down(d_bo4, (size_t) T * H);
-                size_t nd4 = 0;
-                for (size_t i = 0; i < a.size(); ++i) nd4 += std::memcmp(&a[i], &c4[i], 4) != 0;
+                size_t out_diff = 0, tag_diff = 0;
+                for (size_t i = 0; i < a.size(); ++i) out_diff += std::memcmp(&a[i], &c4[i], 4) != 0;
                 unsigned seen = 0;
                 ck(cudaMemcpy(&seen, d_seen, 4, cudaMemcpyDeviceToHost), "seen");
-                nd4 += seen != 6u;
+                const size_t seen_diff = seen != 6u;
                 for (int i = 0; i < n; ++i) {
                     if (kind[i] != 2) continue;
                     float* r = h_peer + (size_t) i * H;
                     for (int c = 0; c < (int) H; ++c) {
                         uint32_t u;
                         std::memcpy(&u, r + c, 4);
-                        nd4 += u != tagw;
+                        tag_diff += u != tagw;
                     }
                     basalt::platform::copy_f32_nt(r, peer.data() + (size_t) i * H, H);   // for the cases below
                 }
+                const size_t nd4 = out_diff + seen_diff + tag_diff;
+                if (nd4)
+                    std::printf("    detail: out=%zu seen=%u (want 6) tags_not_restored=%zu\n",
+                                out_diff, seen, tag_diff);
                 std::snprintf(what, sizeof what, "combine, own wait%s T=%d", late ? " (landing late)" : "", T);
                 report(what, l, nd4, a.size());
                 if (bench && !late) {   // one launch at a time: each puts back the tag words the next would wait on
