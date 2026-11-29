@@ -59,7 +59,7 @@ Prebuilt Linux (x64 and Arm64) and Windows archives are attached to each [releas
 
 ### 1. Clone repo
 ```sh
-git clone https://github.com/ilfarpro/basalt-ada && cd basalt
+git clone https://github.com/ilfarpro/basalt-ada && cd basalt-ada
 ```
 ### 2. Choose your build type:
 - Ada (sm_89) main card:
