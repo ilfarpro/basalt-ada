@@ -13,7 +13,7 @@ host - see the pack's Done section below: decode prose 45.8 tok/s / prefill agen
 figures, recorded in docs/ada-optimizations.md). The no-slower-than-Strata bar is dropped by the owner
 (2026-11-26): the owner's own runs, recorded under Benchmarks in docs/ada-optimizations.md, are the
 acceptance. The other models
-(inkling2, hy4flash, deepseek41, qwen35) stay out until this ships. The NVFP4 packs are out of scope -
+(inkling2, hy4flash, deepseek41, qwen35) are held out. The NVFP4 packs are out of scope -
 the owner dropped the NVFP4-on-Ada task on 2026-11-29. A probe build
 (`-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`, worktree with the arch gate opened) is the
 inventory the work below builds against - the Q5_K_XL tasks assume it.
