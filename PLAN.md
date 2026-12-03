@@ -121,16 +121,32 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
 
 ## Catch-up with upstream
 
-`main` merges upstream's `main`: two models more (`ernie55`, `gemma4`), the quality suite in place
-of the wikitext perplexity gate, `docs/architecture` and `docs/ci` from the docs restructure, and
-the stateless-comment rule in CONTRIBUTING. Nothing Ada-specific moved upstream, so the merge's
-conflicts were the fork's own three: the card-following `BASALT_MODELS` default against upstream
-making the option required, the shared `pf_l2` read-ahead where inkling2 still has it (the experts'
-finish moved to `kernels/experts.cu`, which has none), and the README's shape.
+`sync-upstream-2026-12-03` merges upstream's `main` again (700 commits, to v0.6.2): two models more
+(Qwen3.6-35B-A3B through the qwen35 MoE line, GLM-5.3-Flash), upstream's own peer work - the
+`q80p_vhead` sm_89 cubin under `PEER_ADA`, the clamped prompt-split SwiGLU and integer NVFP4 expert
+rows on a peer, the peer's 767-row NVFP4 chunk cap - the `BASALT_NVTX` build option, and the
+Windows-on-Arm (RTX Spark) laptops CI does not build. Ten files conflicted, each resolved to keep
+both intents: the fork's README shape and both peer flags beside upstream's model list and NVTX
+option; the peer kernel list gains `deepseek41/prefill_ffn.cu` and `hy4flash`'s `ops.cu` next to
+upstream's `q80_vhead` rule; `gdn_window.cu` takes upstream's `single_in_place` write-back and
+`kDecBatchRows` caps inside the fork's sm_89 state-commit guard; `qfn_run.cpp` keeps the fork's
+NVFP4 refusal and upstream's EXL3 peer/split refusal; `ops.cu` keeps the fork's `pf_l2` read-ahead
+(upstream's sm_90-only prefetch would drop it on Ada); the GPU-select tests keep the fork's
+portable cards with upstream's wider split cap. Two sm_89-gate fixes ride in the merge, gaps a
+Blackwell-only CI cannot see: `moe_tile.cu` needs the `hc_fused.cu` `--diag-suppress=177` (its tile
+kernels are TMA, sm_90 and up, so the `NoFinish` stub is dead code under `--Werror all-warnings`),
+and `moe_fp4.cu`'s new `fp4::run_batch` had no `BASALT_CUDA_CC < 120` stub - every other entry has
+one, and the link fails on any non-Blackwell build without it. Verified by the sm_89 build, the
+sm_89 build with `-DPEER_BLACKWELL=ON`, a cc-120 `-DPEER_ADA=ON` configure, and the `cpu` suite at
+115/116 - the one failure is the hybrid-CPU item below, not the sync's.
 
 - [ ] Re-run the GPU gates on a card: the `ctest` GPU suite, the cross-capability pair's bitwise
       gates (`dec_moe_parity`, `peer_share_parity`, `window_gemm_two_gpu`) and a live serve start.
-      The merge was checked by compiles and the `cpu` tests only - no card on the build machine.
+      The merge was checked by compiles and the `cpu` tests only - no card gates were run.
+- [ ] Lift the fork's cross-capability peer-share decline (the prompt split, the verify head's
+      split `q80p_vhead`, the GDN mixer split) once a Blackwell-main + Ada-peer pair is measured:
+      upstream ships the sm_89 `q80p_vhead` cubin for exactly that pair, so the decline is a
+      measurement gate now, not a missing kernel.
 - [ ] Re-measure the Ada series before the README's numbers and `docs/ada-optimizations.md`'s last
       rows are quoted again: upstream moved the KV pool, the expert tier and the prompt path, and
       the Ada numbers ride on all three.

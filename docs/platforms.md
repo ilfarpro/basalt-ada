@@ -1,12 +1,14 @@
 # Platforms
 
-Linux x64 and Windows x64 with an NVIDIA Blackwell (sm_120) or Ada Lovelace (sm_89) GPU, and Linux Arm64 with the integrated Blackwell GPU (sm_121) of the DGX
-Spark, described in [arm64](arm64.md). Linux x64 is where the engine is tested and benchmarked. CI builds all three and runs the
-CPU tests on each. The GPU tests and the quality suite need a card.
+Linux x64 and Windows x64 with an NVIDIA Blackwell (sm_120) or Ada Lovelace (sm_89) GPU, and Arm64 with the integrated Blackwell
+GPU (sm_121): Linux on the DGX Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is
+where the engine is tested and benchmarked. CI builds all but Windows on Arm and runs the CPU tests on each. The GPU tests and the
+quality suite need a card.
 
 The main card is sm_120 (Blackwell) or sm_89 (Ada Lovelace). In the multi-GPU tier a second card of the other discrete capability
-can be a Flash-Next peer that holds and computes experts for the main card: sm_89 (Ada) beside a Blackwell main card when built
-with `-DPEER_ADA=ON`, or sm_120 (Blackwell) beside an Ada main card when built with `-DPEER_BLACKWELL=ON` (`gpu-mode peer`,
+can be a peer that holds and computes experts for the main card: sm_89 (Ada) beside a Blackwell main card, for Flash-Next,
+GLM-5.3-Flash, DeepSeek and Hy4-flash, when built with `-DPEER_ADA=ON`, or sm_120 (Blackwell) beside an Ada main card, for
+Flash-Next alone, when built with `-DPEER_BLACKWELL=ON` (`gpu-mode peer`,
 [GPUs](configuration/gpus.md#a-peer-card-of-the-other-capability)). No other NVIDIA architecture runs any path.
 
 | | Linux | Windows | Linux Arm64 |
@@ -27,6 +29,11 @@ They hold no CUDA libraries and no Python environment. Needs:
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
 - The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
+- glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
+  Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
+  `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
+  container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
+  which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
 - Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
 
 ```sh
