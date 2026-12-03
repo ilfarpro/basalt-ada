@@ -141,9 +141,14 @@ one, and the link fails on any non-Blackwell build without it. Verified by the s
 sm_89 build with `-DPEER_BLACKWELL=ON`, a cc-120 `-DPEER_ADA=ON` configure, and the `cpu` suite at
 115/116 - the one failure is the hybrid-CPU item below, not the sync's.
 
-- [ ] Re-run the GPU gates on a card: the `ctest` GPU suite, the cross-capability pair's bitwise
-      gates (`dec_moe_parity`, `peer_share_parity`, `window_gemm_two_gpu`) and a live serve start.
-      The merge was checked by compiles and the `cpu` tests only - no card gates were run.
+- [ ] Re-run the GPU gates on a free card. The suite ran on the 4080 SUPER with the owner's serve
+      holding ~15.6 GB on both cards: `batch_graph_memory_test` (passed on a rerun),
+      `prompt_split_state_test` and `native_grouped_parity` failed on out-of-memory under serve
+      alone, and `moe_ffn_parity` failed in the tile section - those kernels are TMA and ask past
+      Ada's 99 KB of shared memory, an sm_90-and-up path the card had not gated since the tile
+      section arrived in the 11-29 catch-up; a cc-89 build now skips the section with a printed
+      reason. Re-run the suite with the VRAM free, then the cross-capability pair's bitwise gates
+      (`dec_moe_parity`, `peer_share_parity`, `window_gemm_two_gpu`) and a live serve start.
 - [ ] Lift the fork's cross-capability peer-share decline (the prompt split, the verify head's
       split `q80p_vhead`, the GDN mixer split) once a Blackwell-main + Ada-peer pair is measured:
       upstream ships the sm_89 `q80p_vhead` cubin for exactly that pair, so the decline is a

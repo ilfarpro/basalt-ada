@@ -6,6 +6,7 @@
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows (both tile shapes).
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -285,8 +286,11 @@ int main() {
     fails += variants_bad != 0;
 
     // ---- the tensor-core forms (W4A16, FP32 accumulation): against double precision, and a pair's rows the same at any width
-    std::printf("tile gate_up and down (f16 activations, tensor cores):\n");
-    {
+    // The tile kernels fill an SM's shared memory to Blackwell's measure (the launch opts past Ada's 99 KB) and their
+    // bodies are TMA and wgmma under __CUDA_ARCH__ >= 900: an Ada build compiles them to no-ops whose launches fault.
+    // The section runs where the kernels do; the skip prints, so a green run says why the tile lines are missing.
+    if constexpr (basalt::core::kCudaCC >= 90) {
+        std::printf("tile gate_up and down (f16 activations, tensor cores):\n");
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
         unsigned long long* dtb = up(tb);
@@ -417,6 +421,9 @@ int main() {
         }
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);
         cudaFree(tdst); cudaFree(ttok);
+    } else {
+        std::printf("tile gate_up and down: the tile kernels are sm_90 and newer - a cc-%d build skips the section\n",
+                    basalt::core::kCudaCC);
     }
 
     // ---- microbench: microseconds a call and the weight bytes the pairs read a second
