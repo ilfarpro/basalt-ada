@@ -142,18 +142,24 @@ sm_89 build with `-DPEER_BLACKWELL=ON`, a cc-120 `-DPEER_ADA=ON` configure, and 
 115/116 - the one failure is the hybrid-CPU item below, not the sync's.
 
 - [x] Re-run the GPU suite on a free card (done): the suite's only failure is now
-      `native_grouped_parity`. Its error line reads `Q8_0 /IQ4_XS CUDA error in sync: unspecified
-      launch failure`, but that pair passed - stdout and stderr interleave, the faulting launch is
-      in the NEXT configuration, `Q8_0` gate/up with `Q2_0` down at 512 x 256, the sweep's last
-      gate format, third down format. Every kernel of its first (v1) pass completed dozens of
-      times earlier in the same run, so only `compute-sanitizer` will name the trapping one. The
-      merge touched none of the files, and the pair is in the sweep since the test's first version,
-      so this is latent since 11-29, not the merge's. Everything the first (under-serve) run lost
-      came back clean with the VRAM free, and `moe_ffn_parity` passes with its tile section now
-      skipped-with-reason on cc-89 builds.
-- [ ] Name the `native_grouped_parity` trap: `CUDA_LAUNCH_BLOCKING=1` then `compute-sanitizer
-      --tool memcheck` runs of the test on a free card, then fix it upstream-shape or gate the
-      pair as its own commit.
+      `native_grouped_parity`, and `CUDA_LAUNCH_BLOCKING=1` named it: the library's own
+      `check` printed `native_expert_grouped/down: unspecified launch failure` and exited
+      - at the test's LAST phase, the first `check_invariant(40, 2304, 1152)`; the
+      message looked like it sat inside the `Q8_0 /IQ4_XS` pair only because the pair
+      lines are pipe-buffered stdout and the 4 KB flush boundary fell mid-line, with
+      everything after the error already written before it. `grouped_impl` dispatched
+      NVFP4/MXFP8 gate/up and down at 2304 x 1152 to the persistent stream grids with no
+      arch check, and `expert_stream_stage` (nvfp4_grouped_mma.cuh) streams its tiles on
+      mbarriers and bulk copies, sm_90 and up, and is a `__trap()` below that. The
+      loader keeps NVFP4 experts off an Ada build (qfn_run's CC gate), so the test was
+      the only way to reach it, and the merge touched none of these files: latent since
+      the wave landed 11-29, not the sync's. Everything the first (under-serve) run lost
+      came back clean with the VRAM free, and `moe_ffn_parity` passes with its tile
+      section now skipped-with-reason on cc-89 builds.
+- [x] Gate the grouped stream stages on `kCudaCC >= 90` (`kStreamUsable` in
+      `grouped_impl`): a cc-89 build takes the per-tile kernels there, v1's own bits, so
+      the test's whole sweep including the `check_invariant` shapes runs - pending a
+      green `native_grouped_parity` and GPU-suite re-run on a free card.
 - [ ] The cross-capability pair's bitwise gates (`dec_moe_parity`, `peer_share_parity`,
       `window_gemm_two_gpu`) and a live serve start.
 - [ ] Lift the fork's cross-capability peer-share decline (the prompt split, the verify head's

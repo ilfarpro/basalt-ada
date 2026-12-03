@@ -13,6 +13,7 @@
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 
 #include <cuda_fp16.h>
@@ -3305,7 +3306,10 @@ namespace {
 // SM (each holds the whole register file), down two. CT 1 (chunks of 8, half the activation registers), for calls of
 // fewer than kStreamWide entries: gate/up two blocks an SM as well. An entry's arithmetic is the same in both. NVFP4
 // gate/up runs CT 2 from kStreamWide entries (the per-tile kernels are as fast below, with the same bits); NVFP4 down and
-// MXFP8 at every row count (their bits are these kernels').
+// MXFP8 at every row count (their bits are these kernels'). The stages stream their tiles with mbarriers and bulk copies,
+// so they stand only on sm_90 and newer: expert_stream_stage's __trap() below that. An older build takes the per-tile
+// kernels here, the v1 ones with the same bits (the loader never brings NVFP4 experts to an Ada build anyway).
+constexpr bool kStreamUsable = basalt::core::kCudaCC >= 90;
 constexpr int64_t kStreamWide = 160;
 template<int TY, int CT>
 __global__ void __launch_bounds__(256, CT == 1 ? 2 : 1) native_gu_stream_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -3705,10 +3709,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
-    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
-               L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && kStreamUsable && L.gu_type == 40 && cap_entries >= kStreamWide &&
+               cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-    } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && kStreamUsable && L.gu_type == 46 && cap_groups <= kNvMaxGroups &&
+               L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
@@ -3762,9 +3767,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
+    if (!v1 && !g_old_kernels && kStreamUsable && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 &&
+        L.n_embd % 32 == 0) {
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
-    } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && kStreamUsable && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 &&
+               L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
