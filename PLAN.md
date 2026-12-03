@@ -141,14 +141,21 @@ one, and the link fails on any non-Blackwell build without it. Verified by the s
 sm_89 build with `-DPEER_BLACKWELL=ON`, a cc-120 `-DPEER_ADA=ON` configure, and the `cpu` suite at
 115/116 - the one failure is the hybrid-CPU item below, not the sync's.
 
-- [ ] Re-run the GPU gates on a free card. The suite ran on the 4080 SUPER with the owner's serve
-      holding ~15.6 GB on both cards: `batch_graph_memory_test` (passed on a rerun),
-      `prompt_split_state_test` and `native_grouped_parity` failed on out-of-memory under serve
-      alone, and `moe_ffn_parity` failed in the tile section - those kernels are TMA and ask past
-      Ada's 99 KB of shared memory, an sm_90-and-up path the card had not gated since the tile
-      section arrived in the 11-29 catch-up; a cc-89 build now skips the section with a printed
-      reason. Re-run the suite with the VRAM free, then the cross-capability pair's bitwise gates
-      (`dec_moe_parity`, `peer_share_parity`, `window_gemm_two_gpu`) and a live serve start.
+- [x] Re-run the GPU suite on a free card (done): the suite's only failure is now
+      `native_grouped_parity`. Its error line reads `Q8_0 /IQ4_XS CUDA error in sync: unspecified
+      launch failure`, but that pair passed - stdout and stderr interleave, the faulting launch is
+      in the NEXT configuration, `Q8_0` gate/up with `Q2_0` down at 512 x 256, the sweep's last
+      gate format, third down format. Every kernel of its first (v1) pass completed dozens of
+      times earlier in the same run, so only `compute-sanitizer` will name the trapping one. The
+      merge touched none of the files, and the pair is in the sweep since the test's first version,
+      so this is latent since 11-29, not the merge's. Everything the first (under-serve) run lost
+      came back clean with the VRAM free, and `moe_ffn_parity` passes with its tile section now
+      skipped-with-reason on cc-89 builds.
+- [ ] Name the `native_grouped_parity` trap: `CUDA_LAUNCH_BLOCKING=1` then `compute-sanitizer
+      --tool memcheck` runs of the test on a free card, then fix it upstream-shape or gate the
+      pair as its own commit.
+- [ ] The cross-capability pair's bitwise gates (`dec_moe_parity`, `peer_share_parity`,
+      `window_gemm_two_gpu`) and a live serve start.
 - [ ] Lift the fork's cross-capability peer-share decline (the prompt split, the verify head's
       split `q80p_vhead`, the GDN mixer split) once a Blackwell-main + Ada-peer pair is measured:
       upstream ships the sm_89 `q80p_vhead` cubin for exactly that pair, so the decline is a
