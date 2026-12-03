@@ -126,8 +126,9 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
 `q80p_vhead` sm_89 cubin under `PEER_ADA`, the clamped prompt-split SwiGLU and integer NVFP4 expert
 rows on a peer, the peer's 767-row NVFP4 chunk cap - the `BASALT_NVTX` build option, and the
 Windows-on-Arm (RTX Spark) laptops CI does not build. Ten files conflicted, each resolved to keep
-both intents: the fork's README shape and both peer flags beside upstream's model list and NVTX
-option; the peer kernel list gains `deepseek41/prefill_ffn.cu` and `hy4flash`'s `ops.cu` next to
+both intents: both peer flags beside upstream's NVTX option in the CMake; the README's conflict
+resolved to the fork's shape, and the owner then had the whole file back to its pre-sync state -
+the front page names only the fork's models, the new ones live in the docs; the peer kernel list gains `deepseek41/prefill_ffn.cu` and `hy4flash`'s `ops.cu` next to
 upstream's `q80_vhead` rule; `gdn_window.cu` takes upstream's `single_in_place` write-back and
 `kDecBatchRows` caps inside the fork's sm_89 state-commit guard; `qfn_run.cpp` keeps the fork's
 NVFP4 refusal and upstream's EXL3 peer/split refusal; `ops.cu` keeps the fork's `pf_l2` read-ahead
