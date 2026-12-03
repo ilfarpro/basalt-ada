@@ -158,8 +158,10 @@ sm_89 build with `-DPEER_BLACKWELL=ON`, a cc-120 `-DPEER_ADA=ON` configure, and 
       section now skipped-with-reason on cc-89 builds.
 - [x] Gate the grouped stream stages on `kCudaCC >= 90` (`kStreamUsable` in
       `grouped_impl`): a cc-89 build takes the per-tile kernels there, v1's own bits, so
-      the test's whole sweep including the `check_invariant` shapes runs - pending a
-      green `native_grouped_parity` and GPU-suite re-run on a free card.
+      the test's whole sweep including the `check_invariant` shapes runs. The rerun
+      proves the gate - `native_grouped_parity` passes. That run's ctest log names
+      `peer_share_parity` and `iq1s_parity` failed, cause unconfirmed (serve keeps
+      occupying these cards); a clean-card rerun of the two closes the suite.
 - [ ] The cross-capability pair's bitwise gates (`dec_moe_parity`, `peer_share_parity`,
       `window_gemm_two_gpu`) and a live serve start.
 - [ ] Lift the fork's cross-capability peer-share decline (the prompt split, the verify head's
