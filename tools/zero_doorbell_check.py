@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch windows on the zero-doorbell graph: a server with --parallel and --force-zero-doorbell (every decode window
+"""Batch windows on the zero-doorbell graph: a server with --max-running and --force-zero-doorbell (every decode window
 on the graph a fully resident pack runs, whatever the residency) under concurrent streams, some cancelled mid-stream.
 The output is not checked (the experts not in VRAM drop out); every request must end and the engine must not stop.
 
@@ -68,7 +68,7 @@ def main():
     a, extra = ap.parse_known_args()
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cmd = [sys.executable, "-m", "serve.server", "--model", a.model, "--engine-bin", a.engine_bin, "--host", "127.0.0.1",
-           "--port", str(a.port), "--parallel", str(a.streams), "--kv", "int8", *extra, "--force-zero-doorbell"]
+           "--port", str(a.port), "--max-running", str(a.streams), "--kv", "int8", *extra, "--force-zero-doorbell"]
     with open(a.log, "w") as log:
         srv = subprocess.Popen(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT)
     try:
