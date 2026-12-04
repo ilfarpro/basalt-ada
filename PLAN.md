@@ -187,6 +187,14 @@ link into the checkout's one `bin/`, so whichever built last owns the binary the
 cc-120 `bin/basalt-bench` on this Ada box fails all 111 of them with "the main card must be sm_120"
 and says nothing about the merge. Build the sm_89 dir last, before the Python tools.
 
+Later pulls log here in that shape, one line each. `63468ebe` at 02:30, four commits: the indexer's
+commit rotates its kept rows by the window's rotary offset, `disk_row_cells()` is overridden by QSA's
+`idx_block`, byte-less turn markers are matched by id in `meet_held`, and the lazy GDN commit is off
+under `--profile`. No conflict, no fork gate in the files it touched, and the engine's flag list is
+identical across the merge - the check for that is `--list-flags` diffed before and after, which is
+how a renamed flag reaches the tools instead of surprising them later. Four gates clean, `cpu`
+110/111, tools 534 passed / 6 skipped.
+
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename and the new elastic floor are
       the parts a CPU gate cannot touch, and the fork's floor needs its numbers re-checked against a
