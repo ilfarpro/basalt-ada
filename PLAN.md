@@ -179,6 +179,14 @@ clean; the `cpu` suite 109/110 in both builds with the lone failure the hybrid-C
 Python tools 534 passed / 6 skipped. `8b35b74e` names the one slots flag in the two check tools that
 still typed the retired ones.
 
+The 02:00 pull `3e4f4359` is a single commit: the image position offset applied once in a verify
+window, the slot's read moved to `serve/slot_read.hpp`, and a CPU test for it. No conflict, and the
+room in `qfn_slots.cpp` still reads the fork's floor with upstream's headroom; the `cpu` suite reads
+110/111 with the new test passing. One trap in this gate set, worth remembering: the four build dirs
+link into the checkout's one `bin/`, so whichever built last owns the binary the bench tests spawn - a
+cc-120 `bin/basalt-bench` on this Ada box fails all 111 of them with "the main card must be sm_120"
+and says nothing about the merge. Build the sm_89 dir last, before the Python tools.
+
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename and the new elastic floor are
       the parts a CPU gate cannot touch, and the fork's floor needs its numbers re-checked against a
