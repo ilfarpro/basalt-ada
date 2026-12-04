@@ -121,6 +121,57 @@ tensors; MTP byte-identical to Q4_K_XL (dense 116,099,072 B, 29 index lines, q2_
 
 ## Catch-up with upstream
 
+`sync-upstream-2026-12-05` (from `main` at `d908680b`, merge `a03db6dc`) catches 289 upstream commits
+since `695c8ab7` - 524 files, +44,924 / -14,009. The cycle's shape is upstream folding the serve's
+runtime into one class: `QfnRuntime` is gone into `class QfnEngine final : private Context`,
+`serve/qfn_state.hpp` is deleted and the serve files are renamed (`conversation`, `qfn_decode`,
+`qfn_prompt`, `slots`, `vision` and the rest become `batch.cpp`, `qfn_session.*`, `qfn_slots.cpp`,
+`qfn_solo.cpp`, `qfn_vision.cpp`, `qfn_read.cpp`), and the idle parking leaves the model for
+`src/program/serve/session_engine.cpp`. Nine files conflicted, each resolved to keep both intents: the
+README to the fork's page, unchanged; `docs/community.md` to upstream's pack list with the fork's
+"every visible supported GPU" wording, since Ada is a supported main card here; `verify.hpp` and
+`lifecycle.cpp` to upstream's GDN gate arena with the fork's sizes; `record_gdn.cpp` with upstream's
+fields and the fork's split-family output arena; `cache_size.cpp` keeps the fork's `--spec` window
+hold-back and its constants hoisted into `options.hpp` next to upstream's new batch term (the batched
+solo slot's window row and the flat `kSlotWindowsMib`), and drops upstream's shadowing local
+constants; `serve/kv.cpp` takes upstream's window-graph headroom (`pool_headroom`, `graph_room`)
+around the fork's `elastic_floor_mib`, plus upstream's drain-before-grow on a segmented cache, and
+loses the fork's parking block because upstream deleted the `park_idle` it called; the two tests keep
+both sides (`cuda_cc.hpp` beside the K/V header, and `--a3b` beside the fork's NVFP4 refusal, which
+now answers a 35B-A3B request an sm_89 build cannot serve with exit 77 and a reason). Three more
+files needed work the merge could not carry by itself: with `QfnRuntime` folded away, the fork's
+reserve floor became `QfnEngine::elastic_floor_mib() const` and every caller that compared free bytes
+with `o.vram_reserve_mib` - `cache_regrow`, `kv_fit`, `graph_room`, `room_above_reserve`, the
+solo-graph gate - now reads the floor plus upstream's headroom, so the fork's "reserve what is
+actually charged" rule still holds a batched serve; a `grep` for the old form in `serve/` is empty.
+Upstream also retired two engine flags for one `--max-running`: `--batch` and `--parallel` are gone
+(`--list-flags` lists only the new name), which the fork's docs never named but a serve config that
+writes `parallel` now refuses at startup. One sm_89 gate a Blackwell-only CI cannot see rides in its
+own commit `364de199`: upstream's new `hc8_gr.cu` shares a row group's partials across a cluster of
+CTAs, so its body is sm_90 and up (dropped under `__CUDA_ARCH__ 900` the way `hc_fused.cu`'s TMA body
+is) and `hc8_gr_read_multi` refuses an older target, leaving the callers the paths they ran before.
+Gates on this box, with the owner's serve holding both cards: the sm_89 `-Werror` build clean
+(660 targets), the sm_89 build with `-DPEER_BLACKWELL=ON` clean (890), the cc-120 `-DPEER_ADA=ON`
+build (1,203 targets), the `cpu` suite 108/109 with the lone failure the hybrid-CPU item below, the
+Python tools 534 passed / 6 skipped, the serve suite 1,847 passed / 18 skipped, and the repo checks
+clean (platform boundary, stderr logging, `.cu` includes, ISA isolation, model layering, the
+community benchmark's 233 runs). The serve suite's 11 failures want port 8080 free: they fail the same
+way on clean `upstream/main` on this box, whose serve holds 8080, so they are not the sync's - and no
+GPU suite ran, because there is no free VRAM; that gate is the open item below.
+
+- [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
+      8080 free: the window-graph headroom, the `--max-running` rename and the new elastic floor are
+      the parts a CPU gate cannot touch, and the fork's floor needs its numbers re-checked against a
+      real batched start.
+- [ ] Give `hc8_gr.cu`'s down half a native sm_89 design, which is what the cluster buys, and measure
+      it against the tiled `fused_gr_read_multi` path an Ada build runs today; the sync only opened
+      the gate, and no Ada number exists for this path.
+- [ ] Tell the owner their serve config needs `max-running` where it now writes `parallel` before it
+      restarts on this branch: upstream refuses the old key, so the 2-slot peer serve would not start.
+- [ ] The fork's README front page still says Python 3.10+ while the merged `serve/server.py` refuses
+      anything below 3.12, the way upstream's own README now says. The front page is the fork's and
+      stays as the owner wrote it; the divergence is the owner's call, not the sync's.
+
 `sync-upstream-2026-12-03` merges upstream's `main` again (700 commits, to v0.6.2): two models more
 (Qwen3.6-35B-A3B through the qwen35 MoE line, GLM-5.3-Flash), upstream's own peer work - the
 `q80p_vhead` sm_89 cubin under `PEER_ADA`, the clamped prompt-split SwiGLU and integer NVFP4 expert
