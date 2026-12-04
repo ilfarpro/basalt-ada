@@ -159,6 +159,26 @@ community benchmark's 233 runs). The serve suite's 11 failures want port 8080 fr
 way on clean `upstream/main` on this box, whose serve holds 8080, so they are not the sync's - and no
 GPU suite ran, because there is no free VRAM; that gate is the open item below.
 
+A schedule keeps the branch current from 01:30 on 2026-12-05, every half hour: `git fetch upstream`,
+and when `upstream/main` moved, one merge under the same title with the README taken `--ours`, the
+CPU gates only (the owner's serve holds both cards), nothing pushed, and a halt with a report when a
+conflict is not clean. The first pull, `299cb27f`, is 45 commits over 94 files (+3,674 / -476): the
+DFlash 2 drafter's rounded projections (`--dflash2-weights`, NVFP4 by default, so an Ada build never
+loads them), `--kv k8v5` over batch windows and `--kv-resident`, grouped-query attention at head
+width 128 and up to 16 query heads per KV head, Q5_K in the native grouped down-proj's `D_FMTS` (an
+Ada build still takes the per-tile kernels there, `kStreamUsable`, so for now it is a compile-time
+addition and a GPU gate item), the serve's GPU pool mode, and a startup `Registry` that reads
+`--max-context` from `cli_engine`/`file_engine`. Three platform commits change how much pinned RAM the
+engine plans - a tier filled before its pin lands its last pages in CMA pageblocks, which a long-term
+pin cannot use, and the huge-page hint is withheld where defrag would stall faults - and that is the
+tier this box pins for `--resident-experts`, so the next restart is worth reading for its pin size.
+Only the README conflicted. Gates: the sm_89 `-Werror` build, the `-DPEER_BLACKWELL=ON` build, the
+cc-120 `-DPEER_ADA=ON` build, and a new all-models sm_89 `-Werror` build - 892 targets, every model
+the qwen4exp-only gate never compiles, the shape the fork's `build-ada-main` CI job builds - all
+clean; the `cpu` suite 109/110 in both builds with the lone failure the hybrid-CPU item below; the
+Python tools 534 passed / 6 skipped. `8b35b74e` names the one slots flag in the two check tools that
+still typed the retired ones.
+
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename and the new elastic floor are
       the parts a CPU gate cannot touch, and the fork's floor needs its numbers re-checked against a
