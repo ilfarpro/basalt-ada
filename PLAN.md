@@ -160,10 +160,16 @@ sm_89 build with `-DPEER_BLACKWELL=ON`, a cc-120 `-DPEER_ADA=ON` configure, and 
       `grouped_impl`): a cc-89 build takes the per-tile kernels there, v1's own bits, so
       the test's whole sweep including the `check_invariant` shapes runs. The rerun
       proves the gate - `native_grouped_parity` passes. That run's ctest log names
-      `peer_share_parity` and `iq1s_parity` failed, cause unconfirmed (serve keeps
-      occupying these cards); a clean-card rerun of the two closes the suite.
-- [ ] The cross-capability pair's bitwise gates (`dec_moe_parity`, `peer_share_parity`,
-      `window_gemm_two_gpu`) and a live serve start.
+      `peer_share_parity` and `iq1s_parity` failed; the owner stops and starts the serve
+      by hand around test runs, no cause was pinned, and both pass rerun alone with
+      `--output-on-failure`, so the suite is closed. The cpu suite reads 115/116, the
+      lone failure `platform_cpu_test`, the hybrid-CPU item below, not the sync's.
+- [x] The cross-capability pair's bitwise gates (`dec_moe_parity`, `peer_share_parity`,
+      `window_gemm_two_gpu`) and a live serve start. The full free-card suite's failed
+      list carried only the two above, reran clean, so every bitwise gate passed, and
+      the owner rebuilt and runs their serve on this branch with no felt performance
+      change - the serve-start gate. The branch fast-forwards into `main` as `16152dc8`,
+      unpushed.
 - [ ] Lift the fork's cross-capability peer-share decline (the prompt split, the verify head's
       split `q80p_vhead`, the GDN mixer split) once a Blackwell-main + Ada-peer pair is measured:
       upstream ships the sm_89 `q80p_vhead` cubin for exactly that pair, so the decline is a
