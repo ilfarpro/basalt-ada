@@ -9,6 +9,7 @@
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -86,6 +87,12 @@ __device__ __forceinline__ float warp_reduce_scatter(float (&v)[P], int lane) {
 __host__ __device__ constexpr int pow2_at_least(int x) { return x <= 1 ? 1 : 2 * pow2_at_least((x + 1) / 2); }
 __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_of(p / 2); }
 
+// The down kernel's partials meet in a cluster's shared memory, so it stands on thread-block clusters, which are sm_90
+// and up.  On an older target its body is dropped and the kernel is an empty shell the host never launches:
+// `hc8_gr_read_multi` refuses below that capability, and the callers run their own kernels (fused_gr_body.inc tiles a
+// wide window, gr.cu has its two kernels).
+constexpr bool kClustersUsable = basalt::core::kCudaCC >= 90;
+
 // A cluster of MAX_HC CTAs takes DOWN_ROWS rows of [q_down; q_inject]: CTA c the columns of stream c (its dot products,
 // unscaled, and the stream's sum of squares), then CTA c finishes the rows r with r % MAX_HC == c from all the streams'
 // partials in the cluster's shared memory, scaling each stream's by its rsqrt.  So each CTA moves one stream's
@@ -93,6 +100,7 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
 template <int TT>
 __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     namespace cg = cooperative_groups;
     constexpr int NW = DOWN_THREADS / 32;
     __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
@@ -190,6 +198,7 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
         p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
     cl.sync();   // the other CTAs have read this one's partials
+#endif
 }
 template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
@@ -311,7 +320,7 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT
 }  // namespace
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
-    if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
+    if (!kClustersUsable || !hc8_enabled() || n_tok < 1 || a == nullptr) return false;
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
     const bool inj = a[0].w_inject != nullptr;
