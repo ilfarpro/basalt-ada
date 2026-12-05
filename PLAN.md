@@ -224,6 +224,15 @@ carries the peer's arch, the main card's arch and fast math - read off the ninja
 complaint on the way: an assembler error on `mmq_q6_k.cu`'s generated `.s` in the cc-120 build, which
 did not reproduce rebuilding that one file and did not reappear in a second full pass.
 
+`5ac2bb6f` at 06:30, two commits: `/metrics` now reports the conversation cache, the expert tiers, the
+draft position and the memory figures, and the scope rule gains the sentence the fork has been living
+by - a card of the other architecture is accepted in a role that computes no model layers, the peer's
+expert tier and now the `--vision` sidecar, each behind its build option. `CONTRIBUTING.md` was the
+one real conflict, and it is resolved as one rule for both builds: main card sm_120 or sm_89, split
+and tensor every card of that architecture, the other architecture only for the peer and the sidecar
+(`-DPEER_ADA=ON` / `-DPEER_BLACKWELL=ON`), which is the sentence the engine itself prints when it
+refuses a mixed pair. Serve suite 1859 passed with five new tests, everything else as before.
+
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename, the new elastic floor and the
       pinned per-shape prefill algorithm (`prefill_width_test`, #132) are the parts a CPU gate cannot
@@ -240,6 +249,12 @@ did not reproduce rebuilding that one file and did not reappear in a second full
 - [ ] The fork's README front page still says Python 3.10+ while the merged `serve/server.py` refuses
       anything below 3.12, the way upstream's own README now says. The front page is the fork's and
       stays as the owner wrote it; the divergence is the owner's call, not the sync's.
+- [ ] Upstream's `docs/architecture/multi-gpu.md` states "the main card must be sm_120" among the
+      refusal rules, which is an upstream build's rule and not this fork's - the fork's own engine
+      answers "split and tensor run on sm_89 cards (peer takes sm_120 in a -DPEER_BLACKWELL=ON
+      build)". `CONTRIBUTING.md` carries the merged rule since the merge `5ac2bb6f`; the docs page is
+      upstream's and rewriting it there means a conflict on every upstream edit of that list, so it
+      waits for the owner's word.
 - [ ] Two fixes the fork holds that upstream needs and cannot be given without the owner's approval
       to push: the retired slots flag in `tools/greedy_identity.py` and `tools/zero_doorbell_check.py`
       (upstream still starts nothing with them), and `dfly_real.cpp`'s usage split that takes the file
