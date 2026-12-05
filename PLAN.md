@@ -253,6 +253,22 @@ other way - two prompt shapes or two orders, most likely, not a speed claim to r
 ships `quant: unknown`, which the new registry accepts by design but which leaves that row uncomparable
 to every other row of its model.
 
+`5d40f123` + `a6b06b95` + `0cdb22d9` + `57edf198` at 15:30 (`cda5f381`): two more community runs (page at
+242) and a piece of CPU-kernel work - the IQ1_S/IQ1_M rows move out of `iq1_avx2.cpp` into
+`iq1_avx2_rows.inc` with each width getting its own register frame behind a new
+`BASALT_NOINLINE` (`include/basalt/platform/compiler.hpp`), which is what removes the AVX2 spills, plus a
+new AVX-VNNI + BMI2 row file called only behind `cpu_avxvnni_ok()`, with its absent-arch stubs in
+`x86_absent.cpp`. No conflict, every fork gate greps where it was (`kCudaCC` 20 files, `kStreamUsable`,
+`--diag-suppress=177`, `pf_l2` 8, `peer_ada` 10, `elastic_floor_mib` 4, five `< 120` stubs), and our own
+`cmake/target_arch.cmake` still takes 8.9. Gates: four builds exit 0 with `bin/` ending sm_89, cpu suite
+111/112 with `platform_cpu_test` the only failure and the count up to 112 on upstream's new CPU test,
+`pytest tools` 538 passed / 6 skipped, the web-log test, four repo checks, ISA isolation 0 functions,
+`--list-flags` byte-identical so no old flag names to chase in `tools/` or `serve/` this time.
+`iq1_avx2_test` runs 0.01 s and it is not a skip hiding as a pass - run directly it reports
+`[base]`, `[vnni]` and `[disp]` all bit-exact against ggml at 2304 columns; this kernel spells the
+capability `avx_vnni` and 28 of 28 CPUs have it, so the new VNNI path really is exercised here, while
+AVX-512 is absent on the 14700KF, which is why `-LE avx512` stays in the gate.
+
 ## The GPU suite on this box: what is red, and whose it is
 
 The first full CUDA-suite run here (serve stopped, `build-sync-89 -L gpu -LE avx512 -j 1`): **154 tests,
