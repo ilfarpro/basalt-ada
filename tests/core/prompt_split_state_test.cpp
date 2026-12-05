@@ -142,6 +142,15 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     prompt_session_clear(ps, g, st);
     cudaStreamSynchronize(st);
     cudaSetDevice(0);
+    // The whole session starts the way the serve path starts the destination of a handoff, which runs
+    // `prompt_session_clear` before it copies into a stage.  A session's rows and pooled cells that neither
+    // this test's fill nor the copy reaches keep whatever the driver left in the allocation, and a byte
+    // comparison over those bytes compares the allocator rather than the copy: `initcheck` names them as
+    // uninitialized reads of this test's own snapshots, and which comparison catches one moves between runs
+    // of the same binary on the same seed.  Zeroed here, they are a value the copy must not change, which
+    // is the assertion worth having.
+    session_zero(ss, g, nullptr, nullptr);
+    cudaDeviceSynchronize();
     fill_state(ss, g, gdn_row);
     StagedCopy in, back;
     CHECK(in.init(0, dst_dev, 1u << 20, err) && back.init(dst_dev, 0, 3u << 18, err));   // pieces off every array size
