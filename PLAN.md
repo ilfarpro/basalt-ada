@@ -303,15 +303,27 @@ that link. Again clean, again every fork marker where it was; four builds exit 0
 cpu suite 114/115 with `platform_cpu_test` alone, `pytest tools` 539/6, repo checks, web-log, ISA 0
 functions, `--list-flags` byte-identical, `check_benchmarks.py` ok at 243 runs.
 
-A pattern in the community rows worth one line here rather than three issues: five of the six newest
-report `prefill_64k_tps` **above** their own `prefill_16k_tps` (8901 over 7796 here, 8679 over 7611 in the
-X3D row), while the laptop row moves the expected 1.4% down. A longer prompt does not get cheaper, so the
-suspect is the fixture's order rather than the hardware - 16 k measured with a cold graph or a first-call
-cost included, 64 k measured warm. The two rows merged at 19:45 make it stronger, not
-weaker: a desktop 5090 at 18231 over 15440, and a 5090 Laptop on the same Ultra 9 275HX that
-produced the one well-behaved row earlier (6476 under 6568) - same silicon, both directions, so
-the difference is the measurement, not the card. It is the same shape we dislike in our own benchmarks, and it is not
-ours to fix in someone else's submitted row; if we ever ask for a fixture change, this is the example.
+A correction, kept because the first version of the note was wrong and the mistake is the kind worth
+remembering. Reading four rows at 19:45, I wrote that `prefill_64k_tps` above `prefill_16k_tps` had to be a
+fixture artifact - "a longer prompt does not get cheaper". At 20:45 the whole table says otherwise: 247 rows
+carry both numbers, 206 of them (83%) put 64 k above 16 k, median ratio 1.10, 10th to 90th percentile 0.82
+to 1.46, and `tools/community_gate.py:36` prints the expectation outright - `RATIO_LOW, RATIO_HIGH = 0.3,
+6.0`, "bounded around the spread of the table". Worse for my theory, better for the table's: within one
+model the ratio is nearly a constant whatever the quant - giveen's four `qwen3.8-flash-next` rows on one
+5090 give 1.10, 1.11, 1.13, 1.21 across EXL3-3.5, NVFP4, NVFP4-QAD and Q8_0 - while across models it ranges
+from 0.54 (gemma-4-12b FP8) and 0.72 (qwen3.8-27b) to 1.60 (deepseek-v4.1-flash IQ2_XXS). A cold-graph
+ordering would not cluster by model; the shape is the models themselves, where a fixed per-chunk cost
+amortizes over four times the tokens and only quadratic attention takes the gain back. So the flag stands as
+the rule says - measure the odd number against the distribution - but against the distribution, not against
+what seemed obvious at four rows.
+
+`c4f6454b` and the four before it at 20:45 (`b61ea7ba`), 9 files, +269/-132: `gemm.cu` pins a fixed-order
+split-K algorithm when no split-K 1 algorithm holds at every width, with the pin candidates in fixed
+arrays instead of the search's own containers, and the page gains seven community runs on a 5090 across ten
+models. Clean auto-merge, no fork line nearby (both touched files were identical to upstream before it),
+markers all where they were. Gates: four builds exit 0, `bin/` sm_89 at 20:45, cpu suite 115/116 with
+`platform_cpu_test` alone, `pytest tools` 540, repo checks, web-log, ISA 0 functions, `--list-flags`
+byte-identical, `check_benchmarks.py` ok at 247 runs.
 
 `89c94034` and the 23 before it at 19:45 (`b3ba7514`), 38 files, +1461/-131, and the first conflict of the
 day. Upstream moved the elastic KV's room into a `read_room()` lambda that adds the window graphs'
