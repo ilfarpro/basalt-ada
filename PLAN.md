@@ -195,11 +195,19 @@ identical across the merge - the check for that is `--list-flags` diffed before 
 how a renamed flag reaches the tools instead of surprising them later. Four gates clean, `cpu`
 110/111, tools 534 passed / 6 skipped. `ee41e4ac` at 03:00 is data only: two community runs of
 Qwen4-35B-A3B on an RTX 5090, which takes the community page to 235 runs; same gates, same reading.
+`b675dcc1` at 03:30, six commits, is the one to read on this box: a dense prompt product pins one
+cuBLAS algorithm per product shape so a token's bits no longer depend on the chunk width (#132), with
+`tests/cuda/prefill_width_test.cpp` comparing the full-window rows against narrower and wider
+batches - built here, and it joins the GPU gate list, where the chunk-width independence is exactly
+what a 204800-context chunked prefill serves on. The serve learns `--session-headers`, reads
+`x-opencode-session` ahead of `x-session-id`, takes a per-request `x-session-conversations: 1` pin,
+and honors the conversation-cache budget in `put_slot`. Gates as before; the serve suite is
+1854 passed with the known 11 failures being the live server on 8080.
 
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
-      8080 free: the window-graph headroom, the `--max-running` rename and the new elastic floor are
-      the parts a CPU gate cannot touch, and the fork's floor needs its numbers re-checked against a
-      real batched start.
+      8080 free: the window-graph headroom, the `--max-running` rename, the new elastic floor and the
+      pinned per-shape prefill algorithm (`prefill_width_test`, #132) are the parts a CPU gate cannot
+      touch, and the fork's floor needs its numbers re-checked against a real batched start.
 - [ ] Give `hc8_gr.cu`'s down half a native sm_89 design, which is what the cluster buys, and measure
       it against the tiled `fused_gr_read_multi` path an Ada build runs today; the sync only opened
       the gate, and no Ada number exists for this path.
