@@ -687,7 +687,9 @@ static float* rec_scratch(int which, size_t n_floats, cudaStream_t s) {   // 0: 
 #endif
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    // a window wider than kDecMaxT belongs to the cluster tree kernel below; a build without clusters hands the
+    // recurrence to dec_gdn_rec_split, whose own ceiling is kDecMaxT rows, so it is not an allowed window here
+    const bool wide_dense = BASALT_CUDA_CC >= 90 && a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
