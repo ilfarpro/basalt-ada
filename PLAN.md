@@ -236,10 +236,49 @@ refuses a mixed pair. Serve suite 1859 passed with five new tests, everything el
 `fdbc2102` at 09:00, one commit of community data - two Windows RTX 5090 runs, page at 238 - no code,
 nothing to rebuild, every gate as before.
 
-- [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
-      8080 free: the window-graph headroom, the `--max-running` rename, the new elastic floor and the
-      pinned per-shape prefill algorithm (`prefill_width_test`, #132) are the parts a CPU gate cannot
-      touch, and the fork's floor needs its numbers re-checked against a real batched start.
+## The GPU suite on Ada
+
+The owner stopped the serve at 11:00 and the CUDA suite ran on this box for the first time:
+`build-sync-89 -L gpu -LE avx512 -j 1`, 154 tests in 12 minutes - **132 passed, 15 skipped by the
+fork's own gates, 7 failed**. `prefill_width_test` passes, so the per-shape pinned cuBLAS algorithm
+(#132) holds on Ada; `peer_share_parity`'s two-card products, `window_gemm_parity`,
+`native_grouped_parity_glue` (113 s) and the prefill families all ran clean. Two of the seven have a
+cause that is already in this plan, and one is not a failure at all:
+
+- `hc8_parity` - the failing halves are `lo` and `inject`, which is the down half, and its whole body
+  in `hc8_gr.cu` sits under `#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900`: on Ada nothing
+  writes them, so the test compares silence against a reference (max abs 1.78 against a 1.88 column
+  max, `gr_read` differing the same way) while the up half is bitwise. The numbers the open item below
+  asked for now exist as a floor: nothing, on the down half, until the native design lands.
+- `dec_moe_parity_a3b` - `tests/models/qwen4exp/kernels/dec_moe_parity.cpp` returns 77 below cc-120
+  and `93045a4b` registered the skip code for `--nvfp4` and `--kq`, missing `--a3b`; the suite counted
+  a decline as a failure. Registered now. The same shape is waiting wider: **22 GPU tests** in the
+  hy4flash, gemma4, inkling2 and glm5next trees print their own `SKIP: no sm_120 device` and return 77
+  with nothing in CMake told about it, so an all-model GPU run would show 22 false failures.
+- `peer_share_parity` - one row in 12288 differs (max rel 0.034), and the same run's throughput says
+  why the build was the wrong one: this build has no `PEER_BLACKWELL`, so the peer card executed the
+  main card's `compute_89` PTX JIT-compiled for sm_120 - 8.8 TFLOP/s and 40 MACs per SM-cycle against
+  the main card's 76.4 and 154. The peer's own numbers belong to a `build-peerbw-89` run.
+- `prompt_split_state_test`, `dec_gdn_parity`, `dm_table_put_parity`, `dec_commit_finisher` - no cause
+  established from this log, and the log itself cannot be read for order: `T={2,7,6,1,2,7basalt:
+  error: ...` is stderr cutting into block-buffered stdout, and a segfault loses its buffered output
+  entirely, so neither the point where `dec_gdn_parity` stopped nor the absence of any line from
+  `dm_table_put_parity` is evidence. Each needs one run alone with `stdbuf -o0`, and the segfault one
+  with `compute-sanitizer`. `prompt_split_state_test`'s shape is at least specific: every plain case
+  and `fp16 KV streamed` pass, while quantized streamed and every `elastic-grouped` case fail at the
+  same byte-for-byte comparison of the moved state - a layout expectation, not numeric drift, and the
+  fork's elastic floor is what chooses layouts on a 16 GB card.
+
+- [ ] Finish what the 11:00 GPU run could not: the CUDA suite from `build-peerbw-89`, which is the
+      build this machine's serve actually runs, so the peer's kernels are its own; the four tests whose
+      cause the buffered log could not settle, one at a time with `stdbuf -o0` and
+      `compute-sanitizer` for `dm_table_put_parity`; a live serve start on this branch's engine, whose
+      window-graph headroom and elastic floor a CPU gate cannot see; and the serve tests with 8080
+      free, which the owner has not run yet. `prefill_width_test` is the part that is settled.
+- [ ] Decide how a GPU test says "this card cannot do it". `basalt_gpu_test` is a two-line function
+      around `_basalt_labelled_test`, and every test that declines answers 77, so the skip code could
+      belong there once instead of in 22 registrations that are missing today; the alternative is one
+      `set_tests_properties` line per test, which is what this plan has been doing by hand.
 - [ ] Read the next restart of the owner's serve against two changes the CPU gates could not feel:
       the pinned RAM the engine plans (upstream stopped sizing a long-term pin from `MemAvailable`,
       which counts CMA pageblocks) and the MMQ kernels the peer runs, which compile with
