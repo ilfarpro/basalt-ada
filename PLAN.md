@@ -348,28 +348,45 @@ The first full CUDA-suite run here (serve stopped, `build-sync-89 -L gpu -LE avx
 132 passed, 15 skipped by the fork's own capability gates, 7 failed**, 12 minutes. A batch log cannot be
 read for order - stderr cuts into block-buffered stdout, and a segfault loses its buffered output
 entirely - so every failure was then taken one at a time, and the interesting ones on the second card.
-Verdicts, each with the evidence that earned it:
+Verdicts, each with the evidence that earned it. The reruns on the pulled tree, further down, are the
+standing picture: four red on the Ada card, nine on Blackwell, and the serve tests green with 8080 free.
 
 - `hc8_parity` - **a fork gap, not a bug.** The down half (`lo`, `inject`) sits under `__CUDA_ARCH__ >=
   900` in `hc8_gr.cu`, so on Ada nothing writes it and the test compares silence against a reference
   (max abs 1.78 against a 1.88 column max) while the up half is bitwise. What is owed here is the native
-  sm_89 design, not a fix.
-- `dec_moe_parity_a3b` - **a harness gap, fixed.** The test answers 77 below cc-120 and `93045a4b`
-  registered the skip code for `--nvfp4` and `--kq` but not `--a3b`, so the suite counted a decline as a
-  failure. The same shape waits wider: 22 GPU tests print their own `SKIP: no sm_120 device` and return
-  77 with nothing in CMake told about it.
+  sm_89 design, not a fix. The rerun is the same failure (0.76 s) with more sections named: `inject` at
+  6.90 max abs, `gr_read on the copies vs the one-token read: DIFFERS`, and `row slices` red with the two
+  `hc down` cases it reports at 1.5e-05 (512 tokens) and 1.4e-05 (37). The red is wider than "the down
+  half is silent", and it stays red on the pulled tree because nothing there touches this path.
+- `dec_moe_parity_a3b` - **a harness gap, fixed, and now proven fixed.** The test answers 77 below cc-120
+  and `93045a4b` registered the skip code for `--nvfp4` and `--kq` but not `--a3b`, so the suite counted a
+  decline as a failure. The rerun reports `Skipped` in 0.00 s for both `--a3b` and `--nvfp4` on the Ada
+  card, and the registration is ours (`CMakeLists.txt:2666-2669`; `upstream/main` has only the two older
+  lines, so the fork fixed its own harness). The same shape waits wider: 22 GPU tests print their own
+  `SKIP: no sm_120 device` and return 77 with nothing in CMake told about it.
 - `peer_share_parity`, `dm_table_put_parity` - **the wrong build, not the wrong code.** Without
   `-DPEER_BLACKWELL` the peer card runs the main card's `compute_89` PTX JIT-compiled for sm_120 - 8.8
   TFLOP/s and 40 MACs per SM-cycle against the main card's 76.4 and 154 - and that JIT is exactly where
   the batch run's segfault landed (`libnvidia-ptxjitcompiler.so.620.73.04`). From `build-peerbw-89` both
   pass (37.4 s, 14.7 s), and `dm_table_put_parity` under `memcheck` is IDENTICAL with 0 errors.
+  **Corrected by the rerun:** on the pulled tree both pass from `build-sync-89` itself (37.3 s, 0.49 s) and
+  `ds41_peer_parity` with them (14.7 s), so the JIT crash was a one-off and the wrong-build verdict
+  overreached - it explained a crash, not a result. What still stands is the speed measurement on its own
+  terms: a `-DPEER_BLACKWELL=OFF` build does put the peer on JIT-compiled PTX, and that is 8-9x slower
+  and nothing more. Recorded so the next reader does not treat a red here as a peer bug before rerunning.
 - `dec_gdn_parity` - **a fork gap; crash fixed, window open.** Every case bitwise to the last section
   (CPU error at most 2.5e-06), then the 32-row dense case died on a contract the fork left behind: the
   admission allows 17..32 rows at `n_embd == 5120` for upstream's cluster path, while this build's
   `#else` hands the recurrence to `dec_gdn_rec_split`, whose ceiling is 16 rows - killed two lines later
   by `std::exit(1)` naming the wrong function. The admission is now conditional on the branch that
   implements it (`310ede84`), and the same test **passes on sm_120** with a reference error of
-  `2.51704453e-06`, which is the figure an Ada wide window has to reach.
+  `2.51704453e-06`, which is the figure an Ada wide window has to reach. The rerun on the Ada card says
+  the fix did exactly what it was designed to do and no more: 3.90 s, the `gdnf` cases bitwise, the
+  segment and tree cases to 2.1e-06, then `basalt: error: dec_gdn_rec: invalid arguments` - a refusal
+  where the crash used to be. **The test is still red here, and it will stay red until Ada gets the wide
+  window**, because the test asks for 17..32 rows on purpose. One reading caveat: the run's last stdout
+  line is the cluster case's `max relative error 0`, so whether the refusal is the 32-row dense case or a
+  later one is not answerable from that log - the fix item asks for one solo run to name the case.
 - `dec_commit_parity --finisher` - **upstream's, and a race.** `std::mt19937 rng(23)` draws the same 200
   (n_keep, variant) pairs every run; three runs produced three different epoch sets. In the
   deterministic section only the finisher launched 300 µs into the commit disagrees, while
@@ -381,10 +398,30 @@ Verdicts, each with the evidence that earned it:
   One caveat, learned the hard way while checking the claim: that file does carry a fork delta - `pf_l2`
   where upstream issues `cp.async.bulk.prefetch.L2.global` - but inside `gdn_commit_lazy_kernel`'s
   read-ahead, while the finisher rig runs `gdn_commit_layers_dyn` and `gdn_commit_finish`. So the verdict
-  stands for `--finisher`, and `--lazy` is another matter: upstream's bulk prefetch does not compile for
+  stands for `--finisher`, and `--lazy` was another matter: upstream's bulk prefetch does not compile for
   sm_89, which is why `include/basalt/kernels/l2_pf.cuh` walks 128-byte lines here, so anything a
   lazy-versus-commit difference shows on Ada is fork timing and cannot be quoted at upstream.
-- `prompt_split_state_test` - **upstream's, and not flaky: it fails every run here.** Below.
+  **The rerun on the pulled tree answers that caveat, and it answers it against upstream.** Ada: 25.96 s,
+  every deterministic case BITWISE, `finisher n_keep=3 variant=3 epoch=93: state differs`, the 200-epoch
+  walk FAILED, `finisher chain` BITWISE. Blackwell: the same binary's `finisher chain` came back BITWISE
+  this time while the **deterministic section** was the one that disagreed -
+  `GDN n_keep=6 p0=1001 blocks=1/7/24/32/170: state differs` - with epochs 62, 124 and 144 failing the
+  walk. The three sections flip independently of the card and of each other, which is what a race looks
+  like from the outside, and `dec_commit_parity` with no argument is green on both cards. And `--lazy`
+  (**`dec_commit_lazy`**) is now red on sm_120 (`lazy n_keep=7 blocks=1 form 0: the state differs from the
+  commit kernel's`, `a launch after the epoch changed the state`, max rel 6.40e-07) and
+  green on sm_89 - where the fork's `pf_l2` is inert because at `__CUDA_ARCH__ >= 900` it emits the very
+  instruction upstream issues inline (`include/basalt/kernels/l2_pf.cuh:16-18`, the fork's one-line delta
+  at `verify_kernels.cu:465`). So the lazy path's exposure is upstream's own, on upstream's own card: the
+  epoch word and an in-flight launch, not our prefetch. Two claims to retire from the sentence above: the
+  chain section is not a stable signal in either direction, and the card is not what puts the
+  deterministic section in or out of agreement.
+- `prompt_split_state_test` - **upstream's, and not flaky: it fails every run here.** Below. The rerun on
+  the pulled tree, with the fork's destination clear (`227ee9e7`) already in it: 4 countable failures on
+  the Ada card at `prompt_split_state_test.cpp:208` (twice) and `:171`, 3 on Blackwell at `:220` and `:171`
+  (twice) - the same two checks the section below names, not new ones. The line references there are the
+  pre-fix ones; in the current file the copy-in comparison is `:171` and the two trailing ones are `:208`
+  (`got == before[k]`, a layer below the range) and `:220` (`range_is(got, want, before[k], lo, hi)`).
 
 Two traps in reading this suite, both of which cost time here: the harness's result flag in
 `prompt_split_state_test` is **sticky**, so one failed check prints `FAILED` for every case after it - the
@@ -443,6 +480,110 @@ checkpoint's `state_a` is the whole GDN arena and so ships bytes that were never
 - [ ] Make the byte comparisons say where: the first differing offset, and the row or page it belongs to.
       A `not equal` without a position is undebuggable from a log, ours or theirs.
 
+### The reruns on the pulled tree: serve stopped, both cards
+
+The owner stopped the serve for the four gates on this tree. `serve/tests` with 8080 free came back
+**76 passed, 2 subtests passed**, which closes the eleven startup and vision failures the earlier run
+showed: they were the live server holding the port, as the ephemeral-port run had already proved, and the
+merge carries nothing broken on the serve side.
+
+`build-sync-89 -L gpu -LE avx512 -j 1 --timeout 300` - **154 tests, 4 failed, 16 skipped, 629.84 s**.
+Three of the seven reds are gone and none of them went because of a code change: `dec_moe_parity_a3b`
+reports a skip now, and `peer_share_parity` (37.32 s) and `dm_table_put_parity` (0.49 s) passed from the
+very build whose run crashed in the JIT. `build-peerbw-89 -R '^(peer_share_parity|dm_table_put_parity)$'`
+passed again (0.45 s, 37.27 s), so those two are green from both builds and the peer section above is
+history. What is left on the main card is the four this section already owns - `prompt_split_state_test`,
+`dec_gdn_parity`, `dec_commit_finisher`, `hc8_parity` - and 128 upstream commits turned no green test red
+there. The tests that carry this branch's own claims are green: `prefill_width_test` 8.15 s,
+`prefill_hc_up_mix_test`, `iq_multi_parity`, `dec_commit_lazy`, `pair_snapshot_parity`,
+`q80_proxy_parity`, `ds41_peer_parity` 14.74 s.
+
+`CUDA_VISIBLE_DEVICES=1 ctest --test-dir build-120-peer-ada -L gpu -LE avx512 -j 1 --timeout 300` - the
+same suite on the 5060 Ti, **203 tests, 9 failed, 945.84 s**. Six of the nine are green on the Ada card in
+the same hour, and that cut is the whole point of the run: these are not sync damage, they are what the
+card upstream develops on does, in a suite CI cannot run because CI has no GPU in it. Each with what the
+log gave and what the code says:
+
+- `pair_snapshot_parity` - `word_copy_list: 300 lists (1..32 ranges of 1 or 512 words): DIFFERS`. Green
+  on Ada. `word_copy_list_kernel` (`src/models/qwen4exp/kernels/verify_kernels.cu:1131-1140`) gives one
+  block to each range and does `e.dst[i] = e.src[i]` with nothing ordering the blocks, and the test's lists
+  are destination-disjoint by construction while its reference is memcpys in list order - so a disjoint
+  copy list that differs points at a race, not at arithmetic. The file is byte-identical to
+  `upstream/main`. The log says only BITWISE or DIFFERS, so the count of bad lists is unknown; nothing can
+  be said upstream without it.
+- `dec_commit_lazy` - red here, green on Ada, and the fork's prefetch is inert at cc-120: the finisher
+  bullet above carries the evidence and what it costs upstream.
+- `dec_commit_finisher` - red here on the deterministic section for the first time, green-to-red flip
+  against the chain section. Same bullet.
+- `iq_multi_parity` - `MXFP4 2048 x 2048`, then `MXFP4 down GPU dequantizer vs host port: 1 of 16777216
+  values differ` (`tests/kernels/iq_multi_parity.cpp:541`; the same comparison runs at `:167-191` for edge
+  scales and `:746` for the grouped 39/39 shape). Green on Ada, where the same seeded walk lands on other
+  draws. Both sides are upstream's - the device `dq_mxfp4` at `src/kernels/cuda/iq_kernels.cu:2801`
+  against `basalt::dequantize_mxfp4` and `include/basalt/kernels/mxfp4_scale.hpp` - and the fork's 19
+  lines in that file only gate the stream kernels on `kCudaCC >= 90`, which is true here and wants
+  `n_embd == 2304`, a shape this test does not ask for. One value in sixteen million is either a scale
+  byte the two implementations read differently or a rounding boundary, and only the value's index plus
+  the two scale bytes will tell them apart.
+- `q80_proxy_parity` - a bare `q80_proxy_parity: FAIL`, its last detail the `two-stage argmax: 14 picks
+  differ` line and the timings (cold 96.6 us, 340 GB/s against 385 streamed). Green on Ada. Three
+  counters own that verdict: `bad || max_rel > 1e-5` at `tests/models/qwen4exp/kernels/q80_proxy_parity.cpp:152`
+  and `miss_map > trials / 100 || miss_copy >= 1000 || max_rel > 0.5` at `:171`, with `trials = 400`
+  (`:64`) - a budget of four picks, so 14 differing picks alone explains a FAIL. Which counter crossed is
+  not in the log.
+- `prefill_width_test` - `prefill width: 16 batch(es) differ from the 512-row run`. All sixteen are the
+  two narrow shapes (`narrow_256` 256 x 8192, `narrow_128` 128 x 2048) at T = 37, 64, 300 and 511, in both
+  dtypes: 2 shapes x 4 widths x 2 dtypes. Worst 7.63e-06 (FP16) and 1.53e-05 (BF16); T = 700 and T =
+  16241 clean; the whole test green on Ada in 8.15 s. `src/models/qwen4exp/prefill/gemm.cu` explains the
+  shape of it: when no fixed-order algorithm holds at every probed width `p.ok` stays false, every width
+  then goes through `cublasGemmEx` and its own width-dependent heuristic, and the file says so - once per
+  shape at `:178`, `prefill gemm: no one algorithm for a %lld x %lld product at every window width`, and
+  again at `:204-208` when a width refuses an algorithm that was pinned. If those lines were on that run's
+  stderr, this item and the next are one problem: the probe of #132 finds no width-universal algorithm for
+  a narrow product on this card. A batch log eats warnings, so the re-run is listed below rather than
+  asserted here.
+- `prefill_hc_up_mix_test` - `bf16 T=27798 outputs differing from the two steps: 1 of 284651520`, `FAIL:
+  bitwise vs the two steps at T=27798`; the 8-bit copy path clean and the `hash T=4099` line equal on both
+  cards. The check (`tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp:155-167`, `TM = 27798` at
+  `:109`) compares the fused `gr_up_mix` against `Gemm::bf16_w` followed by `gr_mix_r`, byte for byte, and
+  27798 is wider than every width the pin probes - the case `gemm.cu`'s own comment allows to run under
+  another algorithm. Same suspicion as the item above, from the other end: the two steps move, the fused
+  kernel does not. The test file is upstream's.
+- `dec_moe_parity_nvfp4` - thirty sections bitwise, then `basalt: error: dec_moe_vram: formats 40 / 40`
+  and the process ends (`src/models/qwen4exp/kernels/dec_moe_host.cuh:456-460` exits when `blocks <= 0`),
+  reached from the loop's first kind at `tests/models/qwen4exp/kernels/dec_moe_parity.cpp:1603-1608`.
+  `X(40, 40)` is in `DM_PAIRS` (`dec_moe.cuh:1072`) and `dm_vram_tma_kernel<40,40>` is in that binary with
+  the same ask as a pair that works - `SHARED 49152, REG 113`, against `<8,8>`'s `SHARED 49152, REG 118` -
+  so the card's shared-memory ceiling is not the story and `dm_vram_tma_blocks<40,40>()` (`:1663-1677`)
+  answered -1 out of an occupancy query made with `dynamicSmemBytes = 0`. That helper returns -1 for two
+  different questions, "no such kernel" and "zero blocks per SM", which is exactly why the printed message
+  cannot be argued with from a log. Format 40 is MXFP4, the format `iq_multi_parity` names two items up in
+  the same suite.
+
+The other half of the cut: on this card `dec_moe_parity_a3b` passes in 0.75 s, and `dec_gdn_parity`,
+`dec_commit_parity`, `hc8_parity`, `hc_fused_parity`, `mid_chain*`, `fp8_gemm`, `q8_gemm`,
+`fp4_dense_tma` and `prefill_fp4` are green - so the fork's two open gaps are Ada-only and nothing that
+crossed over to Blackwell in this run is ours. Nothing listed below has been run: the serve is back up on
+both cards, and every re-run here needs a free one.
+
+The reading those two runs add up to, stated plainly because it is what they were run for: across the serve
+tests and both cards, no failure arrived with the 128 commits. The four Ada reds were red before the pull
+and are owned in this file, the nine Blackwell reds are the card upstream develops on, of which six are
+green on ours, and the two CPU reds are this box's hardware. What the pull did cost is one flag name in the
+running serve command line, below.
+
+### `gpu_select_test`: red in one build, and it is the mixed box
+
+The CPU suites are where they have been all sync - `platform_cpu_test` alone in the sm_89 builds - and
+`build-120-peer-ada` adds one more there: `gpu_select_test` fails at `tests/program/gpu_select_test.cpp:320`
+with `got "" want "0"`. The block there sets `CUDA_VISIBLE_DEVICES="1,0"`, picks position 1, and expects the
+narrowed list to name that card; on this box position 1 is the 4080 SUPER, and an sm_120 build refuses a
+card it has no kernels for, so `apply_gpus` leaves the variable alone and the test reads an empty string.
+The refusal is the fork's cross-capability rule doing its job and the expectation is upstream's, written
+for a box whose visible cards are all the same capability as the build. Recorded so the next sync does not
+re-diagnose it, and with one question attached: an sm_120 build on a machine with an Ada card in it is not
+exotic any more, so the test either picks a card the build can run on or the mixed-capability case is
+declared out of its scope.
+
 ## Open items the CPU gates cannot see
 
 These are the ones no amount of building and `ctest -L cpu` can answer; each needs a free card, the
@@ -451,24 +592,83 @@ owner's serve, or the owner's decision.
 - [ ] Give `dec_gdn_rec` an Ada wide window, 17..32 rows at `n_embd == 5120`, or settle that no Ada
       model needs it and cap the callers at `kDecMaxT` instead. `src/dense/forward.cpp:330` is the
       runtime caller and `src/dense/session.cpp:765` gates a batch at 16 rows, so the cap may already
-      hold in the engine; the test asks for 32 on purpose.
+      hold in the engine; the test asks for 32 on purpose. Since `310ede84` an sm_89 build answers
+      `dec_gdn_rec: invalid arguments` for that window (`src/kernels/cuda/gdn_window.cu:692`, where the
+      wide admission is now gated on `BASALT_CUDA_CC >= 90`), so **`dec_gdn_parity` cannot go green on
+      this card until one of the two halves of this item is decided** - it is the only one of the four
+      Ada reds whose fix is ours to make. First step is one solo run, which names the case the batch log
+      could not: `build-sync-89/dec_gdn_parity 2>&1 | tail -30`.
 - [ ] Chase the finisher race to a mechanism. Everything in `gdn_commit.cu` and `verify_kernels.cu` is
       arch-independent - there is no `BASALT_CUDA_CC` branch in it - so Ada changes timing, not code.
       The failure appears where the finisher is launched while the commit runs, and the rig's control
       words travel through mapped host memory (`mapped<int32_t>(32, &r.d_epoch)`), which is where a
-      missing system fence and a memory fault look identical.
+      missing system fence and a memory fault look identical. Two things the reruns added, both of which
+      belong in the report: `--lazy` fails on sm_120 where our `pf_l2` is the identical instruction
+      upstream issues inline, and the finisher rig's deterministic section disagreed on sm_120 while
+      staying bitwise on Ada - so the rig's own ordering, not our timing, is what a mid-commit launch
+      meets. `gdn_commit.cu` in this text is still the wrong filename; the path is
+      `src/models/qwen4exp/kernels/verify_kernels.cu`.
+- [ ] `pair_snapshot_parity` on the Blackwell card: count, then read. `word_copy_list`'s 300 lists are
+      destination-disjoint and its kernel is one unordered block per range
+      (`src/models/qwen4exp/kernels/verify_kernels.cu:1131-1140`), so a DIFFERS there is either a race or
+      a kernel that writes outside its entry. Print how many lists differ and the first list's index and
+      range, then re-run under `compute-sanitizer --tool memcheck` on that card. The solo run, with the
+      serve stopped: `CUDA_VISIBLE_DEVICES=1 build-120-peer-ada/pair_snapshot_parity`.
+- [ ] `q80_proxy_parity` on the Blackwell card: which counter crossed. 14 of 400 two-stage argmax picks
+      differ, and the budgets at `tests/models/qwen4exp/kernels/q80_proxy_parity.cpp:152` and `:171` are
+      `max_rel > 1e-5`, `miss_map > 4`, `miss_copy >= 1000`, `max_rel > 0.5`; the log does not name the
+      one that fired, and "14 proxy misses out of 400 on a 30-SM card" and "a wrong argmax" are different
+      problems - the first is a cold-cache threshold, the second is a bug. Print the three counters with
+      the verdict, then re-run: `CUDA_VISIBLE_DEVICES=1 build-120-peer-ada/q80_proxy_parity`.
+- [ ] The pinned-algorithm probe of #132, on a Blackwell card that has now failed two tests over it. Both
+      readings need the same one thing, which is the two warnings `src/models/qwen4exp/prefill/gemm.cu`
+      writes to stderr - `:178` (no one algorithm holds at every probed width) and `:204-208` (a width
+      refused an algorithm that was pinned) - and a batch run eats them:
+      `CUDA_VISIBLE_DEVICES=1 build-120-peer-ada/prefill_width_test 2>&1 | grep -i "prefill gemm"`, then
+      `CUDA_VISIBLE_DEVICES=1 build-120-peer-ada/prefill_hc_up_mix_test 2>&1 | grep -i "prefill gemm"`.
+      If either warning prints, `prefill_width_test`'s sixteen narrow batches and
+      `prefill_hc_up_mix_test`'s one value in 284,651,520 are the same upstream problem - the probe list
+      (`PIN_T`, `PIN_PROBE` at `gemm.cu:101-106`) covers widths that do not pin on this card - and it goes
+      to upstream with the two files and the widths named. If neither prints, the fused `gr_up_mix` kernel
+      and the two-step path differ for a reason of their own, and the hunt starts over at the kernel.
+      Ada is green for both, so nothing here blocks the merge; it is a Blackwell card's own result and the
+      fork cannot be the cause of either.
+- [ ] `dec_moe_parity --nvfp4` on the Blackwell card: `formats 40 / 40` is an unarguable message. Fix the
+      message before the mechanism - `src/models/qwen4exp/kernels/dec_moe.cuh:1663-1677` should say
+      whether the kernel is absent or the occupancy query answered zero, and should print the error from
+      `cudaOccupancyMaxActiveBlocksPerMultiprocessor` instead of swallowing it in
+      `cudaGetLastError()`. Then re-run the solo test and read the answer: the pair's compiled ask is the
+      same as a pair that works (48 KB static shared, 113 registers against 118), which is why "this card
+      cannot fit the kernel" does not explain it. Test-side, a declined pair should be a skip, not
+      `std::exit(1)` at `dec_moe_host.cuh:456-460`. Command: `CUDA_VISIBLE_DEVICES=1
+      build-120-peer-ada/dec_moe_parity --nvfp4`.
+- [ ] `iq_multi_parity`'s one differing MXFP4 value on the Blackwell card: print the index, the byte the
+      device wrote, the byte the host port computed, and the scale byte both read - the check at
+      `tests/kernels/iq_multi_parity.cpp:541` says only `1 of 16777216 values differ`, which is either a
+      scale decode or a rounding boundary. Read it together with the item above: format 40 is MXFP4 in
+      both. Command: `CUDA_VISIBLE_DEVICES=1 build-120-peer-ada/iq_multi_parity`.
 - [ ] Give the owner a way to settle the RAM question without trusting one crash: `memtest86+` from the
       bootloader (188 GB is hours for a pass) or, with the serve stopped, a userspace pattern run; and
       `sudo dmidecode -t memory` to see whether an XMP/EXPO profile is driving the kit beyond the
       configured speed, which is where "a compiler segfaults once a day" usually comes from. Neither
       the JIT crash nor the assembler's complaint has reproduced, which is itself a signature.
 - [ ] A live serve start on this branch's engine, whose window-graph headroom and elastic floor a CPU
-      gate cannot see, and the serve tests with 8080 free, which the owner has not run yet.
-      `prefill_width_test` is the part of the 11:00 run that is settled.
+      gate cannot see. The serve tests themselves are settled: 76 passed, 2 subtests passed with 8080
+      free. What is not settled is a start on this branch's binary - the running serve came from another
+      checkout's `bin/`, and `prefill_width_test` is settled on the Ada card only, red on Blackwell (see
+      the pinned-algorithm item below).
 - [ ] Decide how a GPU test says "this card cannot do it". `basalt_gpu_test` is a two-line function
       around `_basalt_labelled_test`, and every test that declines answers 77, so the skip code could
       belong there once instead of in 22 registrations that are missing today; the alternative is one
       `set_tests_properties` line per test, which is what this plan has been doing by hand.
+- [ ] Make the GPU tests debuggable from one batch run, which they are not. Twenty-six minutes across the
+      two cards produced nine red tests of which three cannot be read at all from the log - no count of
+      what differs (`pair_snapshot_parity`), no name for the counter that decided the verdict
+      (`q80_proxy_parity`), no warnings that a pinned algorithm was rejected (`prefill_width_test`,
+      `prefill_hc_up_mix_test`) - and every one of those needed a solo re-run to see, on a machine whose
+      cards are the serve. The fix is not a harness: it is a failing check printing what it counted, and
+      a warning going to a stream the run keeps. Same argument the byte-comparison item above makes about
+      positions: an assertion that says `DIFFERS` is not a bug report.
 - [ ] Read the next restart of the owner's serve against two changes the CPU gates could not feel:
       the pinned RAM the engine plans (upstream stopped sizing a long-term pin from `MemAvailable`,
       which counts CMA pageblocks) and the MMQ kernels the peer runs, which compile with
@@ -476,8 +676,22 @@ owner's serve, or the owner's decision.
 - [ ] Give `hc8_gr.cu`'s down half a native sm_89 design, which is what the cluster buys, and measure
       it against the tiled `fused_gr_read_multi` path an Ada build runs today; the sync only opened
       the gate, and no Ada number exists for this path.
-- [ ] Tell the owner their serve config needs `max-running` where it now writes `parallel` before it
-      restarts on this branch: upstream refuses the old key, so the 2-slot peer serve would not start.
+- [ ] **Tell the owner their serve command line has to lose `--batch 2` before it restarts on this
+      branch's engine.** This was inferred from the retired `parallel` config key and is now proven, in
+      the parser and not by a guess: `--batch` appears in no parser in `src/` (nor does `--parallel`),
+      `--max-running` is the flag that exists (`src/program/cli/arguments.cpp:118`), and an unknown flag
+      is a hard error - `basalt: error: unknown argument: --batch`, then `usage()`, then `return 2`
+      (`arguments.cpp:244-247`) with the comment saying why: a typo'd flag that ran anyway looks like a
+      working run. Checked flag by flag against the running serve's own command line
+      (`--serve --model ... --resident-experts --vram-reserve-mib 512 --peer-reserve-mib 256 --kv int8
+      --max-context 204800 --batch 2 --vision --gpu 0,1 --gpu-mode peer --grammar on`): every one of them
+      is parsed here except `--batch`. Two paths, two messages - a serve **config file** is checked
+      against the engine's own `--list-flags` before launch (`serve/config.py:33-42`, and the engine only
+      answers it as the sole argument, `src/program/cli/startup.cpp:113`), so a retired key there fails
+      with a named `ValueError`; a raw command line dies in the engine with the usage block. So: rename
+      `--batch 2` to `--max-running 2` (or drop it, which makes it one slot), and do the same in the
+      config file where it says `parallel`. Nothing in the merge is at fault - upstream retired both
+      names - but the restart that follows this branch landing is where the owner meets it.
 - [ ] The fork's README front page still says Python 3.10+ while the merged `serve/server.py` refuses
       anything below 3.12, the way upstream's own README now says. The front page is the fork's and
       stays as the owner wrote it; the divergence is the owner's call, not the sync's.
@@ -519,7 +733,9 @@ the `NoFinish` stub is dead code under `--Werror`), and `moe_fp4.cu`'s `fp4::run
 `BASALT_CUDA_CC < 120` stub, which fails any non-Blackwell link. The suite that followed closed clean:
 `native_grouped_parity` was a latent sm_90 stream stage reached from a test on an Ada build (gate landed,
 `kStreamUsable` in `grouped_impl`), and everything else that looked red reran clean once the VRAM was
-free. `prefill_width_test` passing is what settles the per-shape pinned cuBLAS algorithm (#132) on Ada.
+free. `prefill_width_test` passing is what settles the per-shape pinned cuBLAS algorithm (#132) on Ada -
+on Ada only, as it turns out: the same test is red on the Blackwell card in the rerun above, on its two
+narrow shapes, with `prefill_hc_up_mix_test` failing beside it.
 
 ## Two dropped fork lines, recorded before they are forgotten
 
