@@ -259,22 +259,71 @@ cause that is already in this plan, and one is not a failure at all:
   why the build was the wrong one: this build has no `PEER_BLACKWELL`, so the peer card executed the
   main card's `compute_89` PTX JIT-compiled for sm_120 - 8.8 TFLOP/s and 40 MACs per SM-cycle against
   the main card's 76.4 and 154. The peer's own numbers belong to a `build-peerbw-89` run.
-- `prompt_split_state_test`, `dec_gdn_parity`, `dm_table_put_parity`, `dec_commit_finisher` - no cause
-  established from this log, and the log itself cannot be read for order: `T={2,7,6,1,2,7basalt:
+- `dec_gdn_parity`, `dm_table_put_parity`, `dec_commit_finisher`, `prompt_split_state_test` - taken one
+  at a time in the round below, because a batch log cannot be read for order: `T={2,7,6,1,2,7basalt:
   error: ...` is stderr cutting into block-buffered stdout, and a segfault loses its buffered output
-  entirely, so neither the point where `dec_gdn_parity` stopped nor the absence of any line from
-  `dm_table_put_parity` is evidence. Each needs one run alone with `stdbuf -o0`, and the segfault one
-  with `compute-sanitizer`. `prompt_split_state_test`'s shape is at least specific: every plain case
-  and `fp16 KV streamed` pass, while quantized streamed and every `elastic-grouped` case fail at the
-  same byte-for-byte comparison of the moved state - a layout expectation, not numeric drift, and the
-  fork's elastic floor is what chooses layouts on a 16 GB card.
+  entirely, so neither the point where `dec_gdn_parity` stopped nor the silence of
+  `dm_table_put_parity` was evidence.
 
-- [ ] Finish what the 11:00 GPU run could not: the CUDA suite from `build-peerbw-89`, which is the
-      build this machine's serve actually runs, so the peer's kernels are its own; the four tests whose
-      cause the buffered log could not settle, one at a time with `stdbuf -o0` and
-      `compute-sanitizer` for `dm_table_put_parity`; a live serve start on this branch's engine, whose
-      window-graph headroom and elastic floor a CPU gate cannot see; and the serve tests with 8080
-      free, which the owner has not run yet. `prefill_width_test` is the part that is settled.
+## Round two, one test at a time
+
+The owner ran the four separately, and the peer tests from `build-peerbw-89` - the build this
+machine's serve actually runs. Two causes are settled, and one of them is not ours:
+
+- `dm_table_put_parity` under `compute-sanitizer --tool memcheck`: **IDENTICAL, ERROR SUMMARY: 0
+  errors**; it did not even reproduce. The kernel log says where the batch run died -
+  `dm_table_put_pa[365965]: segfault at 5c4cfdd9c810 ... in libnvidia-ptxjitcompiler.so.620.73.04` -
+  inside the driver's PTX JIT, which runs at all only because an sm_89 build hands `compute_89` PTX to
+  the sm_120 peer. That path is the slow one (8.8 TFLOP/s), it is what `peer_share_parity` had been
+  measuring, and here it is what crashed; from `build-peerbw-89` both peer tests **pass** (37.4 s,
+  14.7 s) with nothing to JIT. One segfault on this box in seven days, no MCE, no EDAC, no
+  uncorrectable-memory event - the owner's RAM stays a live suspect for the day's two transient
+  compiler faults (this JIT and the assembler's `junk at end of line` on `mmq_q6_k.cu` at 05:30),
+  neither reproduced and neither a fault in Basalt's code.
+- `dec_gdn_parity` unbuffered runs every case to the last section - all bitwise, CPU error at most
+  2.5e-06 - and dies in the 32-row dense case, on a contract mismatch the fork left behind.
+  `dec_gdn_rec` admits 17..32 rows at `n_embd == 5120` because upstream's cluster path has a
+  `rec_tree32_kernel` for exactly that window; this build's `#else` hands the recurrence to
+  `dec_gdn_rec_split`, whose own ceiling is `kDecMaxT` = 16 rows, so an admitted call was killed two
+  lines later by a message naming the wrong function and `std::exit(1)`. The admission is now
+  conditional on the branch that implements it; what is missing is Ada's wide window.
+- `dec_commit_finisher` is a race, and the two runs prove it rather than suggest it: the epoch loop is
+  driven by `std::mt19937 rng(23)`, so both runs drew the same 200 (n_keep, variant) pairs and failed
+  at different epochs (run one 2, 28, 43, 50, 62, 83, 161, 184, 211; run two 10, 25, 43, 45, 68, 88,
+  90, 109, 175, 181, 202, 229). In the deterministic section only variant 3 failed - the finisher
+  launched 300 µs into the commit - while `finisher chain (200 epochs, no host sync)` stayed BITWISE
+  and `finisher with nothing pending touches nothing` stayed OK, so what disagrees is the state read
+  while the commit is in flight. The finisher is not test-only:
+  `src/models/qwen4exp/decode/verify/record_inputs.cpp:54` launches it in the verify path.
+- `prompt_split_state_test` failed in a different place per build - `hybrid K8V4 KV` at line 192 from
+  `build-peerbw-89`, `hybrid K8V4 KV elastic-grouped` at line 226 from `build-sync-89` - and the tail
+  of FAILED cases is one failure, the harness's flag being sticky. What is common is K8V4, and the
+  format is upstream's, not the fork's (`kv_k8v5.cuh` and its K8V4 sibling are in `upstream/main`), so
+  it is either Ada-specific behaviour or a shared bug. The second card answers that directly.
+
+
+- [ ] Split fork gap from shared bug on the second card, which is a Blackwell one: the three open cases
+      from the cc-120 build under `CUDA_VISIBLE_DEVICES=1` - `dec_commit_parity --finisher` (the race),
+      `prompt_split_state_test` (K8V4) and `dec_gdn_parity`, whose 32-row case must pass there because
+      the cluster tree kernel is what makes that window legal. Whichever way each lands halves the work
+      afterwards: an Ada design here, an upstream report there.
+- [ ] Give `dec_gdn_rec` an Ada wide window, 17..32 rows at `n_embd == 5120`, or settle that no Ada
+      model needs it and cap the callers at `kDecMaxT` instead. `src/dense/forward.cpp:330` is the
+      runtime caller and `src/dense/session.cpp:765` gates a batch at 16 rows, so the cap may already
+      hold in the engine; the test asks for 32 on purpose.
+- [ ] Chase the finisher race to a mechanism. Everything in `gdn_commit.cu` and `verify_kernels.cu` is
+      arch-independent - there is no `BASALT_CUDA_CC` branch in it - so Ada changes timing, not code.
+      The failure appears where the finisher is launched while the commit runs, and the rig's control
+      words travel through mapped host memory (`mapped<int32_t>(32, &r.d_epoch)`), which is where a
+      missing system fence and a memory fault look identical.
+- [ ] Give the owner a way to settle the RAM question without trusting one crash: `memtest86+` from the
+      bootloader (188 GB is hours for a pass) or, with the serve stopped, a userspace pattern run; and
+      `sudo dmidecode -t memory` to see whether an XMP/EXPO profile is driving the kit beyond the
+      configured speed, which is where "a compiler segfaults once a day" usually comes from. Neither
+      the JIT crash nor the assembler's complaint has reproduced, which is itself a signature.
+- [ ] A live serve start on this branch's engine, whose window-graph headroom and elastic floor a CPU
+      gate cannot see, and the serve tests with 8080 free, which the owner has not run yet.
+      `prefill_width_test` is the part of the 11:00 run that is settled.
 - [ ] Decide how a GPU test says "this card cannot do it". `basalt_gpu_test` is a two-line function
       around `_basalt_labelled_test`, and every test that declines answers 77, so the skip code could
       belong there once instead of in 22 registrations that are missing today; the alternative is one
