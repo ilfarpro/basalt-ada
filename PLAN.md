@@ -409,6 +409,24 @@ the `NoFinish` stub is dead code under `--Werror`), and `moe_fp4.cu`'s `fp4::run
 `kStreamUsable` in `grouped_impl`), and everything else that looked red reran clean once the VRAM was
 free. `prefill_width_test` passing is what settles the per-shape pinned cuBLAS algorithm (#132) on Ada.
 
+## Two dropped fork lines, recorded before they are forgotten
+
+Deleted on the owner's word on 2026-12-05, both outside the sync's scope, neither merged here - their 19
+commits exist only in `../basalt-removed-branches.bundle` (`git fetch ../basalt-removed-branches.bundle
+'refs/heads/*:refs/heads/removed/*'` brings them back to look at):
+
+- `resident-ram-peak`, 14 commits, ending in "a load that runs out of RAM stops its copy, not its start" -
+  the behaviour a machine with a 5.9 GiB expert pool needs when a plan reads the room wrong. The open item
+  about the pinned RAM the engine plans is the same territory; it now has no code behind it in this branch.
+- `dsh-12ec4fb1-fa69`, 5 commits: the hybrid CPU read (a flat `cpu_capacity` on an Intel hybrid made the
+  10%-gap rule see one class of cores, so this 8P+12E box sized its pool as a plain machine - 19 workers
+  where the hybrid rule wants 13; the fix was the `cpu_core`/`cpu_atom` fallback firing wherever the
+  capacities show no gap, hand-verified: `hybrid=1 p_cores=8 p_threads=16 e_cores=12`), the CPU warm-up
+  running cold on mixed-size packs, and the `warm-experts 4` / `pool-workers 19` measurement. It never
+  touched `platform_cpu_test`, so deleting it changes nothing about that test's standing - but the
+  hybrid-CPU section below has lost the only code that answered it, and re-deriving it means reading PMU
+  core lists again on a box where `cpu_capacity` lies flat.
+
 ## A hybrid CPU read as one class
 
 `platform_cpu_test` fails on the machine the sync was built on, for a reason the engine owns rather
