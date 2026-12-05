@@ -269,6 +269,19 @@ new AVX-VNNI + BMI2 row file called only behind `cpu_avxvnni_ok()`, with its abs
 capability `avx_vnni` and 28 of 28 CPUs have it, so the new VNNI path really is exercised here, while
 AVX-512 is absent on the 14700KF, which is why `-LE avx512` stays in the gate.
 
+`d4c6739d` + `fe03cb21` at 16:00 (`89cf753b`), both in `qwen4exp/serve/qfn_vision.cpp`: `vis_set` used to
+move the incoming pictures into the slot before it could fail, so a refused image-table allocation or a
+failed upload left the slot holding pictures whose position rows it never owned; now the state is committed
+only after the upload succeeds, and a failed embedding read puts the previous pictures and row state back.
+This is the `--vision` path our live serve runs, and no test touches it - `grep -rln "vis_set\|slot_embeddings"
+tests/` is empty - so the cpu gate proves the build, not the fix; the first thing that will exercise it is a
+serve with pictures. Gates as before: four builds exit 0 with `bin/` ending sm_89, cpu suite 111/112 with
+`platform_cpu_test` alone, `pytest tools` 538/6, four repo checks, web-log test, ISA isolation 0 functions,
+`--list-flags` byte-identical at 135 lines. What to watch next: upstream has an unmerged
+`feat/cpu-iq-avx512-vnni-bmi2` branch (`fdfd1ef2`) adding `src/kernels/cpu/iq_avx512.cpp` and editing
+`native_expert.cpp` - when it lands, it is the ISA-isolation gate's business, and this 14700KF cannot
+execute it, so our cpu run will only prove it links.
+
 ## The GPU suite on this box: what is red, and whose it is
 
 The first full CUDA-suite run here (serve stopped, `build-sync-89 -L gpu -LE avx512 -j 1`): **154 tests,
