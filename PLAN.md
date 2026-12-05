@@ -422,15 +422,26 @@ lines of the test itself. The second fact matters for who gets to see it: upstre
 support is this fork's own change to that file. Nobody upstream can reproduce an Ada-only flake even if
 they wanted to.
 
-- [ ] Reproduce on pristine upstream: a detached worktree at `../basalt-upstream-check` (HEAD `a52b5798`)
-      built for sm_120, since upstream refuses 89 - the target `prompt_split_state_test`, then six runs on
-      the Blackwell card. If it fails there at the same two checks, the report to upstream has numbers and
-      this fork carries nothing of its own in the area. If it passes six of six, the flake is Ada-side and
-      the arena-pointer theory is the one to instrument: print the pool pointers of `ss` at :170 and :205
-      and compare.
-- [ ] Whatever that shows, keep the destination clear. It is not a workaround for the flake - comparing a
-      buffer against whatever the driver left in it is a defect on its own - and it is the one part of this
-      that upstream has no way to notice on its own hardware.
+- [x] Reproduced on pristine upstream, and the answer is unambiguous. A detached worktree at
+      `../basalt-upstream-check` (HEAD `a52b5798`, built for sm_120 because upstream refuses 89) and six runs
+      on the Blackwell card: **6 of 6 runs failed**, 14 assertion failures, at lines 161, 191, 198 and 225 -
+      the same four checks as our binary at 171, 201, 208 and 235 (our file is upstream's + 10 lines, so the
+      texts match line for line). Our build in the same session: also 6 of 6, 11 failures. So the test is
+      not flaky on this machine, it is broken, always, on the architecture upstream ships for.
+      The one clean Blackwell run we counted as a difference earlier was a sample of one and it misled the
+      reading: the Ada/Blackwell contrast we drew from it does not exist.
+- [ ] What the clear did buy is measurable: line 161/171, the copy-in comparison against the whole session,
+      appears once in six runs upstream and **not once** in six runs with the destination cleared. That is
+      the leftover-bytes class, closed. The other three classes are independent of it and still 6 of 6.
+- [ ] Report drafted at `../upstream-issue-prompt-split.md` (outside the repo, unsubmitted): the two-binary
+      table, the `initcheck` trace, the proposed 2-line mirror of `prompt_split.cpp:134`, and the request to
+      say which side owns the padding invariant. It also asks for one diagnosability change - a byte
+      comparison that prints nothing but "not equal" cannot be debugged from a log, and the sticky per-case
+      flag makes the case list lie. Nothing goes to GitHub without the owner's word.
+- [ ] For this fork's own gates: this test is red on both cards with upstream's own binary, so a red line
+      for it in a sync run is external and means nothing about the merge. The interpretation is recorded
+      here rather than silenced - the test stays in the suite, because it is the only thing that would
+      notice if the copy or the checkpoint format really regressed.
 - [ ] Write up the two shared findings for upstream - the finisher race, with the three-run/same-seed
       evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and `prompt_split_state_test`
       reading bytes it never writes, which makes it pass or fail by what the driver left behind (we clear the
