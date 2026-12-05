@@ -242,6 +242,17 @@ nothing to rebuild, every gate as before.
 the qwen4exp adapter is `gpu_modes` - and every gate as before, with `pytest tools` up to 538 on the new
 registry test and `--list-flags` back holding the same flags in a new order.
 
+`a37ab31a` + `cf6b0c97` at 14:55 (`7b86d54a`), two commits of community data - a 9800X3D NVFP4 run and a
+laptop Ultra 9 275HX run, both Qwen4-35B-A3B, page at 240. No code, so nothing was rebuilt and the four
+build directories kept the sm_89 binaries they already held; every other gate ran: `check_benchmarks.py`
+ok at 240 runs, the four repo checks, `pytest tools` 538 passed / 6 skipped, the web-log test, ISA
+isolation at 0 functions, `--list-flags` byte-identical, cpu suite 110/111 with `platform_cpu_test` still
+the only failure. Two numbers in the new rows are worth naming, not fixing: the X3D run puts prefill at
+64k (8678.6 t/s) *above* its own 16k figure (7611.1), where the other run moves the expected 1.4% the
+other way - two prompt shapes or two orders, most likely, not a speed claim to repeat; and the laptop run
+ships `quant: unknown`, which the new registry accepts by design but which leaves that row uncomparable
+to every other row of its model.
+
 ## The GPU suite on this box: what is red, and whose it is
 
 The first full CUDA-suite run here (serve stopped, `build-sync-89 -L gpu -LE avx512 -j 1`): **154 tests,
