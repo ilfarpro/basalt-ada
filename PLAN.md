@@ -302,11 +302,44 @@ machine's serve actually runs. Two causes are settled, and one of them is not ou
   it is either Ada-specific behaviour or a shared bug. The second card answers that directly.
 
 
-- [ ] Split fork gap from shared bug on the second card, which is a Blackwell one: the three open cases
-      from the cc-120 build under `CUDA_VISIBLE_DEVICES=1` - `dec_commit_parity --finisher` (the race),
-      `prompt_split_state_test` (K8V4) and `dec_gdn_parity`, whose 32-row case must pass there because
-      the cluster tree kernel is what makes that window legal. Whichever way each lands halves the work
-      afterwards: an Ada design here, an upstream report there.
+## The Blackwell A/B
+
+The second card is a 5060 Ti - 36 SMs, sm_120, 16.3 GB - so the same tests from `build-120-peer-ada`
+under `CUDA_VISIBLE_DEVICES=1` run the cluster path on a Blackwell card, one device visible, the
+topology upstream measures on. One of the three is ours, two are not.
+
+- `dec_gdn_parity`: **PASS**, including the case that kills the Ada build -
+  `tree 32 dense geometry CPU max relative error 2.51704453e-06`, then
+  `dec_gdn_parity: PASS (bitwise, columns independent of T)`. The wide window is a fork gap, and that
+  figure is the reference the Ada design has to reach.
+- `dec_commit_parity --finisher`: **FAILED on Blackwell as well** - epoch 20 (variant 3) in the
+  deterministic section, 109 and 223 (variant 4) and 235 (variant 2) in the loop, and
+  `finisher chain (200 epochs, no host sync)`, which stayed BITWISE on Ada, FAILED here. Three runs on
+  one fixed seed, three different sets. The code is upstream's verbatim: `gdn_commit.cu` and
+  `dec_commit_parity.cpp` do not differ from `upstream/main` at all, and our only change in
+  `verify_kernels.cu` is the `pf_l2()` swap in `gdn_commit_lazy_kernel`'s prefetch, which is an L2 hint
+  on a path the `--finisher` sections do not run. The 5060 Ti's 36 SMs hold a commit's kernels in
+  flight far longer than the cards upstream times on, which is why a race hides there and shows here -
+  and a race is still a race.
+- `prompt_split_state_test`: **FAILED on Blackwell too, with three distinct failures** (the sticky flag
+  finally had three to catch), all in the elastic-grouped family - line 199, `got == before[k]`, an
+  array the copy is required not to touch, and line 192 twice, the GDN arena. Every plain case passes
+  there, plain K8V4 included. This is upstream's code verbatim as well: `session_copy_state` and its
+  `qsa_state_copy_cells` live in `decode/session.cpp`, the elastic switch in `decode/layer.cpp`, the
+  copy engines in `core/staged_copy.cpp`, and none of the three differs from `upstream/main`. The one
+  reading that fits both checks is a single write past the range of the 2D strided copy for a
+  `QsaKvGroup`: the neighbour it lands on is another array's cells (line 199) or the GDN arena
+  (line 192). It is also exactly the family `ecbc548c` ("fix 2D strided KV state copy for elastic
+  grouped QsaKvGroup in prompt-split", #1333) claims to have fixed, and both our cards are 16 GB, where
+  the geometry of a shared elastic range depends on how much VRAM was free at allocation.
+
+- [ ] Run `prompt_split_state_test` under `compute-sanitizer --tool memcheck` - on either card, a few
+      minutes - and let it name the kernel and the allocation instead of leaving the out-of-range write
+      as a reading of two byte comparisons.
+- [ ] Write up the two shared failures for upstream - the finisher race, with the three-run/same-seed
+      evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and the elastic-grouped
+      state copy, with the sanitizer's line if it gives one. Drafts stay here until the owner says to
+      publish; nothing goes to GitHub on the sync's own authority.
 - [ ] Give `dec_gdn_rec` an Ada wide window, 17..32 rows at `n_embd == 5120`, or settle that no Ada
       model needs it and cap the callers at `kDecMaxT` instead. `src/dense/forward.cpp:330` is the
       runtime caller and `src/dense/session.cpp:765` gates a batch at 16 rows, so the cap may already
