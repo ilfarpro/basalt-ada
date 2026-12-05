@@ -193,7 +193,8 @@ commit rotates its kept rows by the window's rotary offset, `disk_row_cells()` i
 under `--profile`. No conflict, no fork gate in the files it touched, and the engine's flag list is
 identical across the merge - the check for that is `--list-flags` diffed before and after, which is
 how a renamed flag reaches the tools instead of surprising them later. Four gates clean, `cpu`
-110/111, tools 534 passed / 6 skipped.
+110/111, tools 534 passed / 6 skipped. `ee41e4ac` at 03:00 is data only: two community runs of
+Qwen4-35B-A3B on an RTX 5090, which takes the community page to 235 runs; same gates, same reading.
 
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename and the new elastic floor are
