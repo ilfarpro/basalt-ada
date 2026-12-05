@@ -331,7 +331,7 @@ Verdicts, each with the evidence that earned it:
   upstream's - `src/models/qwen4exp/kernels/verify_kernels.cu` (there is no `gdn_commit.cu`, an earlier
   reading here named one) and the test are byte-identical to `upstream/main`, with no `BASALT_CUDA_CC`
   branch in it, so a card changes timing, not code: a 36-SM card holds a commit's kernels in flight long
-  enough to show what a faster card hides. The production caller is `decode/verify/record_inputs.cpp:51`.
+  enough to show what a faster card hides. The production caller is `decode/verify/record_inputs.cpp:52-54`.
   One caveat, learned the hard way while checking the claim: that file does carry a fork delta - `pf_l2`
   where upstream issues `cp.async.bulk.prefetch.L2.global` - but inside `gdn_commit_lazy_kernel`'s
   read-ahead, while the finisher rig runs `gdn_commit_layers_dyn` and `gdn_commit_finish`. So the verdict
@@ -386,9 +386,10 @@ checkpoint's `state_a` is the whole GDN arena and so ships bytes that were never
       about the merge. The test stays in the suite: it is the only thing that would notice a real
       regression in the state copy or in the checkpoint format.
 - [ ] Publish the two reports when the owner says the word. The `prompt_split_state_test` one is written and
-      held at `../upstream-issue-prompt-split.md`, outside the repo; the finisher-race one still needs
-      writing, and its evidence is the three-runs-one-seed table and the launch at
-      `decode/verify/record_inputs.cpp:54`.
+      held at `../upstream-issue-prompt-split.md`, outside the repo, and the finisher-race one is written and
+      held at `../upstream-issue-finisher-race.md` - the three-runs-one-seed table, the mapped control block,
+      and the two questions we cannot answer from a fork (is a mid-commit launch specified at all, and is the
+      control block read with system scope). Neither goes out without the owner's word.
 - [ ] The destination clear stays as its own commit, `227ee9e7` - nine lines, this file only, reverse-patch
       verified clean against HEAD. Decided with the owner on 2026-12-05: keep the closed class now, and when
       upstream lands their own fix, `git revert 227ee9e7` leaves the test byte-for-byte theirs again. A merge
