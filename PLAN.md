@@ -389,6 +389,48 @@ random and distinct outside the copied range.
       lines 192, 199 and 226 stop failing, and they stop failing on every run, not on one run in four - a
       pass that comes and goes means the undefined bytes were not the whole story, and then the finisher's
       neighbour, a real race, becomes the better suspect for this test too.
+
+## Six runs, and the flake is upstream's to fix
+
+The clear was real but partial. Six runs on the Ada card after it: four failed, and only at two checks -
+`prompt_split_state_test.cpp:201` (the GDN arena after the copy) and `:208` (the QSA arrays of the layers
+below the prompt range, which the copy must not move). Lines 192/199/226 in the same grep came from **stale
+logs of the pre-fix runs**, and one line of the file's own numbering moved by the nine lines the clear
+added, so 192 and 201 are the same check. One clean run on the Blackwell card, which is a sample of one and
+not a result.
+
+Three theories died reading the code, and they are worth keeping as dead so they are not reopened:
+
+- the copy cannot corrupt a neighbour layer, because each grouped state addresses its own tenant of the
+  shared arena (`pool_array`: `grp->arena->array(tenant[i]) + tenant_at[i] * kv_pb[i]`, layer.cpp:669), so
+  a `page_mul` pitch walks only its own slots;
+- it is not `StagedCopy::wait()` being one-sided (it syncs only the destination stream) because both
+  failing checks read the destination;
+- `idx_pooled` is not strided-when-grouped: `qsa_state_zero` clears it contiguously and the copy moves it
+  contiguously, so the two agree.
+
+What is left standing: the test reads the arrays twice - `before[k]` at :170 and `got` at :205 - and an
+elastic arena's pointers are not promised to be the same in both calls. If a mapping grows in between, the
+two snapshots name different windows, and the run fails or passes by how much memory was free at
+allocation. That is the only mechanism found so far that fits a seed-fixed test whose result still moves.
+
+Why this one is upstream's, not ours, in two facts rather than an opinion: `git diff upstream/main` on
+`src/core/staged_copy.cpp`, `src/models/qwen4exp/decode/layer.cpp` and `decode/session.cpp` is **empty** -
+the whole mechanism is verbatim upstream - and the only fork change in the four files involved is the 22
+lines of the test itself. The second fact matters for who gets to see it: upstream's
+`cmake/target_arch.cmake` accepts only 12.0 and 12.1, so **upstream cannot build for sm_89 at all**; Ada
+support is this fork's own change to that file. Nobody upstream can reproduce an Ada-only flake even if
+they wanted to.
+
+- [ ] Reproduce on pristine upstream: a detached worktree at `../basalt-upstream-check` (HEAD `a52b5798`)
+      built for sm_120, since upstream refuses 89 - the target `prompt_split_state_test`, then six runs on
+      the Blackwell card. If it fails there at the same two checks, the report to upstream has numbers and
+      this fork carries nothing of its own in the area. If it passes six of six, the flake is Ada-side and
+      the arena-pointer theory is the one to instrument: print the pool pointers of `ss` at :170 and :205
+      and compare.
+- [ ] Whatever that shows, keep the destination clear. It is not a workaround for the flake - comparing a
+      buffer against whatever the driver left in it is a defect on its own - and it is the one part of this
+      that upstream has no way to notice on its own hardware.
 - [ ] Write up the two shared findings for upstream - the finisher race, with the three-run/same-seed
       evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and `prompt_split_state_test`
       reading bytes it never writes, which makes it pass or fail by what the driver left behind (we clear the
