@@ -317,6 +317,33 @@ amortizes over four times the tokens and only quadratic attention takes the gain
 the rule says - measure the odd number against the distribution - but against the distribution, not against
 what seemed obvious at four rows.
 
+`149d900e` and the 36 before it at 22:43 (`19a46b60`), the biggest pull of the day, and its one conflict was
+in a test: `gqa_attn_parity.cpp` freezes the decode kernel's hashes, upstream added the device-table path's
+hash to that check, and the fork keeps a second set for a target older than sm_120. Both intents stay - the
+new dev comparison reads against the selected set - so an Ada run checks the hashes Ada's codegen produces
+and Blackwell checks upstream's. Content, in brief: `--reproducible` (greedy requests replayed one at a time,
+plans with the driver's link rate, fixes the adaptive tier's steps, keeps the prompt split's first cut,
+prices draft windows by prior shape); deepseek41 gets lossless `drawn_drafts` rejection sampling for DSpark,
+split-mode prompt PeerShare and a windowed short-prompt path; the mid chain stamps only the first seven tiles
+of a CTA and its qkv-first split holds on any grid with as many other CTAs as rec ones; DFlash 2 gathers only
+its anchor's embedding row and walks candidates over precomputed pair scores; `candidate_path` walks alone
+past a grid's height; NVML free memory unconditionally on paged drivers; the platform budgets
+`MADV_HUGEPAGE`, skips lowmem-reserved DMA32 when Normal exists, rolls back a failed madvise; CPU kernels
+gain AVX-512 VNNI and BMI2 `pdep` grid decode; a shared window clock for every model's decode gaps.
+Gates: four builds exit 0, `bin/` sm_89 at 22:43, cpu suite 118/119 (count up three, `platform_cpu_test`
+alone), `pytest tools` 540/6, repo checks, web-log, ISA isolation **0 functions** - the new AVX-512 VNNI and
+BMI2 code stays inside the dispatched kernels, which is what that gate exists for and what this CPU without
+AVX-512 depends on. `--list-flags` grew by `--reproducible` and lost nothing: the first change to the list in
+three days of pulls, an addition with no old name left behind, and `serve/config.py:33` asks the binary for
+its own flags, so the serve takes the new one without a patch.
+Checked rather than assumed, because it is where the fork's rules and upstream's new code meet: deepseek41
+declares `peer_ada` (`src/models/deepseek41/adapter.cpp:81`) on the strength of `prefill_ffn.cu` being in
+`BASALT_PEER_KERNEL_SOURCES` (`CMakeLists.txt:844`), and the PeerShare its new split-mode path opens launches
+only `kernels::copy_from_mapped` from `src/kernels/cuda/elementwise.cu`, also in that list
+(`CMakeLists.txt:841`). The declaration does not over-promise for a mixed pair, so the refusal in
+`src/program/gpu_select.cpp:306-312` needs no new entry. That is a reading of the compile list, not a
+measurement: the split prompt share on a Blackwell peer stays unproven here, and proving it wants a free card.
+
 `c4f6454b` and the four before it at 20:45 (`b61ea7ba`), 9 files, +269/-132: `gemm.cu` pins a fixed-order
 split-K algorithm when no split-K 1 algorithm holds at every width, with the pin candidates in fixed
 arrays instead of the search's own containers, and the page gains seven community runs on a 5090 across ten
