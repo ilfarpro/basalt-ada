@@ -303,12 +303,32 @@ that link. Again clean, again every fork marker where it was; four builds exit 0
 cpu suite 114/115 with `platform_cpu_test` alone, `pytest tools` 539/6, repo checks, web-log, ISA 0
 functions, `--list-flags` byte-identical, `check_benchmarks.py` ok at 243 runs.
 
-A pattern in the community rows worth one line here rather than three issues: three of the newest four
+A pattern in the community rows worth one line here rather than three issues: five of the six newest
 report `prefill_64k_tps` **above** their own `prefill_16k_tps` (8901 over 7796 here, 8679 over 7611 in the
 X3D row), while the laptop row moves the expected 1.4% down. A longer prompt does not get cheaper, so the
 suspect is the fixture's order rather than the hardware - 16 k measured with a cold graph or a first-call
-cost included, 64 k measured warm. It is the same shape we dislike in our own benchmarks, and it is not
+cost included, 64 k measured warm. The two rows merged at 19:45 make it stronger, not
+weaker: a desktop 5090 at 18231 over 15440, and a 5090 Laptop on the same Ultra 9 275HX that
+produced the one well-behaved row earlier (6476 under 6568) - same silicon, both directions, so
+the difference is the measurement, not the card. It is the same shape we dislike in our own benchmarks, and it is not
 ours to fix in someone else's submitted row; if we ever ask for a fixture change, this is the example.
+
+`89c94034` and the 23 before it at 19:45 (`b3ba7514`), 38 files, +1461/-131, and the first conflict of the
+day. Upstream moved the elastic KV's room into a `read_room()` lambda that adds the window graphs'
+headroom, re-reads the driver's telemetry after an unmap (paged drivers report late), and retries the
+expert cache's tail cut when unmapping frees less than asked - all three in the same lines where the fork
+substitutes its `elastic_floor_mib()` for the asked reserve. Resolution keeps both: their lambda, our
+floor, so the file's whole diff against `upstream/main` is that one rule in five places. Verified by
+reading that diff, not by hoping.
+Everything else in it: deepseek41 aliases disjoint prefill scratch (19*n to 11*n); inkling2 decides the
+peer prefill arena per layer from the two cards' rates and indexes its staging mask by slot, not expert id;
+serve reconfigures stdout/stderr to UTF-8 for Windows wrappers; `verify_pack` splits merged source tensors
+as the converter does; grammar tolerates dangling `$ref`s; the draft-cumulative bin table is recalibrated
+to measured acceptance; CI builds only the models a push changed; Windows links only the shared CUDA
+runtime; two community rows (page at 245). Fork markers all where they were, and the cross-capability
+decline files (`gpu_select.cpp`, `card_model_kernels.hpp`, 50 lines of ours) the merge did not touch at all.
+Gates: four builds exit 0 with `bin/` sm_89 at 19:48, cpu suite 115/116 with `platform_cpu_test` alone,
+`pytest tools` 540 (+1), repo checks, web-log, ISA 0 functions, `--list-flags` byte-identical.
 
 ## The GPU suite on this box: what is red, and whose it is
 
