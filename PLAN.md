@@ -328,6 +328,10 @@ checkpoint's `state_a` is the whole GDN arena and so ships bytes that were never
       held at `../upstream-issue-prompt-split.md`, outside the repo; the finisher-race one still needs
       writing, and its evidence is the three-runs-one-seed table and the launch at
       `decode/verify/record_inputs.cpp:54`.
+- [ ] The destination clear stays as its own commit, `227ee9e7` - nine lines, this file only, reverse-patch
+      verified clean against HEAD. Decided with the owner on 2026-12-05: keep the closed class now, and when
+      upstream lands their own fix, `git revert 227ee9e7` leaves the test byte-for-byte theirs again. A merge
+      that adds their call beside ours is harmless too - clearing twice is the same state.
 - [ ] Make the byte comparisons say where: the first differing offset, and the row or page it belongs to.
       A `not equal` without a position is undebuggable from a log, ours or theirs.
 
