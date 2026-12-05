@@ -210,10 +210,28 @@ checkpoint paths from the command line instead of another machine's disk. Page a
 535 passed with the sync's new case, everything else as before. That last commit tripped upstream's
 own stderr-logging check; `802568f7` is the fork's fix, described with the open item below.
 
+`c6cf183b` at 05:30, two commits, and the first case of the fork and upstream fixing the same thing
+apart: upstream reached the `dfly_real` usage lint on their own and their shape - one print before the
+dispatch, no helper - is the one kept, so the fork's `usage()` retires and the file is upstream's
+again, nine hits, `check_stderr_logging.sh` ok. The other commit is `dd47fbf9` (upstream's #1369) and
+it belongs to this box: the peer's architecture is added to a set of kernel sources by writing their
+`COMPILE_OPTIONS`, the mmq line wrote the same property for files inside that set, and only one of
+the two values survived. This machine's installed build reads, for the mmq instances,
+`--generate-code=arch=compute_120,code=sm_120` with no `--use_fast_math`; after the append the object
+carries the peer's arch, the main card's arch and fast math - read off the ninja rule and off
+`cuobjdump --list-elf`, sm_89 and sm_120 both, in the `PEER_BLACKWELL` build and in the cc-120
+`PEER_ADA` mirror. The fork already appends for `q80_vhead.cu` for exactly this reason. One gate
+complaint on the way: an assembler error on `mmq_q6_k.cu`'s generated `.s` in the cc-120 build, which
+did not reproduce rebuilding that one file and did not reappear in a second full pass.
+
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename, the new elastic floor and the
       pinned per-shape prefill algorithm (`prefill_width_test`, #132) are the parts a CPU gate cannot
       touch, and the fork's floor needs its numbers re-checked against a real batched start.
+- [ ] Read the next restart of the owner's serve against two changes the CPU gates could not feel:
+      the pinned RAM the engine plans (upstream stopped sizing a long-term pin from `MemAvailable`,
+      which counts CMA pageblocks) and the MMQ kernels the peer runs, which compile with
+      `--use_fast_math` for the first time since `dd47fbf9`. Both change numbers, not correctness.
 - [ ] Give `hc8_gr.cu`'s down half a native sm_89 design, which is what the cluster buys, and measure
       it against the tiled `fused_gr_read_multi` path an Ada build runs today; the sync only opened
       the gate, and no Ada number exists for this path.
