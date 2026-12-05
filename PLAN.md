@@ -364,27 +364,35 @@ recycles, and invisible on a big idle card handed fresh pages.
 every VMM extent), so the machinery for "new bytes are zero before any other stream can read them"
 exists one file away; the session arena simply never asks for it.
 
-Two ways to end this, and they are not the same decision:
+`initcheck` named it: **uninitialized reads, and the reader is the test itself** - "Uninitialized access
+to 0x1001f822e00 on access by cudaMemcpy source", in `get()`, over a 368,640-byte snapshot, one address
+every 32 bytes. That is why `memcheck` had nothing to say: it checks bounds, not definitions. The even
+stride says these are the regularly spaced tails inside the arrays - the bytes between what a kernel
+writes - and not one hole somewhere.
 
-- **Define the bytes in the product** - one clear of the arena when a session is built. The cost is one
-  `cudaMemset` per session creation at load time. It also makes the checkpoint format honest: `state_a`
-  is the whole GDN arena, so a checkpoint today ships bytes that were never written and restores them
-  into another session's padding, which means two saves of one logical state need not match.
-- **Define the comparison in the test** - compare only the range a copy is defined to move, leaving the
-  padding out. Cheaper, and it leaves the checkpoint's undefined bytes shipping.
+The product turned out to be the one that is right. `session_zero` (`src/models/qwen4exp/decode/session.cpp:288`),
+`slot_state_zero` (`:211`) and `prompt_session_clear` (`:364`) exist exactly because this state must not be
+left as it was found - the comment in `session_zero` says a stale conv row "is a real contribution and not
+a zero" - and the serve path clears the destination of every handoff before it copies into it
+(`src/models/qwen4exp/serve/prompt_split.cpp:134`). The test cleared only the prompt session and never the
+whole session, so its destination was the one buffer in the system that nobody had undertaken to define,
+and three of its comparisons were reading the allocator's leftovers. So the two options written above were
+the wrong pair: there was a third, which is to make the test run the sequence the product runs.
 
-The first is the one that fits how the state is used - a checkpoint that is compared, transferred and
-restored byte for byte has to own all its bytes - so the plan is: confirm with `--tool initcheck`, then
-zero the arena at session creation and keep the test as it is, because the test is asking for exactly
-the guarantee it should get.
+Fixed that way - `session_zero(ss, g, nullptr, nullptr)` before the fill, mirroring `prompt_split.cpp:134`,
+test-only, no product change. Zeroed, those bytes become a value the copy is required not to change, which
+is a better assertion than "whatever was there", and it keeps its teeth because the filled bytes are still
+random and distinct outside the copied range.
 
-- [ ] `compute-sanitizer --tool initcheck` on the same binary, to have the tool name the never-written
-      arrays rather than leaving it to the reading of three comparisons.
-- [ ] Then: zero the session arena where it is taken, and re-run `prompt_split_state_test` several times
-      on both cards - the pass must be stable, not one run in four.
+- [x] `compute-sanitizer --tool initcheck` - done, and it named the reads as above.
+- [ ] Re-run `prompt_split_state_test` three times on each card after the fix. The prediction is specific:
+      lines 192, 199 and 226 stop failing, and they stop failing on every run, not on one run in four - a
+      pass that comes and goes means the undefined bytes were not the whole story, and then the finisher's
+      neighbour, a real race, becomes the better suspect for this test too.
 - [ ] Write up the two shared findings for upstream - the finisher race, with the three-run/same-seed
-      evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and the session arena
-      that is compared byte for byte without ever being written. Drafts stay here until the owner says to
+      evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and `prompt_split_state_test`
+      reading bytes it never writes, which makes it pass or fail by what the driver left behind (we clear the
+      destination as the serve path does; upstream still does not). Drafts stay here until the owner says to
       publish; nothing goes to GitHub on the sync's own authority.
 - [ ] Give `dec_gdn_rec` an Ada wide window, 17..32 rows at `n_embd == 5120`, or settle that no Ada
       model needs it and cap the callers at `kDecMaxT` instead. `src/dense/forward.cpp:330` is the
