@@ -116,18 +116,12 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
     return bad ? 1 : 0;
 }
 
-// Both invocations in one text: the checkpoints come from the command line, so a wrong call is worth
-// answering with the whole usage rather than the half the caller typed.
-static void usage(const char* argv0) {
-    std::fprintf(stderr, "usage: %s DIR DFLY.safetensors DENSE.safetensors\n       %s --pack PACK DFLY.safetensors\n", argv0, argv0);
-}
-
 int main(int argc, char** argv) {
-    if (argc >= 2 && std::string(argv[1]) == "--pack") {
-        if (argc < 4) { usage(argv[0]); return 2; }
-        return check_pack(argv[2], argv[3]);
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: %s DIR DFLY.safetensors DENSE.safetensors\n       %s --pack PACK DFLY.safetensors\n", argv[0], argv[0]);
+        return 2;
     }
-    if (argc < 4) { usage(argv[0]); return 2; }
+    if (std::string(argv[1]) == "--pack") return check_pack(argv[2], argv[3]);
     const std::string dir = argv[1];
     const std::string dfly_path = argv[2];
     const std::string dense_path = argv[3];
