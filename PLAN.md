@@ -337,14 +337,54 @@ topology upstream measures on. One of the three is ours, two are not.
   `QsaKvGroup`: the neighbour it lands on is another array's cells (line 199) or the GDN arena
   (line 192). It is also exactly the family `ecbc548c` ("fix 2D strided KV state copy for elastic
   grouped QsaKvGroup in prompt-split", #1333) claims to have fixed, and both our cards are 16 GB, where
-  the geometry of a shared elastic range depends on how much VRAM was free at allocation.
+  the geometry of a shared elastic range depends on how much VRAM was free at allocation.  *(Dropped two
+  sections down: the sanitizer found no bounds error, and the family was largely a sticky-flag cascade.)*
 
-- [ ] Run `prompt_split_state_test` under `compute-sanitizer --tool memcheck` - on either card, a few
-      minutes - and let it name the kernel and the allocation instead of leaving the out-of-range write
-      as a reading of two byte comparisons.
-- [ ] Write up the two shared failures for upstream - the finisher race, with the three-run/same-seed
-      evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and the elastic-grouped
-      state copy, with the sanitizer's line if it gives one. Drafts stay here until the owner says to
+- [x] Run `prompt_split_state_test` under `compute-sanitizer --tool memcheck` - done on both cards:
+      **`ERROR SUMMARY: 0 errors` on each**. The out-of-range write was wrong, and so was the narrowing
+      to the elastic-grouped family: that family was mostly the sticky failure flag cascading, one real
+      failure printing FAILED for every case after it. What is left is 1 to 3 failed checks per run, at
+      three different sites, on either card, with and without the sanitizer.
+
+## The state arena is nobody's bytes
+
+`prompt_split_state_test` compares whole buffers byte for byte - the GDN arena at line 192, the QSA
+arrays at line 199, a checkpoint's `state_a` at line 226 - and the bytes it compares are not all defined.
+`session_init` takes an arena from its caller and carves it with a pointer bump
+(`src/models/qwen4exp/decode/session.cpp:77`), which writes nothing; the test's arena comes from a bare
+`cudaMalloc` (`tests/core/prompt_split_state_test.cpp:127`) and the engine's does too
+(`src/models/qwen4exp/load/sessions.cpp:199` and `:235`). So every row the copy does not reach holds
+whatever the driver left in that recycled memory, and the expectation is built from a *different*
+allocation's leftovers. That is the whole odd pattern at once: identical inputs (`g_rng(7)`, a fixed
+seed, so every run feeds the same bytes), different failing check every run, on both architectures, and
+clean under a tool that checks bounds but not definitions. It is worst on 16 GB cards, where the pool
+recycles, and invisible on a big idle card handed fresh pages.
+
+`ElasticArray` clears what it maps (`src/core/elastic_array.cpp:17`, both the `cudaMalloc` fallback and
+every VMM extent), so the machinery for "new bytes are zero before any other stream can read them"
+exists one file away; the session arena simply never asks for it.
+
+Two ways to end this, and they are not the same decision:
+
+- **Define the bytes in the product** - one clear of the arena when a session is built. The cost is one
+  `cudaMemset` per session creation at load time. It also makes the checkpoint format honest: `state_a`
+  is the whole GDN arena, so a checkpoint today ships bytes that were never written and restores them
+  into another session's padding, which means two saves of one logical state need not match.
+- **Define the comparison in the test** - compare only the range a copy is defined to move, leaving the
+  padding out. Cheaper, and it leaves the checkpoint's undefined bytes shipping.
+
+The first is the one that fits how the state is used - a checkpoint that is compared, transferred and
+restored byte for byte has to own all its bytes - so the plan is: confirm with `--tool initcheck`, then
+zero the arena at session creation and keep the test as it is, because the test is asking for exactly
+the guarantee it should get.
+
+- [ ] `compute-sanitizer --tool initcheck` on the same binary, to have the tool name the never-written
+      arrays rather than leaving it to the reading of three comparisons.
+- [ ] Then: zero the session arena where it is taken, and re-run `prompt_split_state_test` several times
+      on both cards - the pass must be stable, not one run in four.
+- [ ] Write up the two shared findings for upstream - the finisher race, with the three-run/same-seed
+      evidence and the production launch at `decode/verify/record_inputs.cpp:54`, and the session arena
+      that is compared byte for byte without ever being written. Drafts stay here until the owner says to
       publish; nothing goes to GitHub on the sync's own authority.
 - [ ] Give `dec_gdn_rec` an Ada wide window, 17..32 rows at `n_embd == 5120`, or settle that no Ada
       model needs it and cap the callers at `kDecMaxT` instead. `src/dense/forward.cpp:330` is the
