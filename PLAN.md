@@ -282,6 +282,20 @@ serve with pictures. Gates as before: four builds exit 0 with `bin/` ending sm_8
 `native_expert.cpp` - when it lands, it is the ISA-isolation gate's business, and this 14700KF cannot
 execute it, so our cpu run will only prove it links.
 
+`bc703204` and the 21 before it at 17:00 (`c08890a2`): 45 files, +2678/-294, three things at once.
+Grammar prunes illegal drafts and proposes forced continuations, gains zero-copy `copy_drafts` and a
+greedy check, accepts unordered keys in nested tool-call JSON, keeps `DraftPolicy` calibrated with a gate
+on forced extensions, and brings an opt-in `-t grammar` bench fixture. The DFlash 2 draft head scores the
+pack's own draft vocabulary, uploads context rows from a staging copy, and makes plan and bind one
+decision. And `native_q8_0_mmvq_rows` scores Q8_0 rows picked by id on int8 tensor cores -
+`mma.sync.m16n8k32.s8` behind `__CUDA_ARCH__ >= 800`, so Ada runs the tensor-core path rather than being
+gated out of it. Also: the ngram reader submits its reads outside the worker lock, a verify window's PLE
+rows go out as one request, and a prompt's context rows are capped at 768. Clean auto-merge, every fork
+marker greps where it was. Gates: four builds exit 0 with `bin/` ending sm_89 (17:06), cpu suite
+113/114 - the count is up two on upstream's new tests and `platform_cpu_test` is still the only failure -
+`pytest tools` 539 (up one, the grammar bench fixture), four repo checks, the web-log test, ISA isolation
+0 functions, `--list-flags` byte-identical at 135 lines.
+
 ## The GPU suite on this box: what is red, and whose it is
 
 The first full CUDA-suite run here (serve stopped, `build-sync-89 -L gpu -LE avx512 -j 1`): **154 tests,
@@ -313,10 +327,17 @@ Verdicts, each with the evidence that earned it:
 - `dec_commit_parity --finisher` - **upstream's, and a race.** `std::mt19937 rng(23)` draws the same 200
   (n_keep, variant) pairs every run; three runs produced three different epoch sets. In the
   deterministic section only the finisher launched 300 µs into the commit disagrees, while
-  `finisher chain (200 epochs, no host sync)` stays bitwise on Ada and FAILED on Blackwell.
-  `gdn_commit.cu` and the test are verbatim upstream with no `BASALT_CUDA_CC` branch in the path, so a
-  card changes timing, not code: a 36-SM card holds a commit's kernels in flight long enough to show what
-  a faster card hides. The production caller is `decode/verify/record_inputs.cpp:54`.
+  `finisher chain (200 epochs, no host sync)` stays bitwise on Ada and FAILED on Blackwell. The path is
+  upstream's - `src/models/qwen4exp/kernels/verify_kernels.cu` (there is no `gdn_commit.cu`, an earlier
+  reading here named one) and the test are byte-identical to `upstream/main`, with no `BASALT_CUDA_CC`
+  branch in it, so a card changes timing, not code: a 36-SM card holds a commit's kernels in flight long
+  enough to show what a faster card hides. The production caller is `decode/verify/record_inputs.cpp:51`.
+  One caveat, learned the hard way while checking the claim: that file does carry a fork delta - `pf_l2`
+  where upstream issues `cp.async.bulk.prefetch.L2.global` - but inside `gdn_commit_lazy_kernel`'s
+  read-ahead, while the finisher rig runs `gdn_commit_layers_dyn` and `gdn_commit_finish`. So the verdict
+  stands for `--finisher`, and `--lazy` is another matter: upstream's bulk prefetch does not compile for
+  sm_89, which is why `include/basalt/kernels/l2_pf.cuh` walks 128-byte lines here, so anything a
+  lazy-versus-commit difference shows on Ada is fork timing and cannot be quoted at upstream.
 - `prompt_split_state_test` - **upstream's, and not flaky: it fails every run here.** Below.
 
 Two traps in reading this suite, both of which cost time here: the harness's result flag in
