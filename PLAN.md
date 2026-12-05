@@ -236,6 +236,12 @@ refuses a mixed pair. Serve suite 1859 passed with five new tests, everything el
 `fdbc2102` at 09:00, one commit of community data - two Windows RTX 5090 runs, page at 238 - no code,
 nothing to rebuild, every gate as before.
 
+`a52b5798` at 12:35, one commit: a model registry replaces the adapters' community identity (`model_name`,
+`community_kv`, `community_quant`, `pack_quant_label` gone; an unmatched pack is "Unknown"), with its own
+`tools/test_model_registry.py`. No conflict, nothing of ours swallowed - the fork's only override left in
+the qwen4exp adapter is `gpu_modes` - and every gate as before, with `pytest tools` up to 538 on the new
+registry test and `--list-flags` back holding the same flags in a new order.
+
 ## The GPU suite on Ada
 
 The owner stopped the serve at 11:00 and the CUDA suite ran on this box for the first time:
