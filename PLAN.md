@@ -202,7 +202,13 @@ batches - built here, and it joins the GPU gate list, where the chunk-width inde
 what a 204800-context chunked prefill serves on. The serve learns `--session-headers`, reads
 `x-opencode-session` ahead of `x-session-id`, takes a per-request `x-session-conversations: 1` pin,
 and honors the conversation-cache budget in `put_slot`. Gates as before; the serve suite is
-1854 passed with the known 11 failures being the live server on 8080.
+1854 passed with the known 11 failures being the live server on 8080. `6145848a` at 05:00, seven
+commits, is community data and two small code answers: a row whose pack's name carries no format word
+now reads as NVFP4, which for the engine is a `community_quant` the qwen4exp adapter says only for
+Qwen4-35B-A3B - a Qwen3.8 pack keeps saying what its name says - and `hy4flash_dfly_real` taking its
+checkpoint paths from the command line instead of another machine's disk. Page at 236 runs, tools at
+535 passed with the sync's new case, everything else as before. That last commit tripped upstream's
+own stderr-logging check; `802568f7` is the fork's fix, described with the open item below.
 
 - [ ] Run the GPU suite and a live serve start for this sync on a free card, and the serve tests with
       8080 free: the window-graph headroom, the `--max-running` rename, the new elastic floor and the
@@ -216,6 +222,11 @@ and honors the conversation-cache budget in `put_slot`. Gates as before; the ser
 - [ ] The fork's README front page still says Python 3.10+ while the merged `serve/server.py` refuses
       anything below 3.12, the way upstream's own README now says. The front page is the fork's and
       stays as the owner wrote it; the divergence is the owner's call, not the sync's.
+- [ ] Two fixes the fork holds that upstream needs and cannot be given without the owner's approval
+      to push: the retired slots flag in `tools/greedy_identity.py` and `tools/zero_doorbell_check.py`
+      (upstream still starts nothing with them), and `dfly_real.cpp`'s usage split that takes the file
+      over the `tools/stderr_logging.allow` ratchet - the fork folded the two forms into one
+      `usage()` in `802568f7`, upstream's own `check_stderr_logging.sh` is red on theirs.
 
 `sync-upstream-2026-12-03` merges upstream's `main` again (700 commits, to v0.6.2): two models more
 (Qwen3.6-35B-A3B through the qwen35 MoE line, GLM-5.3-Flash), upstream's own peer work - the
