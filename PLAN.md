@@ -296,6 +296,20 @@ marker greps where it was. Gates: four builds exit 0 with `bin/` ending sm_89 (1
 `pytest tools` 539 (up one, the grammar bench fixture), four repo checks, the web-log test, ISA isolation
 0 functions, `--list-flags` byte-identical at 135 lines.
 
+`68d371fe` + `84cc024c` six minutes later (`b5e5cad0`): the DFlash 2 plan now counts what load and bind
+actually allocate (with `tests/models/qwen4exp/dflash2_plan_test.cpp`, the cpu count up to 115), plus one
+community run - 3900X with a 5070 Ti over PCIe 3.0 x16, `h2d_gbps: 14.2`, which is the honest number for
+that link. Again clean, again every fork marker where it was; four builds exit 0 (`bin/` sm_89 at 17:17),
+cpu suite 114/115 with `platform_cpu_test` alone, `pytest tools` 539/6, repo checks, web-log, ISA 0
+functions, `--list-flags` byte-identical, `check_benchmarks.py` ok at 243 runs.
+
+A pattern in the community rows worth one line here rather than three issues: three of the newest four
+report `prefill_64k_tps` **above** their own `prefill_16k_tps` (8901 over 7796 here, 8679 over 7611 in the
+X3D row), while the laptop row moves the expected 1.4% down. A longer prompt does not get cheaper, so the
+suspect is the fixture's order rather than the hardware - 16 k measured with a cold graph or a first-call
+cost included, 64 k measured warm. It is the same shape we dislike in our own benchmarks, and it is not
+ours to fix in someone else's submitted row; if we ever ask for a fixture change, this is the example.
+
 ## The GPU suite on this box: what is red, and whose it is
 
 The first full CUDA-suite run here (serve stopped, `build-sync-89 -L gpu -LE avx512 -j 1`): **154 tests,
