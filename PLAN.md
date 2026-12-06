@@ -11,47 +11,36 @@ This file contains current plan of scheduled work. Read it before picking up a t
 
 > `platform_cpu_test`: **decided not to fix.** Upstream reverted the fix (`26297440` -> `d328c901`) for measured performance; the fork tested it too. The 3 checks stay red on hybrid hosts that publish a uniform `cpu_capacity` (this box). Not actionable.
 
-## GPU test run 2026-12-06 (`ctest -L gpu`, 154 tests)
+## GPU test run 2026-12-06 - post-merge (`ctest -L gpu`, 157 tests)
 
-First pass: 9 failed. On rerun `prompt_split_state_test` passed - **flaky**, noted, not triaged. 8 failures:
+Run on `sync-upstream-2026-12-05` @ `76537ac81` (v0.7.0 merged, sm_89 survival pass), build `build-sync-89`
+(Release, arch 89, `BUILD_TESTING=ON`), live serve stopped, `TMPDIR` unset - and the pre-merge TMPDIR cluster
+(`peer_reassign_test`, `native_dense_ple_key_test`, `file_expert_homes_test`, `file_expert_repin_test`,
+`ple_reader_selftest`) is green with it, as expected; `prompt_split_state_test` (the flaky of the pre-merge run)
+passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the decided-not-to-fix topology),
+`pdl_order` skips (an sm_89 target has no griddepcontrol).
 
-### Failing tests and triage
+**151 of 157 passed. Failing (log: `gpu_ctest_2026-12-06.log` at the checkout root):**
 
-| # | Test | Importance | Cause |
-|---|------|-----------|-------|
-| 1 | `hc8_parity` | **highest** | systematic ~95% rel error in the HC8 8-bit read path - root cause below |
-| 2 | `dec_commit_finisher` | **high** | one 1/240-epoch bitwise diff on the fully serialized variant; protocol verified sound on sm_89 - suspected transient (hardware), see RC5 |
-| 3 | `dec_gdn_parity` | medium | not numeric: test aborts itself - runs the sm_90-only 32-row tree section on an sm_89 build, wrapper `std::exit(1)` - see RC6 |
-| 4-8 | `peer_reassign_test`, `native_dense_ple_key_test`, `file_expert_homes_test`, `file_expert_repin_test`, `ple_reader_selftest` | env | TMPDIR |
-| - | `prompt_split_state_test` | - | flaky: failed in the full run, passed on rerun; no triage |
+| Test | State |
+|------|-------|
+| `hc8_parity` | carried over from the pre-merge run (RC4 below) |
+| `dec_commit_finisher` | carried over (RC5 below); suspected transient - rerun once before triaging (unstable RAM) |
+| `dec_gdn_parity` | carried over (RC6 below) |
+| `dense_tc_parity` | new on the merged tree - the int8-row path under upstream's row-split tiling; not triaged yet |
+| `kv_stream_parity` | new on the merged tree; not triaged yet |
+| `i8_gemm_epilogue_test` | new on the merged tree - the test hits the W8A8 TMA ring the survival pass refuses on Ada (24 tokens, past gemv); not triaged yet |
 
-### Root cause 3: TMPDIR env cluster (tests 4-8) - environment
-
-The test shell exported `TMPDIR=/home/ilfarpro/Code/basalt-ada/build-sync-89/tmp`; that directory does not exist. These tests build fixtures with `std::filesystem::temp_directory_path()`, which honors `TMPDIR` and throws when it is missing - hence `filesystem error: temp_directory_path: No such file or directory [.../build-sync-89/tmp]`. Unrelated to the build or the engine; reruns green after `unset TMPDIR` (or creating the dir). No triage.
+The serve pytest and the decode benchmarks on this tree are owed next (the serve is stopped now: the pre-merge
+run's 11 serve pytest reds were all port 8080 busy, expect them green this pass).
 
 ## GPU failures - root causes (one at a time)
 
-Run on `sync-upstream-2026-12-05` @ `f00b8a75` (upstream/main `6f472f6f` fully merged, nothing new to sync).
-Build: Release, `CMAKE_CUDA_ARCHITECTURES=89`, `BUILD_TESTING=ON`, models default `qwen4exp`. GPUs untouched (live serve kept).
-
-**ctest -L cpu: 119/120 passed.** All 273 registered tests carry a `cpu` or `gpu` label; none slipped out.
-
-**serve pytest (serve/tests): 1868 passed, 11 failed, 19 skipped** (skips: no pack tokenizer, no Pillow, Windows-only cases).
-
-### Failing tests
-
-| # | Test | Importance | Cause |
-|---|------|-----------|-------|
-| 1 | `platform_cpu_test` (ctest, 3 checks) | **high** | real code/test divergence on this host - root-caused below |
-| 2-4 | `test_modelfile.py::Cli::test_vision_flags_reach_model_config`, `test_vision_numbered_card_needs_only_to_exist`, `test_vision_without_sidecar_is_a_startup_error` | env | port 8080 busy |
-| 5-11 | `test_router.py::Startup::*` (7 tests: `every_entry_is_checked_with_its_own_words`, `a_flag_an_entry_refuses_leaves_that_model_out_and_the_others_serve`, `the_models_are_checked_after_the_server_listens`, `every_model_failing_stops_the_start`, `a_context_past_the_maximum_stops_the_start`, `a_flag_no_model_has_stops_the_start`, `a_top_level_flag_a_model_refuses_is_left_out`) | env | port 8080 busy |
-
-### Root cause 1: port 8080 busy (tests 2-11) - environment
-
-All eleven drive `serve.server.main()` with the default port; the live serve on this host holds 8080, so startup aborts with
-`[server] error: port 8080 is in use (--port N)` (serve/server.py) before the checks the tests assert on run - in the
-captured stderr of 8 of them verbatim; in the other 3 `main()` returns before its first mocked call. Not code: expect green
-with the port free (or with the live serve stopped). No triage.
+Root causes below are from the pre-merge run (`f00b8a75`, live serve kept) and hold until re-triaged: the
+serve pytest's 11 reds there were all the live serve holding port 8080 while `serve.server.main()` starts on
+the default port (`[server] error: port 8080 is in use (--port N)` before the asserts run) - environment, green
+with the port free; the run stood 1868 passed / 19 skipped otherwise. RC4/RC5/RC6 are the three GPU reds still
+carried in the post-merge run above; RC2's `platform_cpu_test` is still the CPU suite's only red.
 
 ### Root cause 2: `platform_cpu_test` (tests `the kernel's hybrid CPU lists make the topology hybrid`, `the performance cores are the cpu_core list's`, `the efficient cores are the cpu_atom list's`)
 
