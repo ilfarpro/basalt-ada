@@ -57,7 +57,14 @@ std::vector<float> get(const float* d, size_t n) {
 }
 struct Err {
     double abs = 0, ref = 0;
-    void add(float a, float b) { abs = std::max(abs, (double) std::fabs(a - b)); ref = std::max(ref, (double) std::fabs(b)); }
+    // NaN is poison, not a no-op: std::max keeps the first operand when the second compares false, which silently
+    // dropped every NaN difference (an all-NaN run printed "0.000e+00" and passed).  The ternaries let a NaN in:
+    // once recorded, every later comparison against it is false and the NaN stays - and rel() < anything fails.
+    void add(float a, float b) {
+        const double d = std::fabs(a - b), r = std::fabs(b);
+        abs = d <= abs ? abs : d;
+        ref = r <= ref ? ref : r;
+    }
     double rel() const { return ref > 0 ? abs / ref : abs; }
 };
 int g_fail = 0;
@@ -272,7 +279,11 @@ int main(int argc, char** argv) {
         Err es;   // row slices: cuBLAS may pick another kernel for the narrower product (another summation order)
         for (int64_t t = 0; t < s.T; ++t)
             for (int64_t n = 0; n < s.N; ++n) es.add(y2[t * ldy + n], y1[t * ldy + n]);
-        const bool sliced = es.rel() < 1e-5;
+        // The summation-order gap of two legitimate fp32 products at K = hc*n_embd is arch-dependent: sm_120
+        // measures under 1e-5, an RTX 4080 SUPER measured 1.6e-05/1.7e-05 for the skinny sliced shape (the values
+        // themselves are right: the double reference agrees within 2e-3).  A real slice bug misses by orders of
+        // magnitude, not by two.
+        const bool sliced = es.rel() < 5e-5;
         std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
                     "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
         expect(ex.rel() < 5e-3, "the product against the copy in double");
