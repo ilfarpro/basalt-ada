@@ -29,7 +29,7 @@ passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the de
 | `dec_gdn_parity` | carried over (RC6 below) |
 | `dense_tc_parity` | new on the merged tree - the int8-row path under upstream's row-split tiling; not triaged yet |
 | `kv_stream_parity` | new on the merged tree; not triaged yet |
-| `i8_gemm_epilogue_test` | triaged: it checks the epilogues on every route, and past 8 tokens the only route is the TMA ring - Blackwell-only, refused by the survival pass. Fixed: an sm_89 build now checks the epilogues on the GEMV route (T <= 8, the card's own), prints that note, and skips the ring's sizes. A live rerun of the partial pass waits for the driver (dead again 16:45) |
+| `i8_gemm_epilogue_test` | triaged: it checks the epilogues on every route, and past 8 tokens the only route is the TMA ring - Blackwell-only, refused by the survival pass. Fixed: an sm_89 build now checks the epilogues on the GEMV route (T <= 8, the card's own), prints that note, and skips the ring's sizes. The card-side rerun is pending (the agent's sandbox has no GPU; run `ctest -R i8_gemm_epilogue_test` from `build-sync-89/`) |
 
 The serve pytest and the decode benchmarks on this tree are owed next (the serve is stopped now: the pre-merge
 run's 11 serve pytest reds were all port 8080 busy, expect them green this pass).
@@ -204,3 +204,7 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 
 The build box has unstable RAM (user, 2026-12-06): compiler/test segfaults (nvcc, ptxas, ctest) are hardware noise -
 rerun the exact command once before triaging. Same suspicion already recorded for `dec_commit_finisher` (RC5).
+
+The agent sandbox has no GPU access: `nvidia-smi` and any CUDA call fail inside it with the dead-driver message
+while the card is fine (learned 2026-12-06, twice misread as the driver dying). GPU suites and single-test reruns
+run on the host shell, from the build dir - ctest finds nothing in the checkout root.
