@@ -21,7 +21,8 @@ passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the de
 `pdl_order` skips (an sm_89 target has no griddepcontrol).
 
 **151 of 157 passed; after triage: 154 green (i8, dec_gdn and hc8 fixed + verified on the card), 2 red decided
-hardware (RC5, RC8), 1 red real fork work remains (RC7 dense_tc).** Failing (log: `gpu_ctest_2026-12-06.log` at the
+hardware (RC5, RC8), 1 red real fork work (RC7) fixed with the chunked dense_sk route - card rerun owed.**
+Failing (log: `gpu_ctest_2026-12-06.log` at the
 checkout root):
 
 | Test | State |
@@ -29,7 +30,7 @@ checkout root):
 | `hc8_parity` | **fixed and verified green on the card 2026-12-06 18:33** (`ctest -R hc8_parity`, 0.79 s): native sm_89 hc8 read + NaN/tolerance test repairs (`df189c261`, `32f227c49`); bench baselines in RC4 below |
 | `dec_commit_finisher` | decided transient 2026-12-06 18:00 (RC5): reruns replay nothing - 1 mismatch then 10, epochs all different, grid + no-sync chain BITWISE both runs |
 | `dec_gdn_parity` | **fixed and verified green on the card 2026-12-06 18:12** (`ctest -R dec_gdn_parity`, 3.96 s): the sm_89 build skips the cluster-only 32-row tree section, the tail coverage runs (`82c9d083b`) |
-| `dense_tc_parity` | triaged: RC7 below - the sm_89 fallback for wide int8-row windows keeps the wrong f32 tree on two shapes; numerics clean, the bitwise T-contract broken |
+| `dense_tc_parity` | fixed 2026-12-06 on our side (`7fb036349`, RC7 below): Ada wide I8ROW windows chunk through `dense_sk` - card rerun owed; the wide kernels' Ada arms stay open item 3 |
 | `kv_stream_parity` | decided transient 2026-12-06 18:00 (RC8): two reruns - one clean PASS, one single failure at new pos/block (8383/284 vs 9824/1980, 12444/1308, 15326/1980); no code mechanism found |
 | `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
 
@@ -213,15 +214,14 @@ only route there, and upstream CI never runs the tile-loop layouts for 1001. Eng
 qwen4exp int8-row projections (q, k/v, out, GDN qkv/z) give T-dependent bits on sm_89 - rounding-scale numerics, a
 broken invariant; the live serve on Q5_K weights does not take type 1001.
 
-Fix shape (not applied): v0.7.0's wide kernel family (`launch_wide_one`, dense_tc.cu:1612-1620 - kWideOne/kWideTile/
-kWideS trees) is the pinned-tree wide route; it stages weights and x with `cp.async.bulk` + mbarrier waits, the exact
-mechanisms the tile/one/pair blocks already carry Ada arms for (dtc_stage/dtc_stage_rows, arrival-counted mbarriers,
-test_wait spins - dense_tc.cu:382-415, the pair's arms at :990-1035). Give the wide kernels those arms and ungate the
-two `wide_ok` branches (the `dense_w8a8` gate stays - a different unit, i8_gemm's TMA ring); verify all four trees
-against `dense_sk` in the test, then bench - this is the open-list item 3's design work either way (the tile-loop
-fallback is correct-valued but re-reads the weights once per 8-column chunk). If green is wanted first: chunk sm_89
-wide I8ROW windows through `dense_sk` itself (<= 8 columns a call - bitwise its own decode route, same per-chunk
-weight pass as the tile loop).
+Fix applied first as the bitwise route (2026-12-06, `7fb036349`): `dense_tc`/`dense_tc_pair` chunk a wide I8ROW
+window through `dense_sk` itself (≤ `kMaxCols` columns a call) on Ada builds - each column literally runs its
+decode call's kernel, so the T-contract holds by construction; gate falls back to the tile loop for shapes
+`dense_sk` refuses; pair windows take the two-matrix call. The fast route stays open (open-list item 3): give the
+wide kernel family (`launch_wide_one`, kWideOne/kWideTile/kWideS) the Ada staging arms the tile/one/pair blocks
+already carry (`dtc_stage`/`dtc_stage_rows`, arrival-counted mbarriers, test_wait spins - dense_tc.cu:382-415, the
+pair's arms at :990-1035), ungate the two `wide_ok` branches (the `dense_w8a8` gate stays - different unit), verify
+all four trees against `dense_sk` in the test, then bench. Card rerun owed: `ctest -R dense_tc_parity`.
 
 ### Root cause 8: `kv_stream_parity` - no code mechanism; the transient (hardware) class, reruns decide
 
