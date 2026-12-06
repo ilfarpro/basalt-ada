@@ -1604,12 +1604,12 @@ void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cud
 // overlaps one block's barriers with the other's work
 bool two_ctas(int pb, int n_in) { return 2 * (128 + pb + 16 * (n_in + 16) + 1024) <= 100 * 1024; }
 // the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
-bool wide_ok(int type, const void* w, const void* x, int n_in) {
+[[maybe_unused]] bool wide_ok(int type, const void* w, const void* x, int n_in) {
     return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
            ((uintptr_t) x & 3) == 0;
 }
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
-void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+[[maybe_unused]] void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const PairMat m0{(const uint8_t*) w, y, kNativeI8Row, n_out}, m1{(const uint8_t*) w, y, kNativeI8Row, 0};
     if (one_ok<kNativeI8Row>(w, n_in, n_out)) return launch_wide_nb<6, kWideOne, 4>(m0, m1, x, n_in, ncols, s);   // (24 roles a warp: no shared-memory exchange)
     if (2 * 16 * (n_in / 256) * Fmt<kNativeI8Row>::SB <= 90 * 1024) return two_ctas(2 * 8 * 512, n_in) ? launch_wide<2, kWideTile, 8>(m0, m1, x, n_in, ncols, s)
@@ -1703,6 +1703,21 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         return;
     }
 #endif
+#if BASALT_CUDA_CC < 90   // the tile loop below keeps each shape's own f32 tree, which for int8 rows reproduces the
+                            // pinned one only in the tile layout - and wide shapes need not pick that one.  dense_sk
+                            // IS the pinned tree (dense_sk.cu's header: the int8 path's terms, term for term), so an
+                            // Ada build runs a wide int8-row window through it, up to kMaxCols columns a call: every
+                            // column gets exactly its decode call's bits, and the per-chunk weight pass is the same
+                            // one the tile loop makes.  (The wide kernels' Ada staging arms are the faster route the
+                            // open plan asks for; until they exist this is the bitwise one.)
+    if (ncols > kMaxCols && type == kNativeI8Row && dense_sk_supported(n_in, kMaxCols, n_out, 0, w, nullptr, x)) {
+        const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
+        for (int c0 = 0; c0 < ncols; c0 += kMaxCols)
+            dense_sk(w, y + (size_t) c0 * n_out, n_out, nullptr, nullptr, 0, (const uint8_t*) x + (size_t) c0 * xrow,
+                     n_in, std::min(kMaxCols, ncols - c0), stream);
+        return;
+    }
+#endif
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
@@ -1790,6 +1805,17 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
             basalt::log::error("basalt", "dense_tc_pair wide: %s", cudaGetErrorString(e));
             std::exit(1);
         }
+        return;
+    }
+#endif
+#if BASALT_CUDA_CC < 90   // dense_tc's wide int8-row note above: a pair window runs through dense_sk's two-matrix
+                            // call, which holds the pinned tree for both matrices, for the same reason
+    if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row &&
+        dense_sk_supported(n_in, kMaxCols, n_out0, n_out1, w0, w1, x_q8_1)) {
+        const size_t xrow = (size_t) (n_in / 32) * 36;
+        for (int c0 = 0; c0 < ncols; c0 += kMaxCols)
+            dense_sk(w0, y0 + (size_t) c0 * n_out0, n_out0, w1, y1 + (size_t) c0 * n_out1, n_out1,
+                     (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, n_in, std::min(kMaxCols, ncols - c0), stream);
         return;
     }
 #endif
