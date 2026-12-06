@@ -33,8 +33,8 @@ checkout root):
 | `kv_stream_parity` | decided transient 2026-12-06 18:00 (RC8): two reruns - one clean PASS, one single failure at new pos/block (8383/284 vs 9824/1980, 12444/1308, 15326/1980); no code mechanism found |
 | `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
 
-The serve pytest and the decode benchmarks on this tree are owed next (the serve is stopped now: the pre-merge
-run's 11 serve pytest reds were all port 8080 busy, expect them green this pass).
+The decode benchmarks on this tree are owed next. The serve pytest is dropped (user, 2026-12-06): its 11 pre-merge
+reds were all port 8080 busy - environment, not engine reds.
 
 ## GPU failures - root causes (one at a time)
 
@@ -282,7 +282,7 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 3. **wide verify windows** (dense_tc_wide / dense_sk split-K shapes): the tile loop is correct but re-reads weights;
    measure it, then design the wide Ada kernel if it loses. RC7 pins the constraint: the wide route's f32 tree is the
    test, and the Ada arms of the wide kernels are the shape of the fix.
-4. Rerun the GPU suite and the serve pytest once the build is green, then re-measure the decode benchmarks
+4. Rerun the GPU suite once the build is green, then re-measure the decode benchmarks
    (baseline: `f00b8a75`, PLAN notes of 2026-12-06).
 
 ### Host health
