@@ -60,6 +60,20 @@ hours: the fault is progressing, and with memtest already red at #13 another sui
 measures the RAM, not the code. Nothing to fix at `72e1fcae4`: every kernel section, `dense_tc_parity` among
 them, passed cold; the wide arms are exonerated at suite scale.
 
+**Decode measurement 2026-12-06 21:2x - the first A/B-harness Q5_K_XL row, self-recorded baseline:**
+`bin/basalt-bench --model Qwen3.8-FN-UD-Q5_K_XL.basalt --engine $PWD/bin/basalt -t conv,struct,prose -r 2
+--seed 7 --gpu 0 -o json --logs DIR -- --kv int8` from the repo root, main card, serve stopped for the run -
+conv 42.08 ±1.55 tok/s (accept 63.5%, draft tok 2.65), struct 60.05 ±0.14 (97.5%, 6.95), prose 41.85 ±0.12
+(53.6%, 2.48); engine ready in 20 s, weights 97.4 GiB in 18 s, `sm_mhz_after` 2730, `mem_mhz_after` 11251. The
+row is a no-regression check, not a wide-arms delta: decode windows are T<=8 (`window_share_by_t`, struct 98.7%
+at T=8) and the wide arms only run past 8 columns. prose 41.85 sits close to the owner's Q5 hand runs (45.8,
+second window 43.8 - a different harness shape: fresh 188 GiB kit, ctx 204800). Caveats before quoting it: the
+engine stamp reads `d8a76fb780-dirty` (binary built 19:43, the arms committed 19:45 - the code is in, the stamp
+one behind; rebuild before the next pair so rows self-identify), `vram_free_mib 286` at READY wants one idle
+`nvidia-smi --query-compute-apps=pid,used_memory --format=csv` to confirm nothing shares the card (the numbers
+show none of the documented co-resident-serve contamination), and conv's ±1.55 is its rep-to-rep acceptance
+swing (60.2 vs 66.8%, 1006 vs 1050 tokens) with clocks flat - judge spread on struct/prose.
+
 ## GPU failures - root causes (one at a time)
 
 Root causes below are from the pre-merge run (`f00b8a75`, live serve kept) and hold until re-triaged: the
@@ -327,9 +341,6 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    0.27x native). Next: stage/vectorize x and widen the output-row span of one x pass; split-K for narrow `n_out`.
    Untouched half of the item: the S-quant types' and the pair windows' wide calls still run the <= 8-column chunk
    route - the default-set bench shows `dtc us` equal to the 8-column column at every T, and slightly worse at T=64.
-4. Re-measure the decode benchmarks (`basalt-bench -t conv,struct,prose`). The full `-L gpu` rerun after
-   `72e1fcae4` is done - the 21:0x sweep above: no kernel reds, all 11 cold reds the transient class. The
-   `f00b8a75` baseline notes are gone from the file, so the decode run must record its own flags.
 
 ### Host health
 
