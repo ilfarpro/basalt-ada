@@ -284,9 +284,10 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
   with `__trap()` below - ptxas 13.5 additionally segfaults when the trap arms and a test_wait spin fold into one
   kernel, so the gate is the whole body (host `launch()` also refuses, named). `gemv_kernel` (<= kGemvMaxT = 8
   tokens), the quantizer and the plane helpers are live on Ada.
-- `dense_tc.cu` dispatch: the wide int8 launches (their cp.async.bulk staging, `__trap()` stubs below sm_90) and the
-  `dense_w8a8` wide-window rules take `#if BASALT_CUDA_CC >= 90`; Ada runs those windows in the tile loop, which has
-  the fork's cp.async arms. `dense_sk` (plain CUDA C++) stays live at ncols <= 8.
+- `dense_tc.cu` dispatch: the wide int8 launches carry their Ada staging arms since `72e1fcae4` (`dtc_stage_rows`'
+  cp.async replaces `cp.async.bulk`, the trees follow dense_sk's route below sm_90); `dense_w8a8`'s wide-window rules
+  and the pair wide kernel stay `#if BASALT_CUDA_CC >= 90`, so pair windows still chunk on Ada. `dense_sk` (plain CUDA
+  C++) stays live at ncols <= 8.
 - `hc_fused.cu`: upstream's new `hc_wide_x_kernel` (TMA copy, mbarrier waits) takes the file's existing empty-shell
   gate (`dev_info().ok` already asks `major == 12`, so the wide chain never launches on Ada; the other new wide
   kernels carry no sm_90 PTX). `moe_fp4.cu`'s Ada stub section grew upstream's new entries: `plan_blocks` took the
@@ -300,11 +301,22 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    int32 bits, microbench vs the Blackwell numbers and the GB/s limit. Until then the route refuses, named.
 2. **FP8 HC decode/prefill chain** (hc_fp8_mix + fp8_tma): the Ada counterpart is the int8 copies' route it already
    falls back to; decide whether that is the end state or FP8 (Ada has e4m3 mma m16n8k32) gets its own design.
-3. **wide verify windows** (dense_tc_wide / dense_sk split-K shapes): the tile loop is correct but re-reads weights;
-   measure it, then design the wide Ada kernel if it loses. RC7 pins the constraint: the wide route's f32 tree is the
-   test, and the Ada arms of the wide kernels are the shape of the fix.
+3. **wide verify windows** (the wide int8-row kernels' Ada arms): landed at `72e1fcae4` and measured on the card - all
+   I8ROW cases bitwise exact, and 1.2-1.3x at T=16 rising to 2.7-3.3x at T=224 over RC7's dense_sk chunk route, which
+   they supersede for single-matrix windows (the bench's 8-column column on these shapes *is* that route). Not yet at
+   the fork's bar, and the reason is not the staging: the kernel takes its activations from L2 once per 16-row weight
+   tile with 4-byte `__ldg`s (q I8ROW at T=224: 512 tiles x 0.5 MB = 264 MB of L2 re-reads, 1.3 TB/s effective - 205 us
+   where the weight bytes alone are 9.4 us at the 1.79 TB/s floor and `native_mmvq` is 87 us), its ring is `nslot` = 1
+   in Ada's 100 KB smem so a CTA never overlaps staging with compute (only its sibling CTA does), and there is no
+   split-K, so a narrow `n_out` leaves the card mostly idle (kv I8ROW's 512 rows = 32 tiles = 32 blocks on 80 SMs,
+   0.27x native). Next: stage/vectorize x and widen the output-row span of one x pass; split-K for narrow `n_out`.
+   Untouched half of the item: the S-quant types' and the pair windows' wide calls still run the <= 8-column chunk
+   route - the default-set bench shows `dtc us` equal to the 8-column column at every T, and slightly worse at T=64.
 4. Re-measure the decode benchmarks (`basalt-bench -t conv,struct,prose`; the GPU-suite rerun is done, sweep of
-   2026-12-06 19:05 above; baseline: `f00b8a75`, PLAN notes of 2026-12-06).
+   2026-12-06 19:05 above; baseline: `f00b8a75`, PLAN notes of 2026-12-06 - the notes are gone from the file, so the
+   baseline flags are unknown and the run must record its own). The full `-L gpu` rerun after `72e1fcae4` is owed too:
+   `dense_tc_parity` plus the three `mid_chain` names are green/skipped, the rest of the GPU suite has not seen the
+   wide arms yet.
 
 ### Host health
 
