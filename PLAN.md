@@ -34,8 +34,16 @@ checkout root):
 | `kv_stream_parity` | decided transient 2026-12-06 18:00 (RC8): two reruns - one clean PASS, one single failure at new pos/block (8383/284 vs 9824/1980, 12444/1308, 15326/1980); no code mechanism found |
 | `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
 
-The decode benchmarks on this tree are owed next. The serve pytest is dropped (user, 2026-12-06): its 11 pre-merge
-reds were all port 8080 busy - environment, not engine reds.
+**Suite sweep 2026-12-06 19:05 (`ctest -L gpu`, all four fixes in):** the cold pass stood 8 red - five never-seen
+names (`qsa_prompt_attn_parity`, `prompt_split_state_test`, `route_prior_parity`, `dec_commit_parity`,
+`gdn_chunk_parity`) plus `dec_gdn_parity` and `kv_stream_parity` (both green alone minutes earlier) and
+`dec_commit_finisher`. `--rerun-failed` right after: **7 of 8 green with zero code changes**; the finisher stayed
+red with six all-new epochs (27/111/119/144/163/167/180 - every earlier run's set was different too) while plain
+parity, nothing-pending and the no-sync chain stayed BITWISE again. The RC5/RC8 signature at suite scale:
+non-repeating, position-random, host-compare sections, sustained load; none of the four fixes' code runs in the
+five new names. Suite stands **156 green, 1 red (RC5 class)**. Decode benchmarks remain owed; the serve pytest is
+dropped (user, 2026-12-06): the pre-merge run's 11 serve pytest reds were all port 8080 busy - environment, not
+engine reds.
 
 ## GPU failures - root causes (one at a time)
 
@@ -295,8 +303,8 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 3. **wide verify windows** (dense_tc_wide / dense_sk split-K shapes): the tile loop is correct but re-reads weights;
    measure it, then design the wide Ada kernel if it loses. RC7 pins the constraint: the wide route's f32 tree is the
    test, and the Ada arms of the wide kernels are the shape of the fix.
-4. Rerun the GPU suite once the build is green, then re-measure the decode benchmarks
-   (baseline: `f00b8a75`, PLAN notes of 2026-12-06).
+4. Re-measure the decode benchmarks (`basalt-bench -t conv,struct,prose`; the GPU-suite rerun is done, sweep of
+   2026-12-06 19:05 above; baseline: `f00b8a75`, PLAN notes of 2026-12-06).
 
 ### Host health
 
@@ -305,7 +313,8 @@ rerun the exact command once before triaging. Same suspicion already recorded fo
 2026-12-06 18:00 rerun pairs for `dec_commit_parity --finisher` (RC5) and `kv_stream_parity` (RC8) confirmed the
 class: non-repeating, position-random bitwise diffs only in the per-epoch host-compare sections. The decisive check
 for the box itself is a full memory test run (user's call; hours) - until then, hardware-verdict reds stay red on
-this host and are not code bugs.
+this host and are not code bugs. The 2026-12-06 19:05 suite sweep strengthened the same class: 8 cold-pass reds
+(five new names), 7 green on the immediate rerun, the finisher's epochs once again all-new.
 
 The agent sandbox has no GPU access: `nvidia-smi` and any CUDA call fail inside it with the dead-driver message
 while the card is fine (learned 2026-12-06, twice misread as the driver dying). GPU suites and single-test reruns
