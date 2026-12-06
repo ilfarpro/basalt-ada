@@ -20,14 +20,13 @@ Run on `sync-upstream-2026-12-05` @ `76537ac81` (v0.7.0 merged, sm_89 survival p
 passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the decided-not-to-fix topology),
 `pdl_order` skips (an sm_89 target has no griddepcontrol).
 
-**151 of 157 passed; after triage: 153 green (i8 and dec_gdn fixed + verified on the card), 2 red decided hardware
-(RC5, RC8), 2 red real fork work — RC4 hc8 fixed by the native sm_89 hc8 read (card rerun owed), RC7 dense_tc
-remains.** Failing (log: `gpu_ctest_2026-12-06.log` at the
+**151 of 157 passed; after triage: 154 green (i8, dec_gdn and hc8 fixed + verified on the card), 2 red decided
+hardware (RC5, RC8), 1 red real fork work remains (RC7 dense_tc).** Failing (log: `gpu_ctest_2026-12-06.log` at the
 checkout root):
 
 | Test | State |
 |------|-------|
-| `hc8_parity` | fixed 2026-12-06 (RC4 below): native sm_89 hc8 read + the NaN/tolerance test repairs (`df189c261`, `32f227c49`) - card rerun owed |
+| `hc8_parity` | **fixed and verified green on the card 2026-12-06 18:33** (`ctest -R hc8_parity`, 0.79 s): native sm_89 hc8 read + NaN/tolerance test repairs (`df189c261`, `32f227c49`); bench baselines in RC4 below |
 | `dec_commit_finisher` | decided transient 2026-12-06 18:00 (RC5): reruns replay nothing - 1 mismatch then 10, epochs all different, grid + no-sync chain BITWISE both runs |
 | `dec_gdn_parity` | **fixed and verified green on the card 2026-12-06 18:12** (`ctest -R dec_gdn_parity`, 3.96 s): the sm_89 build skips the cluster-only 32-row tree section, the tail coverage runs (`82c9d083b`) |
 | `dense_tc_parity` | triaged: RC7 below - the sm_89 fallback for wide int8-row windows keeps the wrong f32 tree on two shapes; numerics clean, the bitwise T-contract broken |
@@ -94,8 +93,13 @@ split, accumulation order, reduce-scatter, NW sum and stream-combine order term-
 arm, same global traffic, no clusters. `hc8_gr_read_multi` no longer refuses; Blackwell builds launch the cluster
 kernels verbatim. The resident-weight TMA pipeline stays off Ada by its own runtime gate (`dev_info().ok` wants
 `major == 12`). Test side (`32f227c49`): `Err::add` poisons on NaN (the false `mixed` pass was NaN-blind) and the
-row-slice tolerance moved to 5e-5 for sm_89 cuBLAS's summation spread. Card rerun owed: `ctest -R hc8_parity`; a
-`./hc8_parity --bench` run after it gives the first int8-vs-bf16 read numbers for the open benchmark pass.
+row-slice tolerance moved to 5e-5 for sm_89 cuBLAS's summation spread. **Verified on the card 2026-12-06 18:33**
+(0.79 s; reads at quantization level, `rs`/`R'` ~1 ulp, token-count independence bitwise, `gr_read` bitwise, slices
+1.6-1.7e-05). First bench baselines (`--bench`, cold-L2 reads, weights-only GB/s denominators): read T1/T3/T8 =
+38.3/49.9/89.4 us vs bf16 fused_gr 45.4/51.2/69.1 - copies win at decode widths, at T>=8 the read is R-activation
+bound (the down kernel re-reads R per row group in both arms, 41 MB of L2 traffic at T8). Products on copies are
+within 2-3% of bf16 (dequant-to-scratch route); the dequantize loop's 1.6 TB/s line is L2-warm, above DRAM speed by
+design of that bench section.
 
 Blast radius in the engine (checked, not just the test): on a single-GPU start the loader keeps hc down/up only as 8-bit
 copies (`layer_plan.cpp:101` with `hc8_only() && !multi_gpu`, bf16 rows skipped from the arena, `weights.cpp:111` rebinds
