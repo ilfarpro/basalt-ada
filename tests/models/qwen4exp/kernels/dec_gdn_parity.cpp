@@ -18,6 +18,7 @@
 //
 // --bench: the reference and the three modes timed as CUDA graphs over enough layers' distinct weights that the L2
 // holds none of them, per stage and whole, in microseconds per layer and GB/s over the bytes each must move.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -738,6 +739,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
         CK(cudaEventDestroy(begin)); CK(cudaEventDestroy(end));
     }
     tree_split = false;
+#if BASALT_CUDA_CC >= 90
     CK(cudaFree(tree_parent));
     parents.resize(StorageW);
     parents[0] = -1;
@@ -765,6 +767,13 @@ bool parity_wide(cudaStream_t s, bool timing) {
     }
     std::printf("tree 32 dense geometry CPU max relative error %.9g\n", full_error);
     ok = ok && std::isfinite(full_error) && full_error < 1e-3;
+#else
+    // the 32-row dense window is the cluster tree kernel rec_tree32, Blackwell's fast path: a build without
+    // clusters hands dec_gdn_rec to the split family, whose own ceiling is kDecMaxT rows, so the unit refuses the
+    // wider window (gdn_window.cu).  The tree sections above cover the recurrence at the widths an sm_89 build runs.
+    std::printf("tree 32 dense geometry: skipped, a 32-row dense tree needs clusters (the sm_%d route caps at %d rows)\n",
+                BASALT_CUDA_CC, kDecMaxT);
+#endif
     wa = L.wa; wb = L.wb; rec_x = d_x; embed_width = N;
     CK(cudaFree(d_wa)); CK(cudaFree(d_wb)); CK(cudaFree(d_wide_x));
     CK(cudaFree(tree_parent));
