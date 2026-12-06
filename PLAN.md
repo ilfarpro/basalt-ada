@@ -21,12 +21,13 @@ passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the de
 `pdl_order` skips (an sm_89 target has no griddepcontrol).
 
 **151 of 157 passed; after triage: 153 green (i8 and dec_gdn fixed + verified on the card), 2 red decided hardware
-(RC5, RC8), 2 red real fork work (RC4 hc8, RC7 dense_tc).** Failing (log: `gpu_ctest_2026-12-06.log` at the
+(RC5, RC8), 2 red real fork work — RC4 hc8 fixed by the native sm_89 hc8 read (card rerun owed), RC7 dense_tc
+remains.** Failing (log: `gpu_ctest_2026-12-06.log` at the
 checkout root):
 
 | Test | State |
 |------|-------|
-| `hc8_parity` | carried over from the pre-merge run (RC4 below) |
+| `hc8_parity` | fixed 2026-12-06 (RC4 below): native sm_89 hc8 read + the NaN/tolerance test repairs (`df189c261`, `32f227c49`) - card rerun owed |
 | `dec_commit_finisher` | decided transient 2026-12-06 18:00 (RC5): reruns replay nothing - 1 mismatch then 10, epochs all different, grid + no-sync chain BITWISE both runs |
 | `dec_gdn_parity` | **fixed and verified green on the card 2026-12-06 18:12** (`ctest -R dec_gdn_parity`, 3.96 s): the sm_89 build skips the cluster-only 32-row tree section, the tail coverage runs (`82c9d083b`) |
 | `dense_tc_parity` | triaged: RC7 below - the sm_89 fallback for wide int8-row windows keeps the wrong f32 tree on two shapes; numerics clean, the bitwise T-contract broken |
@@ -86,9 +87,15 @@ GEMMs. Ada's cuBLAS picks a differently-summing kernel for the skinny shape and 
 ~1.6e-05, just over the sm_120-calibrated 1e-5. Values are correct (vs-copy-in-double ~2e-3 < 5e-3 passes) - tolerance
 calibration, not a numerics bug.
 
-Fix direction (not applied): a native sm_89 hc8 read (the generic tiles need an s8+scales loader like hc8_down's, or
-route copies through dequant-to-scratch as `Gemm::bf16_w` does), or gate `hc8_only()` (hc_fused.cu:1345, hardcoded
-`true`) on cluster capability until such a read exists. Test-side: make `Err::add` NaN-poisoning.
+Fixed 2026-12-06, the native route (`df189c261`): `hc8_down`'s cluster exists only to meet the per-stream partials,
+and `hc8_up` was always cluster-free - so the sm_89 arm takes the streams in one block per row group through the
+block's own shared memory (`hc8_down_ada` in [hc8_gr.cu](src/models/qwen4exp/kernels/hc8_gr.cu)), keeping the slice
+split, accumulation order, reduce-scatter, NW sum and stream-combine order term-for-term: same bits as the cluster
+arm, same global traffic, no clusters. `hc8_gr_read_multi` no longer refuses; Blackwell builds launch the cluster
+kernels verbatim. The resident-weight TMA pipeline stays off Ada by its own runtime gate (`dev_info().ok` wants
+`major == 12`). Test side (`32f227c49`): `Err::add` poisons on NaN (the false `mixed` pass was NaN-blind) and the
+row-slice tolerance moved to 5e-5 for sm_89 cuBLAS's summation spread. Card rerun owed: `ctest -R hc8_parity`; a
+`./hc8_parity --bench` run after it gives the first int8-vs-bf16 read numbers for the open benchmark pass.
 
 Blast radius in the engine (checked, not just the test): on a single-GPU start the loader keeps hc down/up only as 8-bit
 copies (`layer_plan.cpp:101` with `hc8_only() && !multi_gpu`, bf16 rows skipped from the arena, `weights.cpp:111` rebinds
