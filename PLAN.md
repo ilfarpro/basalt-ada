@@ -20,15 +20,17 @@ Run on `sync-upstream-2026-12-05` @ `76537ac81` (v0.7.0 merged, sm_89 survival p
 passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the decided-not-to-fix topology),
 `pdl_order` skips (an sm_89 target has no griddepcontrol).
 
-**151 of 157 passed. Failing (log: `gpu_ctest_2026-12-06.log` at the checkout root):**
+**151 of 157 passed; after triage: 152 green (i8 fixed + verified on the card), 2 red decided hardware (RC5, RC8),
+3 red real fork work (RC4 hc8, RC6 dec_gdn, RC7 dense_tc).** Failing (log: `gpu_ctest_2026-12-06.log` at the
+checkout root):
 
 | Test | State |
 |------|-------|
 | `hc8_parity` | carried over from the pre-merge run (RC4 below) |
-| `dec_commit_finisher` | carried over (RC5 below); suspected transient - rerun once before triaging (unstable RAM) |
+| `dec_commit_finisher` | decided transient 2026-12-06 18:00 (RC5): reruns replay nothing - 1 mismatch then 10, epochs all different, grid + no-sync chain BITWISE both runs |
 | `dec_gdn_parity` | carried over (RC6 below) |
 | `dense_tc_parity` | triaged: RC7 below - the sm_89 fallback for wide int8-row windows keeps the wrong f32 tree on two shapes; numerics clean, the bitwise T-contract broken |
-| `kv_stream_parity` | triaged as transient-class: RC8 below - every writer of the streamed maps is stream-deterministic and the merge changed nothing on this test's path; the reruns are the decider |
+| `kv_stream_parity` | decided transient 2026-12-06 18:00 (RC8): two reruns - one clean PASS, one single failure at new pos/block (8383/284 vs 9824/1980, 12444/1308, 15326/1980); no code mechanism found |
 | `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
 
 The serve pytest and the decode benchmarks on this tree are owed next (the serve is stopped now: the pre-merge
@@ -135,6 +137,19 @@ only sm_89 exposes (upstream CI is sm_120-only). Decider, for the user to run (t
 means protocol bug (then hunt the atomic chain), any other result means transient hardware event. Note the test
 prints no diff location, which caps further static forensics.
 
+Decider ran (2026-12-06 18:00, two more runs): nothing replays. One run matched the decider's clean side (1 mismatch,
+different epoch); the other produced **ten** across the two per-epoch-comparing sections (grid epochs 17/23/28/39,
+200-loop 88/95/121/142/177/186, variants 0/1/2/4, n_keep 3..8) — while `dec_commit parity` plain, the nothing-pending
+check and the no-host-sync chain all stayed BITWISE, as in the first run. Inputs are bitwise-restored every epoch, and
+variant 4 (commit synced before the finisher — it drains zero items, a provable no-op) also "differs", so a protocol
+race has no consistent shape; what the three always-failing sections share is the per-epoch volume crossing the
+D2H + memcmp comparison path (snapshot copies to fresh host vectors, every epoch, ~75 MB) — the chain section runs
+the harsher protocol and compares once, and is clean. Concentration in the comparison path on a box with documented
+host-RAM instability fits; the atomic-chain hypothesis predicts timing-correlated, location-consistent failures,
+and these look uniform-random. **RC5: transient (hardware) class, not actionable in code.** Revisit trigger: the box
+passing a full memory test and the mismatches then still recurring — then instrument the diff location (which array,
+which bytes, how many bits flipped) before anything else.
+
 ### Root cause 6: `dec_gdn_parity`
 
 Not a numeric failure: every printed comparison is clean (all quant combos and segs "vs ref bitwise", tree errors
@@ -208,14 +223,19 @@ with a `cudaDeviceSynchronize` before the host check; the seg resolve receives t
 twin gets, block per distinct map, and both counters' lookups agree exactly; the attention only reads the page table
 (qsa_dec_attn_body.inc:186/498/873 - G=12 INT8 takes `attn_chunk_v2`, which the merge did not touch), and on sm_89
 PDL is a no-op anyway. Across the whole merge the test's support path changed one constant - `kQsaSegMaxRows 64->256`
-(buffer sizes; windows stay <= 16 rows). A deterministic program on seeded inputs cannot produce +1/-7 state
-divergences against its twin; sparse one-bit-class corruptions over ~1 GB of pool/host-copy traffic on this box
-(unstable RAM, recorded 2026-12-06; the host copies are pinned memory written by GPU DMA) produce exactly this -
-the same class as RC5's `dec_commit_finisher`.
+(buffer sizes; windows stay <= 16 rows). One correction from the reruns: the streamed-vs-twin **miss-count** deltas
+are not a corruption signal - the miss list is claimed through `atomicAdd` contention (kv_stream.cu:128), so block->
+slot assignment and with it eviction order vary legitimately between runs, and even the clean rerun shows slot
+deltas (7280 vs 7281, 7523 vs 7528) and the batch sections' miss totals wobble run-to-run (71306/71284/71289) while
+lookups match exactly - the test's own header says the maps are compared "by what they serve, not page by page".
+The anomaly is therefore only the residency/byte-equal failures themselves.
 
-Decider (host shell, from `build-sync-89/`): rerun `kv_stream_parity` two, three times. The same three positions
-replay every time -> a logic bug after all, retriage; different positions or clean -> transient, fold RC8 into the
-RC5 hardware note and move on. Same for RC5: `dec_commit_parity --finisher` reruns are still owed.
+Decider ran (2026-12-06 18:00, two reruns): run 1 **0 failures**, run 2 a single failure at **new** pos 8383/block 284
+(different slot, block and position from all three originals). No position repeats, the attention checks pass in the
+failing windows, the residency/bytes facts cannot change after the pre-check `cudaDeviceSynchronize` in code - sparse
+one-bit-class corruption over ~1 GB of pool + pinned-host-copy traffic, the same class as RC5. **RC8: transient
+(hardware) class, folded into the RC5 note; no code action.** Revisit trigger: same as RC5 (a memtest-clean box that
+still fails this).
 
 ## Upstream sync 2026-12-06 - v0.7.0 merged, sm_89 survival pass
 
@@ -265,7 +285,11 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 ### Host health
 
 The build box has unstable RAM (user, 2026-12-06): compiler/test segfaults (nvcc, ptxas, ctest) are hardware noise -
-rerun the exact command once before triaging. Same suspicion already recorded for `dec_commit_finisher` (RC5).
+rerun the exact command once before triaging. Same suspicion already recorded for `dec_commit_finisher` (RC5). The
+2026-12-06 18:00 rerun pairs for `dec_commit_parity --finisher` (RC5) and `kv_stream_parity` (RC8) confirmed the
+class: non-repeating, position-random bitwise diffs only in the per-epoch host-compare sections. The decisive check
+for the box itself is a full memory test run (user's call; hours) - until then, hardware-verdict reds stay red on
+this host and are not code bugs.
 
 The agent sandbox has no GPU access: `nvidia-smi` and any CUDA call fail inside it with the dead-driver message
 while the card is fine (learned 2026-12-06, twice misread as the driver dying). GPU suites and single-test reruns
