@@ -27,9 +27,9 @@ passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the de
 | `hc8_parity` | carried over from the pre-merge run (RC4 below) |
 | `dec_commit_finisher` | carried over (RC5 below); suspected transient - rerun once before triaging (unstable RAM) |
 | `dec_gdn_parity` | carried over (RC6 below) |
-| `dense_tc_parity` | new on the merged tree - the int8-row path under upstream's row-split tiling; not triaged yet |
-| `kv_stream_parity` | new on the merged tree; not triaged yet |
-| `i8_gemm_epilogue_test` | triaged: it checks the epilogues on every route, and past 8 tokens the only route is the TMA ring - Blackwell-only, refused by the survival pass. Fixed: an sm_89 build now checks the epilogues on the GEMV route (T <= 8, the card's own), prints that note, and skips the ring's sizes. The card-side rerun is pending (the agent's sandbox has no GPU; run `ctest -R i8_gemm_epilogue_test` from `build-sync-89/`) |
+| `dense_tc_parity` | triaged: RC7 below - the sm_89 fallback for wide int8-row windows keeps the wrong f32 tree on two shapes; numerics clean, the bitwise T-contract broken |
+| `kv_stream_parity` | triaged as transient-class: RC8 below - every writer of the streamed maps is stream-deterministic and the merge changed nothing on this test's path; the reruns are the decider |
+| `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
 
 The serve pytest and the decode benchmarks on this tree are owed next (the serve is stopped now: the pre-merge
 run's 11 serve pytest reds were all port 8080 busy, expect them green this pass).
@@ -40,7 +40,8 @@ Root causes below are from the pre-merge run (`f00b8a75`, live serve kept) and h
 serve pytest's 11 reds there were all the live serve holding port 8080 while `serve.server.main()` starts on
 the default port (`[server] error: port 8080 is in use (--port N)` before the asserts run) - environment, green
 with the port free; the run stood 1868 passed / 19 skipped otherwise. RC4/RC5/RC6 are the three GPU reds still
-carried in the post-merge run above; RC2's `platform_cpu_test` is still the CPU suite's only red.
+carried in the post-merge run above; RC7/RC8 triage its two new ones; RC2's `platform_cpu_test` is still the
+CPU suite's only red.
 
 ### Root cause 2: `platform_cpu_test` (tests `the kernel's hybrid CPU lists make the topology hybrid`, `the performance cores are the cpu_core list's`, `the efficient cores are the cpu_atom list's`)
 
@@ -156,6 +157,66 @@ buffer. The `keep={1,2,4,0,...}` columns are innocent (later keep=0 segs print f
 so nothing runtime reaches the 32-row ceiling — the live serve is unaffected. Fix shape (not done): guard the
 StorageW=32 section on cluster support, or design the native sm_89 wide-tree path the fork bar asks for; either way
 the guard also restores the lost tail coverage.
+
+### Root cause 7: `dense_tc_parity` - wide int8-row windows fall to layouts whose f32 tree is not the `dense_sk` one
+
+The `dense_tc`/`dense_tc_pair` int8-row (type 1001) support is new in v0.7.0 (upstream grew these cases into the test
+too; pre-merge `dense_tc_supported` refused 1001, so the red could not exist before). The contract: a window's columns
+carry one fixed set of bits at any T. T <= 8 runs `dense_sk`, whose float tree is pinned term-for-term to upstream's
+int8 ring layouts (dense_sk.cu:6-10): K=2048 follows the pair kernel (Q=2, per hb `(c0+c2)+(c1+c3)`), K=4096 the
+24-warp one-matrix kernel (Q=6, per hb `((c0+c6)+(c1+c7))+c2+c3+c4+c5`), `(h0+h1)+(h2+h3)` last. Past 8 columns
+upstream runs the `dense_w8a8` ring, same tree; both wide routes are refused below sm_90 (dense_tc.cu:1688, :1694),
+so Ada windows > 8 columns run the 8-column tail loop -> `launch<1001>`, whose `layout_of` picks by shape — and only
+the tile layout reproduces the pinned tree (8 warps Q=2: the reduction at dense_tc.cu:695-696 groups per hb as
+(w0+w4)+(w1+w5)+(w2+w6)+(w3+w7) = `(c0+c2)+(c1+c3)`). The two red lines are exactly the two shapes that leave the
+tile layout on this card (RTX 4080 SUPER, 80 SMs):
+
+- `kv I8ROW 2048 x 512` - 32 tiles <= 80 -> the `one` layout, 24 chunk-residue warps: at K=2048 only residues 0..3
+  have work (warps 16..23 add exact +0), per hb `((c0+c1)+c2)+c3` != `(c0+c2)+(c1+c3)` -> 22767 columns differ bitwise.
+- `out I8ROW 4096 x 2048` - 128 tiles > 80 and the 128 KB tile smem > the 90 KB cap -> split1 ring, 4 warps: per hb
+  the eight chunks sum sequentially `((((((c0+c1)+c2)+c3)+c4)+c5)+c6)+c7` != the pinned 24-warp chain -> 116478.
+
+Everything else fits: the tile-layout cases (q/qkv 2048x8192, z 2048x4096) and every `dense_tc_pair` case (the pair
+kernel is Chain<4>'s tree) pass bitwise, and both red lines pass the test's vs-native numerics at <= 2.4e-07 - a
+1-ulp-class sum-order difference, so values are right and only the bitwise T-contract breaks (the same column differs
+between a decode call and a wide window). No sm_120 exposure: past 8 columns the ring (or the wide kernels) is the
+only route there, and upstream CI never runs the tile-loop layouts for 1001. Engine blast radius: a dense-i8 pack's
+qwen4exp int8-row projections (q, k/v, out, GDN qkv/z) give T-dependent bits on sm_89 - rounding-scale numerics, a
+broken invariant; the live serve on Q5_K weights does not take type 1001.
+
+Fix shape (not applied): v0.7.0's wide kernel family (`launch_wide_one`, dense_tc.cu:1612-1620 - kWideOne/kWideTile/
+kWideS trees) is the pinned-tree wide route; it stages weights and x with `cp.async.bulk` + mbarrier waits, the exact
+mechanisms the tile/one/pair blocks already carry Ada arms for (dtc_stage/dtc_stage_rows, arrival-counted mbarriers,
+test_wait spins - dense_tc.cu:382-415, the pair's arms at :990-1035). Give the wide kernels those arms and ungate the
+two `wide_ok` branches (the `dense_w8a8` gate stays - a different unit, i8_gemm's TMA ring); verify all four trees
+against `dense_sk` in the test, then bench - this is the open-list item 3's design work either way (the tile-loop
+fallback is correct-valued but re-reads the weights once per 8-column chunk). If green is wanted first: chunk sm_89
+wide I8ROW windows through `dense_sk` itself (<= 8 columns a call - bitwise its own decode route, same per-chunk
+weight pass as the tile loop).
+
+### Root cause 8: `kv_stream_parity` - no code mechanism; the transient (hardware) class, reruns decide
+
+The segments section is upstream's (predates the fork tip: `a92816f0a`, `a9468e5cf` are ancestors of `f00b8a75`, so
+this exact test ran green pre-merge). The failures: 3 of ~343563 selected blocks "not resident as its host copy"
+(pos 9824 and 15326 on slot 1 around block 1980, pos 12444 on slot 0 block 1308) and printed streamed-vs-solo twin
+miss deltas of +1/-7 on two slots - while all 184 windows' attention checks (streamed vs resident, streamed vs solo,
+bitwise) pass, no map-inversion check fires, and overflow stays 0.
+
+Static forensics found no writer that could do this. The only writers of a streamed map's arrays are
+`resolve_block`/`copy_misses`/`reset_kernel` (kv_stream.cu - unchanged by the merge); the window loop is one stream
+with a `cudaDeviceSynchronize` before the host check; the seg resolve receives the identical row slices the solo
+twin gets, block per distinct map, and both counters' lookups agree exactly; the attention only reads the page table
+(qsa_dec_attn_body.inc:186/498/873 - G=12 INT8 takes `attn_chunk_v2`, which the merge did not touch), and on sm_89
+PDL is a no-op anyway. Across the whole merge the test's support path changed one constant - `kQsaSegMaxRows 64->256`
+(buffer sizes; windows stay <= 16 rows). A deterministic program on seeded inputs cannot produce +1/-7 state
+divergences against its twin; sparse one-bit-class corruptions over ~1 GB of pool/host-copy traffic on this box
+(unstable RAM, recorded 2026-12-06; the host copies are pinned memory written by GPU DMA) produce exactly this -
+the same class as RC5's `dec_commit_finisher`.
+
+Decider (host shell, from `build-sync-89/`): rerun `kv_stream_parity` two, three times. The same three positions
+replay every time -> a logic bug after all, retriage; different positions or clean -> transient, fold RC8 into the
+RC5 hardware note and move on. Same for RC5: `dec_commit_parity --finisher` reruns are still owed.
+
 ## Upstream sync 2026-12-06 - v0.7.0 merged, sm_89 survival pass
 
 `upstream/main` `6f472f6f5..29b8870c7` (299 commits, tag `v0.7.0`) merged into `sync-upstream-2026-12-05` as
@@ -196,7 +257,8 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 2. **FP8 HC decode/prefill chain** (hc_fp8_mix + fp8_tma): the Ada counterpart is the int8 copies' route it already
    falls back to; decide whether that is the end state or FP8 (Ada has e4m3 mma m16n8k32) gets its own design.
 3. **wide verify windows** (dense_tc_wide / dense_sk split-K shapes): the tile loop is correct but re-reads weights;
-   measure it, then design the wide Ada kernel if it loses.
+   measure it, then design the wide Ada kernel if it loses. RC7 pins the constraint: the wide route's f32 tree is the
+   test, and the Ada arms of the wide kernels are the shape of the fix.
 4. Rerun the GPU suite and the serve pytest once the build is green, then re-measure the decode benchmarks
    (baseline: `f00b8a75`, PLAN notes of 2026-12-06).
 
