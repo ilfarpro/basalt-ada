@@ -20,8 +20,8 @@ Run on `sync-upstream-2026-12-05` @ `76537ac81` (v0.7.0 merged, sm_89 survival p
 passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the decided-not-to-fix topology),
 `pdl_order` skips (an sm_89 target has no griddepcontrol).
 
-**151 of 157 passed; after triage: 154 green (i8, dec_gdn and hc8 fixed + verified on the card), 2 red decided
-hardware (RC5, RC8), 1 red real fork work (RC7) fixed with the chunked dense_sk route - card rerun owed.**
+**151 of 157 passed; after triage and four fixes the six-red scoreboard is closed: 155 green (i8, dec_gdn, hc8 and
+dense_tc fixed + verified on the card 2026-12-06), 2 red decided hardware (RC5, RC8).**
 Failing (log: `gpu_ctest_2026-12-06.log` at the
 checkout root):
 
@@ -30,7 +30,7 @@ checkout root):
 | `hc8_parity` | **fixed and verified green on the card 2026-12-06 18:33** (`ctest -R hc8_parity`, 0.79 s): native sm_89 hc8 read + NaN/tolerance test repairs (`df189c261`, `32f227c49`); bench baselines in RC4 below |
 | `dec_commit_finisher` | decided transient 2026-12-06 18:00 (RC5): reruns replay nothing - 1 mismatch then 10, epochs all different, grid + no-sync chain BITWISE both runs |
 | `dec_gdn_parity` | **fixed and verified green on the card 2026-12-06 18:12** (`ctest -R dec_gdn_parity`, 3.96 s): the sm_89 build skips the cluster-only 32-row tree section, the tail coverage runs (`82c9d083b`) |
-| `dense_tc_parity` | fixed 2026-12-06 on our side (`7fb036349`, RC7 below): Ada wide I8ROW windows chunk through `dense_sk` - card rerun owed; the wide kernels' Ada arms stay open item 3 |
+| `dense_tc_parity` | **fixed and verified green on the card 2026-12-06 18:45** (`ctest -R dense_tc_parity`, 4.50 s): Ada wide I8ROW windows chunk through `dense_sk` (`7fb036349`); the wide kernels' Ada arms stay open item 3 |
 | `kv_stream_parity` | decided transient 2026-12-06 18:00 (RC8): two reruns - one clean PASS, one single failure at new pos/block (8383/284 vs 9824/1980, 12444/1308, 15326/1980); no code mechanism found |
 | `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
 
@@ -221,7 +221,9 @@ decode call's kernel, so the T-contract holds by construction; gate falls back t
 wide kernel family (`launch_wide_one`, kWideOne/kWideTile/kWideS) the Ada staging arms the tile/one/pair blocks
 already carry (`dtc_stage`/`dtc_stage_rows`, arrival-counted mbarriers, test_wait spins - dense_tc.cu:382-415, the
 pair's arms at :990-1035), ungate the two `wide_ok` branches (the `dense_w8a8` gate stays - different unit), verify
-all four trees against `dense_sk` in the test, then bench. Card rerun owed: `ctest -R dense_tc_parity`.
+all four trees against `dense_sk` in the test, then bench. **Verified on the card 2026-12-06 18:45** (4.50 s, all
+lines bitwise). `mid_chain_parity` skipped as designed - it stands or skips on `hc_fused_supported()` (the fused HC
+read is sm_120's), and it skipped in the full run too; `dense_tc_parity` carries the shared-tree coverage here.
 
 ### Root cause 8: `kv_stream_parity` - no code mechanism; the transient (hardware) class, reruns decide
 
