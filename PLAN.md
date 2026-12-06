@@ -29,7 +29,7 @@ passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the de
 | `dec_gdn_parity` | carried over (RC6 below) |
 | `dense_tc_parity` | new on the merged tree - the int8-row path under upstream's row-split tiling; not triaged yet |
 | `kv_stream_parity` | new on the merged tree; not triaged yet |
-| `i8_gemm_epilogue_test` | new on the merged tree - the test hits the W8A8 TMA ring the survival pass refuses on Ada (24 tokens, past gemv); not triaged yet |
+| `i8_gemm_epilogue_test` | triaged: it checks the epilogues on every route, and past 8 tokens the only route is the TMA ring - Blackwell-only, refused by the survival pass. Fixed: an sm_89 build now checks the epilogues on the GEMV route (T <= 8, the card's own), prints that note, and skips the ring's sizes. A live rerun of the partial pass waits for the driver (dead again 16:45) |
 
 The serve pytest and the decode benchmarks on this tree are owed next (the serve is stopped now: the pre-merge
 run's 11 serve pytest reds were all port 8080 busy, expect them green this pass).
