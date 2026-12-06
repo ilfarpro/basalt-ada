@@ -1685,10 +1685,14 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
+#if BASALT_CUDA_CC >= 90   // dense_w8a8 runs the i8 TMA ring (sm_90 machinery): Ada tiles its wide windows below
     if (ncols > kMaxCols && type == kNativeI8Row && dense_w8a8_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         dense_w8a8(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
+#endif
+#if BASALT_CUDA_CC >= 90   // the wide kernels stage x with cp.async.bulk (sm_90 machinery; below it the kernel is
+                            // the __trap stub): on Ada a kNativeI8Row window past kMaxCols runs in the tile loop below
     if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
@@ -1698,6 +1702,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         }
         return;
     }
+#endif
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
@@ -1768,10 +1773,13 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         return;
     }
     // a pair of int8-row matrices past kMaxCols columns: the wide launch over both, dense_tc_pair_block's tree
+#if BASALT_CUDA_CC >= 90   // the pair's wide windows ride the same i8 TMA ring
     if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && dense_w8a8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_w8a8(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
     }
+#endif
+#if BASALT_CUDA_CC >= 90   // the wide kernels' cp.async.bulk staging (above): Ada runs the pair in tiles
     if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && wide_ok(t0, w0, x_q8_1, n_in) &&
         wide_ok(t1, w1, x_q8_1, n_in) && dense_tc_pair_supported(t0, t1, n_in)) {
         const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
@@ -1784,6 +1792,7 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         }
         return;
     }
+#endif
     const size_t xrow = (size_t) (n_in / 32) * 36;
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,

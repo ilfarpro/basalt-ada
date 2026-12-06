@@ -28,6 +28,9 @@
 #include <mutex>
 #include <unordered_map>
 
+#if BASALT_CUDA_CC >= 120   // the chain is NInfer's FP8 mix: TMA loads, expect_tx barriers and the
+                            // block-scaled FP8 mma - Blackwell's fast path; Ada reads the hyper-connection with
+                            // hc_fused.cu's int8 copies
 namespace basalt::kernels {
 namespace {
 using namespace fp8_tma;
@@ -1120,3 +1123,15 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
 }
 
 }  // namespace basalt::kernels
+
+#else  // BASALT_CUDA_CC < 120
+
+// Ada's build: the registry stays empty, so hc_fused.cu, gr.cu and fused_gr.cu take their int8 routes by
+// themselves (hc_fp8_mix_has is the gate every caller asks).
+namespace basalt::kernels {
+void hc_fp8_mix_register(const void*, const std::uint8_t*, const std::uint16_t*) {}
+bool hc_fp8_mix_has(const void*) { return false; }
+bool hc_fp8_mix_read(const HcFusedArgs&, void*) { return false; }
+}  // namespace basalt::kernels
+
+#endif  // BASALT_CUDA_CC >= 120

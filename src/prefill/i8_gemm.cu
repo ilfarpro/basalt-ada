@@ -126,6 +126,12 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    __trap();   // the ring stages both sides with cp.async.bulk.tensor over expect_tx barriers: sm_90
+                // machinery, Blackwell-only (its launch refuses on an sm_89 build; Ada products run the
+                // gemv kernel below kGemvMaxT tokens and dense_tc.cu’s cp.async int8 tiles beyond)
+#else
+
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
@@ -279,6 +285,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
     });
+#endif
 }
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
@@ -481,7 +488,17 @@ struct StreamK {
 };
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
-            int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
+            int splits = 1, int* part = nullptr, StreamK sk = {
+}, bool persist = false) {
+#if BASALT_CUDA_CC < 90
+    //  an sm_89 build: the ring stages both sides with cp.async.bulk.tensor, sm_90 machinery the Blackwell
+    //  card runs.  Ada's W8A8 route is dense_tc.cu's cp.async int8 tiles; a product that needs this ring -
+    //  more than gemv's 8 tokens - is refused here, named, until the card's own ring replaces it.
+    basalt::log::error("basalt", "i8 gemm: the TMA pipeline is not built for sm_%d; the W8A8 product "
+                                 "(%lld tokens, %d segments) needs the Blackwell card", BASALT_CUDA_CC,
+                       (long long) tokens, nseg);
+    std::exit(1);
+#endif
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);

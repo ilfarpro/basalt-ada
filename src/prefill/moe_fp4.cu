@@ -1817,8 +1817,13 @@ void plan(const int32_t*, int, int32_t*, void*) { not_built(); }
 void rebase(const int32_t*, int, int32_t*, void*) { not_built(); }
 void quantize(const float*, const int32_t*, const int32_t*, const int32_t*, int, void*, float*, int64_t, int64_t, int64_t, void*, bool) { not_built(); }
 void quantize_f16(const uint16_t*, const int32_t*, const int32_t*, int, void*, float*, int64_t, int64_t, int64_t, void*) { not_built(); }
-void plan_blocks(const int32_t*, int, int32_t*, int32_t*, void*) { not_built(); }
+void plan_blocks(const int32_t*, int, int32_t*, int32_t*, void*, int32_t*) { not_built(); }
 void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, float*, void*, bool) { not_built(); }
+void quantize_tokens_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, float*, void*) { not_built(); }
+// the two live among the general paths: the TMA widths the block-scaled route needs do not exist on this card,
+// and there is nothing to warm - neither one is an NVFP4 product, so neither one refuses
+bool tma_fits(int, int) { return false; }
+void warm() {}
 void run(const Product&, void*) { not_built(); }
 void gather_tails(const Product&, size_t, float*, void*) { not_built(); }
 void run_experts(const Group&, int, int, void*) { not_built(); }

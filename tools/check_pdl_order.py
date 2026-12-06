@@ -162,16 +162,18 @@ def scan_function(name, lines):
 
 
 def scan_file(path, cuobjdump):
-    """(mangled name, [(address, roots)]) for every PDL function in the file's SASS with loads before its wait."""
+    """((mangled name, [(address, roots)]) with loads before the wait, names with a wait at all) for the file's SASS."""
     proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             errors='replace')
-    results, name, lines = [], None, []
+    results, saw, name, lines = [], [], None, []
 
     def flush():
         if name is not None:
             r = scan_function(name, lines)
-            if r:
-                results.append((name, r))
+            if r is not None:
+                saw.append(name)   # the wait exists whether or not any load precedes it
+                if r:
+                    results.append((name, r))
 
     for line in proc.stdout:
         if 'Function : ' in line:
@@ -181,7 +183,7 @@ def scan_file(path, cuobjdump):
             lines.append(line)
     flush()
     proc.wait()
-    return results
+    return results, saw
 
 
 def load_allow(path):
@@ -225,12 +227,17 @@ def main():
         return 1
     with ProcessPoolExecutor(max_workers=a.jobs) as ex:
         per_file = list(ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), sorted(files)))
-    funcs = {}
-    for res in per_file:
+    funcs, waits = {}, 0
+    for res, acqbulk in per_file:
+        waits += len(acqbulk)
         for name, loads in res:
             funcs[name] = loads
     names = sorted(funcs)
-    if not names:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
+    if not names and not waits:   # no function waits for its dependent's grid: an sm_89 build has no PDL
+        print('check_pdl_order: no function carries a grid dependency wait: PDL is an sm_90 mechanism, '
+              'this target has nothing to order', file=sys.stderr)
+        return 77
+    if not names:   # waits exist but no SASS with loads (cuobjdump missing?) passes nothing
         print('check_pdl_order: no function with a load before ACQBULK in %d file(s): is %s working?' %
               (len(files), a.cuobjdump), file=sys.stderr)
         return 1

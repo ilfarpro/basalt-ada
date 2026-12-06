@@ -4,6 +4,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -294,6 +295,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!layout_ok) {
             return fatal_start_error(err);
         }
+        // The FP8 hyper-connection copies (the 2048-wide shape's only HC matrix form) decode on NInfer's FP8
+        // mix chain: TMA loads, expect_tx barriers, the block-scaled FP8 mma - Blackwell's fast path, which an
+        // Ada build does not compile.  The pack is refused here, named, rather than dying at the first read.
+        if (basalt::core::kCudaCC < 120 && basalt::core::hc_fp8_loaded())
+            return fatal_start_error("the pack carries FP8 hyper-connection copies: they run on a Blackwell build "
+                                     "(sm_120, sm_121), which reads them on the FP8 mix chain; this engine was "
+                                     "built for " + basalt::core::cuda_cc_name() + ", its FP8 mix chain is not built");
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.

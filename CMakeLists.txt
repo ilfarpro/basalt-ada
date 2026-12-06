@@ -771,6 +771,7 @@ if(BUILD_TESTING)
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
                $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:model_qwen4exp_kernels> COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
+      set_tests_properties(pdl_order PROPERTIES SKIP_RETURN_CODE 77)   # an sm_89 target has no griddepcontrol
     endif()
   endif()
   # the logit_bias protocol key: what parses and what is refused (host only)

@@ -1388,6 +1388,10 @@ struct WideArgs {
 };
 template <int T>
 __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
+    // the x stage copies through TMA and sm_90 mbarriers: below sm_90 the body is dropped, the empty
+    // shell is never launched (dev_info().ok asks for major == 12), the callers run the unfused kernels
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t dbars[WARPS];
     __shared__ float s_ssp[MAXT * WARPS];
@@ -1412,7 +1416,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
     xq.qstride = D / 32;
     cn_x<T, 2>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true, xq);
     if (inj) cn_dot<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
-}
+#endif
+    }
 // rows [16 MT bx, +16 MT) of w_down over half-stream z for tokens [32 by, +32): the four warps are the four chains (warp w
 // takes blocks kb = w, w + 4, ..: chain kb % 4, each in order), every block's exact integer dots by one mma.m16n8k32 a
 // tile, chain w adding d_x times each; the warps' chains then meet in shared memory, (chain 0 + 1) + (chain 2 + 3), times

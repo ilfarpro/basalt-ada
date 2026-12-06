@@ -6,6 +6,10 @@
 
 #include <cuda.h>
 
+#if BASALT_CUDA_CC >= 120   // the GEMM is NInfer's TMA W8A8 chain: cp.async.bulk.tensor loads, expect_tx barriers
+                            // and the block-scaled FP8 mma - Blackwell's fast path, its sm_89 counterpart is the
+                            // int8 route (prefill/i8_gemm.cu and dense_tc.cu's kNativeI8Row tiles)
+
 namespace basalt::kernels {
 namespace fp8_tma {
 
@@ -196,3 +200,28 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 }
 
 }  // namespace basalt::kernels
+
+#else  // BASALT_CUDA_CC < 120
+
+// Ada's build: the entries refuse.  An FP8 weight table (core::hc_fp8_loaded) is refused at load on this card,
+// so a well-formed run never reaches these; a refusal here names the chain that the Blackwell build serves.
+#include <cstdlib>
+
+namespace basalt::kernels {
+namespace {
+[[noreturn]] void not_built() {
+    basalt::log::error("basalt", "fp8_tma: NInfer's TMA W8A8 chain is not built for sm_%d; the E4M3 projection "
+                                 "needs the Blackwell card", BASALT_CUDA_CC);
+    std::exit(1);
+}
+}  // namespace
+
+void fp8_a8_quantize_bf16(const std::uint16_t*, int, int, std::uint8_t*, float*, void*) { not_built(); }
+void fp8_a8_quantize_f32(const float*, int, int, std::uint8_t*, float*, void*) { not_built(); }
+void fp8_a8_gemm_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) { not_built(); }
+void fp8_a8_gemm_f32(const Fp8A8Gemm&, float*, void*) { not_built(); }
+void fp8_a8_swiglu_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) { not_built(); }
+void fp8_a8_shared_down_f32(const Fp8A8Gemm&, const float*, const float*, float*, void*) { not_built(); }
+}  // namespace basalt::kernels
+
+#endif  // BASALT_CUDA_CC >= 120
