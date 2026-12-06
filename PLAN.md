@@ -308,13 +308,16 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 
 ### Host health
 
-The build box has unstable RAM (user, 2026-12-06): compiler/test segfaults (nvcc, ptxas, ctest) are hardware noise -
-rerun the exact command once before triaging. Same suspicion already recorded for `dec_commit_finisher` (RC5). The
-2026-12-06 18:00 rerun pairs for `dec_commit_parity --finisher` (RC5) and `kv_stream_parity` (RC8) confirmed the
-class: non-repeating, position-random bitwise diffs only in the per-epoch host-compare sections. The decisive check
-for the box itself is a full memory test run (user's call; hours) - until then, hardware-verdict reds stay red on
-this host and are not code bugs. The 2026-12-06 19:05 suite sweep strengthened the same class: 8 cold-pass reds
-(five new names), 7 green on the immediate rerun, the finisher's epochs once again all-new.
+**Hardware fault confirmed 2026-12-06 ~19:20: memtest86 one quick pass FAILED at hammering test #13** (nothing
+before it; the box's earlier nvcc/ptxas/ctest segfaults belong to the same machine). The unstable-RAM diagnosis is
+no longer inferred - the hardware-class verdicts (RC5, RC8, and the 7 transient reds of the 19:05 sweep) rest on
+direct evidence. Until the memory is fixed (reseat/rerank, one-stick-at-a-time memtest to pin the module, XMP/EXPO
+off as the cheap first probe) every deterministic test on this box can cold-fail; rerun-once-before-triaging is
+now mandatory, not a courtesy. Suite steady state stands at 156 green, 1 red (RC5 class) with no open code bugs.
+Compiler/test segfaults (nvcc, ptxas, ctest) are the same noise; the class evidence behind the verdicts: the
+2026-12-06 18:00 finisher/kv_stream rerun pairs (non-repeating, position-random bitwise diffs confined to the
+per-epoch host-compare sections) and the 19:05 suite sweep (8 cold-pass reds, five of them names never seen
+before, 7 green on the immediate rerun, the finisher's epochs once again all-new).
 
 The agent sandbox has no GPU access: `nvidia-smi` and any CUDA call fail inside it with the dead-driver message
 while the card is fine (learned 2026-12-06, twice misread as the driver dying). GPU suites and single-test reruns
