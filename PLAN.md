@@ -45,6 +45,21 @@ five new names. Suite stands **156 green, 1 red (RC5 class)**. Decode benchmarks
 dropped (user, 2026-12-06): the pre-merge run's 11 serve pytest reds were all port 8080 busy - environment, not
 engine reds.
 
+**Suite sweep 2026-12-06 21:0x (the full `-L gpu` rerun owed by open item 4, wide arms in, `72e1fcae4`):** the
+cold pass stood 11 red - `checkpoint_transfer_test`, `prompt_split_state_test`, `pool_encoder_parity`,
+`gqa_far_parity`, `pair_snapshot_parity`, `dec_commit_parity`, `dec_commit_finisher`, `dec_commit_lazy`,
+`iq_multi_parity`, `kv_stream_parity`, `dec_moe_parity_kq` - and the immediate single-run rerun: **11/11 green
+(100%, 80.75 s), zero code changes**. Transient (hardware) class: none of the names runs any `dense_tc` code
+(`iq_multi_parity` shares only the `native_mmvq.hpp` header), 8 of 11 have a documented transient history in the
+PLAN/git records (RC5 class; the sticky `prompt_split_state_test` :235/:208; `pair_snapshot_parity`'s
+`word_copy_list ... DIFFERS`; `iq_multi_parity`'s `1 of 16777216`), the other three (`checkpoint_transfer_test`,
+`pool_encoder_parity`, `gqa_far_parity`) never appeared in PLAN before - the same never-seen-name signature as
+the 19:05 five - and every failing check is a device-to-host compare (`state differs`, `not resident as its
+host copy`, `DIFFERENT`, `DIFFERS`), the class's own fingerprint. Cold reds per full pass grew 8 -> 11 in two
+hours: the fault is progressing, and with memtest already red at #13 another suite before the memory is fixed
+measures the RAM, not the code. Nothing to fix at `72e1fcae4`: every kernel section, `dense_tc_parity` among
+them, passed cold; the wide arms are exonerated at suite scale.
+
 ## GPU failures - root causes (one at a time)
 
 Root causes below are from the pre-merge run (`f00b8a75`, live serve kept) and hold until re-triaged: the
@@ -312,11 +327,9 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    0.27x native). Next: stage/vectorize x and widen the output-row span of one x pass; split-K for narrow `n_out`.
    Untouched half of the item: the S-quant types' and the pair windows' wide calls still run the <= 8-column chunk
    route - the default-set bench shows `dtc us` equal to the 8-column column at every T, and slightly worse at T=64.
-4. Re-measure the decode benchmarks (`basalt-bench -t conv,struct,prose`; the GPU-suite rerun is done, sweep of
-   2026-12-06 19:05 above; baseline: `f00b8a75`, PLAN notes of 2026-12-06 - the notes are gone from the file, so the
-   baseline flags are unknown and the run must record its own). The full `-L gpu` rerun after `72e1fcae4` is owed too:
-   `dense_tc_parity` plus the three `mid_chain` names are green/skipped, the rest of the GPU suite has not seen the
-   wide arms yet.
+4. Re-measure the decode benchmarks (`basalt-bench -t conv,struct,prose`). The full `-L gpu` rerun after
+   `72e1fcae4` is done - the 21:0x sweep above: no kernel reds, all 11 cold reds the transient class. The
+   `f00b8a75` baseline notes are gone from the file, so the decode run must record its own flags.
 
 ### Host health
 
@@ -329,7 +342,8 @@ now mandatory, not a courtesy. Suite steady state stands at 156 green, 1 red (RC
 Compiler/test segfaults (nvcc, ptxas, ctest) are the same noise; the class evidence behind the verdicts: the
 2026-12-06 18:00 finisher/kv_stream rerun pairs (non-repeating, position-random bitwise diffs confined to the
 per-epoch host-compare sections) and the 19:05 suite sweep (8 cold-pass reds, five of them names never seen
-before, 7 green on the immediate rerun, the finisher's epochs once again all-new).
+before, 7 green on the immediate rerun, the finisher's epochs once again all-new) and the 21:0x sweep (11 cold
+reds, three never-seen names, 11/11 green on the immediate rerun with zero code changes).
 
 The agent sandbox has no GPU access: `nvidia-smi` and any CUDA call fail inside it with the dead-driver message
 while the card is fine (learned 2026-12-06, twice misread as the driver dying). GPU suites and single-test reruns
