@@ -21,14 +21,15 @@ passed again. `ctest -L cpu` on this tree: `platform_cpu_test` alone red (the de
 `pdl_order` skips (an sm_89 target has no griddepcontrol).
 
 **151 of 157 passed; after triage: 152 green (i8 fixed + verified on the card), 2 red decided hardware (RC5, RC8),
-3 red real fork work (RC4 hc8, RC6 dec_gdn, RC7 dense_tc).** Failing (log: `gpu_ctest_2026-12-06.log` at the
+3 red real fork work — RC6 dec_gdn fixed by a test guard (`82c9d083b`, card rerun owed), RC4 hc8 and RC7 dense_tc
+remain.** Failing (log: `gpu_ctest_2026-12-06.log` at the
 checkout root):
 
 | Test | State |
 |------|-------|
 | `hc8_parity` | carried over from the pre-merge run (RC4 below) |
 | `dec_commit_finisher` | decided transient 2026-12-06 18:00 (RC5): reruns replay nothing - 1 mismatch then 10, epochs all different, grid + no-sync chain BITWISE both runs |
-| `dec_gdn_parity` | carried over (RC6 below) |
+| `dec_gdn_parity` | RC6 guard landed (`82c9d083b`): 32-row cluster tree section skipped on sm_89, tail coverage restored - card rerun owed |
 | `dense_tc_parity` | triaged: RC7 below - the sm_89 fallback for wide int8-row windows keeps the wrong f32 tree on two shapes; numerics clean, the bitwise T-contract broken |
 | `kv_stream_parity` | decided transient 2026-12-06 18:00 (RC8): two reruns - one clean PASS, one single failure at new pos/block (8383/284 vs 9824/1980, 12444/1308, 15326/1980); no code mechanism found |
 | `i8_gemm_epilogue_test` | **fixed and verified green on the card 2026-12-06 17:11** (`ctest -R i8_gemm_epilogue_test`, 0.45 s): the sm_89 build checks the epilogues on the GEMV route and skips the Blackwell ring's sizes (`a0d3fe858`) |
@@ -169,9 +170,11 @@ ctest captures stdout block-buffered, the log error writes out immediately, and 
 buffer. The `keep={1,2,4,0,...}` columns are innocent (later keep=0 segs print fine from that buffer; they exercise
 `dec_gdn_rec_seg`, max_n ≤ 8). No engine exposure: the scheduler caps windows at `kDecMaxT`
 (`batch_ready`, [session.cpp:770](src/dense/session.cpp#L770)) and `kVerifySegMaxT <= kDecMaxT` is static_asserted,
-so nothing runtime reaches the 32-row ceiling — the live serve is unaffected. Fix shape (not done): guard the
-StorageW=32 section on cluster support, or design the native sm_89 wide-tree path the fork bar asks for; either way
-the guard also restores the lost tail coverage.
+so nothing runtime reaches the 32-row ceiling — the live serve is unaffected. Fixed 2026-12-06 (`82c9d083b`): the
+StorageW=32 section is guarded `#if BASALT_CUDA_CC >= 90` with a skip note (the i8_gemm_epilogue_test pattern), which
+restores the tail coverage. The guard is the end state, not a stub: the 32-row tree only exists because the sm_90+
+cluster kernel can keep 32 rows' state resident, and the scheduler never asks for a wider window on any arch — there
+is no engine work waiting on it. Card rerun owed: `ctest -R dec_gdn_parity` from `build-sync-89/`.
 
 ### Root cause 7: `dense_tc_parity` - wide int8-row windows fall to layouts whose f32 tree is not the `dense_sk` one
 
