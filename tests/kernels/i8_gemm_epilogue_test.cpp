@@ -3,6 +3,7 @@
 // count and the split-K workspace pick (the few-token GEMV, the Tiny / Small / Mid / Big tiles, split K, stream-K), and
 // what the workspace's paths store is what the tiles alone store.
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +28,12 @@ static uint16_t bf16_rne(float x) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device\n"); return 77; }
+#if BASALT_CUDA_CC < 90
+    std::printf("i8_gemm_epilogue_test: an sm_%d build has no TMA ring (the tiles past the GEMV are Blackwell's\n"
+                "    fast path, the unit refuses them): the epilogues are checked on the GEMV route alone, the\n"
+                "    card's own route for products up to %d tokens\n",
+                BASALT_CUDA_CC, basalt::prefill::i8::kGemvMaxT);
+#endif
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
     int bad = 0;
@@ -47,6 +54,9 @@ int main() {
         const size_t ws_bytes = 64ull << 20;
         CK(cudaMalloc(&ws, ws_bytes));
         for (const int64_t T : {1, 5, 8, 24, 100, 300, 1000, 4700, 5000}) {
+#if BASALT_CUDA_CC < 90   // past the GEMV the ring is the only route: skip those sizes, as the note says
+            if (T > i8::kGemvMaxT) continue;
+#endif
             std::vector<float> xh((size_t) T * K);
             for (auto& v : xh) v = nd(rng);
             CK(cudaMalloc(&xf, xh.size() * 4));
