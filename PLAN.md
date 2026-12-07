@@ -446,13 +446,26 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    card (`quantize_act_parity`, `s2_expert_grouped_parity`, `native_expert_parity_q8k_quant`): a hit
    reproduces a miss at the kernels.  The concrete injector is `warm_prompt_path` - it warms the prompt path
    with two synthetic prompts sized by the asked chunk (`chunk + 1` and `chunk / 2 + 257`,
-   `serve/qfn_serve.cpp:164`) - so each arm's expert-cache membership and PLE warm rows start elsewhere, and
-   no CLI turns it off without re-backing the KV too.  Cache membership moves bits at the pack level even at
-   one width (a 1-slot against a 3441-slot cache at 1024 flips conv and prose tokens, struct's stay equal;
-   the reserve moved with the cache, so the read-side pairing is untested).  Next: a knob for the warm size
-   to settle the warm-state channel; attribute the share-0 read channel (GDN stripe cost, expert
-   resident/streamed plan shape, attention stay candidates); then make the CPU tier's selection width-safe,
-   its fixed 0.6 share being deterministic across runs, never across widths.
+   `serve/qfn_serve.cpp:164`) - the knob for it landed (`--prompt-warm N`, `143b0706b`), and it settles
+   the warm channel at the short prompts: a 1920 against 1024 pair warmed at 1024 in both arms (both
+   read 1025/769, cache 3441, frac 0.55) leaves the three single-chunk prompts bitwise equal, only the
+   16671-token band still differs.  The warm size is an injector by itself: unpinned, the 1920 arm warms
+   at 1921/1217 and its struct decode hits 2285 at its own fingerprint; pinned at 1025/769 the same arm
+   hits 2299 and lands on the 1024 arm's bits, its 13-row tail gone.  Cache membership moves bits at the
+   pack level even at one width (a 1-slot against a 3441-slot cache at 1024 flips conv and prose tokens,
+   struct's stay equal; the reserve moved with the cache, so the read-side pairing is untested).  A
+   caveat on the gate's own replay: repeated, the pinned-warm pair's first 1024 arm missed 2 conv, 2
+   prose and 7 prefill hits and moved the bits of all four bands, with the cache and plan boot lines
+   identical; its repeat stood bitwise with the earlier 1024 arm (same warm size, the pre-knob binary)
+   over all four bands, its prefill band included.  Odd number flagged: the first pinned-warm pair read
+   as a failed warm pin (conv from its row 0), and was the flaky arm, not a width channel.  The 1920
+   prefill band moved its fingerprint in all three runs, twice at equal hits - the multi-chunk band is
+   not bitwise stable run to run, and its rest width dependence cannot be attributed before the serve
+   replay is pinned (or memory repairs exonerate it; the flake is RC5-like, ±2 hits, never repeating).
+   Next: attribute the flake (cache insertion order race against the machine), then the multi-chunk
+   channel (GDN stripe cost, expert resident/streamed plan shape, attention stay candidates -
+   chunk-boundary K/V rounding being by design); then make the CPU tier's selection width-safe, its
+   fixed 0.6 share being deterministic across runs, never across widths.
 5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
    Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
    counterpart is a cp.async design of our own, and until it exists `mid_chain_parity --a3b-parity` exits 77.
