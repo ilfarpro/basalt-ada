@@ -12,7 +12,8 @@ per-chunk expert selection, the resident plans and the window shapes. One engine
 greedily generates at temperature 0; every arm's tokens are compared with the first width's, and every accepted
 row's head-logits hash with it too - both engines' stderr carry `LH slot position hash` lines
 (`--exp concur9_logit_hash=1`, on by default here). Knobs the plan moves with the width get pinned here: the
-prompt and conversation caches off, the short read off, no drafting, and for qwen4exp packs the adaptive swaps.
+prompt and conversation caches off, the short read off, no drafting, no measured-time decisions
+(`--reproducible`), and for qwen4exp packs the adaptive swaps.
 Everything else belongs after `--` (a fixed tier `-- --expert-cache N`, a share `-- --prefill-cpu-share 0`).
 
 An arm's effective chunk is read back from its log - an explicit --prefill can still be halved to fit the expert
@@ -39,8 +40,12 @@ from gpu_identity import logit_rows  # noqa: E402
 # count in every arm, which proves nothing - the multi-chunk read is what this gate is for
 PROMPTS = ("conv", "struct", "prose", "prefill")
 
-# the width arms share everything but the chunk: caches and drafting off, the batched read on
-BASE = ["--max-context", "32768", "--prompt-cache", "0", "--short-read", "0", "--spec", "0"]
+# the width arms share everything but the chunk: caches and drafting off, the batched read on, and no
+# measured-time decisions: the startup PCIe probe autotunes pcie_frac (the PCIe share of the missed experts
+# in the decode windows), and two engines of one config whose probes read 11.3 and 18.3 GB/s (fracs 0.31 and
+# 0.50) hashed the multi-chunk prompt differently; --reproducible plans on the driver's link rate, untimed,
+# so every start of one config is the same engine
+BASE = ["--max-context", "32768", "--prompt-cache", "0", "--short-read", "0", "--spec", "0", "--reproducible"]
 PINNED = ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
 CHUNK = re.compile(r"prompt chunk (?:auto: (\d+)|(\d+) -> (\d+)) tokens")
 
