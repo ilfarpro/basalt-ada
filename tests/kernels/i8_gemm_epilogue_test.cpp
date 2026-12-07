@@ -172,8 +172,13 @@ int main(int argc, char** argv) {
         for (auto& v : h) v = nd(rng);
         CK(cudaMemcpy(f, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaDeviceSynchronize());
-        // no workspace: Tiny (up to 32 tokens), Small (under 128), then the tile the planner's waves pick (Mid, Big)
+        // no workspace: Tiny (up to 32 tokens), Small (under 128), then the tile the planner's waves pick (Mid, Big);
+        // on an 89 build the GEMV is the only route (up to kGemvMaxT tokens), so the repeat covers its lengths
+#if BASALT_CUDA_CC < 90
+        const int64_t lens[] = {1, 5, (int64_t) i8::kGemvMaxT};
+#else
         const int64_t lens[] = {24, 100, 600, TMAX};
+#endif
         for (const int64_t T : lens) {
             i8::quantize(f, i8::In::F32, T, K, K, act, nullptr);
             CK(cudaDeviceSynchronize());
@@ -215,6 +220,10 @@ int main(int argc, char** argv) {
         CK(cudaStreamDestroy(s1)); CK(cudaStreamDestroy(s2));
     }
     if (bench) {
+#if BASALT_CUDA_CC < 90
+        // the bench's products (T 16739) run the tile ring, Blackwell's fast path: an sm_89 build has no TMA ring
+        std::printf("skip: the bench reads\n");
+#else
         struct Shape { const char* name; int64_t rows, K, T; int calls; };
         // the read's products at a 16739-token chunk and their launches a read; then a short call (the Mid tile)
         const Shape shapes[] = {{"GDN in-proj qkv+z", 12288, 2048, 16739, 30}, {"GDN ssm_out", 2048, 4096, 16739, 30},
@@ -262,6 +271,7 @@ int main(int argc, char** argv) {
         std::printf("bench i8 a 16K read's int8 products: %.2f ms\n", read_us / 1000.0);
         CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
         CK(cudaFree(f)); CK(cudaFree(w)); CK(cudaFree(act)); CK(cudaFree(y));
+#endif
     }
     std::printf(bad ? "FAILED\n" : "all passed\n");
     return bad ? 1 : 0;
