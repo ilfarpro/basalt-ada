@@ -253,5 +253,7 @@ struct Prefill::Run::Chunk::Experts::Group {
 void dbg_slot_copy_hash(const void* p, size_t bytes, int64_t l, int64_t e, int sl, cudaStream_t s);
 // (--exp concur9_logit_hash=12) record the ahead copy's host source (its pointer at 12, its bytes at 13)
 void dbg_ahead_src(const void* p, size_t bytes, int64_t l, int32_t e, int sl);
+/// level 14: the same witness for the main ring's copies, whose host source stage_one picks itself.
+void dbg_stage_src(const void* p, size_t bytes, int64_t l, int32_t e, int sl);
 
 }  // namespace basalt::prefill

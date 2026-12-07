@@ -857,6 +857,33 @@ void FileExpertSource::pin_landed_complement() {
     complement_lock_off_ = lock_off;
 }
 
+void FileExpertSource::debug_hash_arena(int tag) {
+    if (complement_arena_ == nullptr || !complement_ready_) return;
+    const uint8_t* arena = (const uint8_t*) complement_arena_;
+    const size_t total = complement_offsets_.size();
+    std::atomic<size_t> next {0};
+    std::vector<std::string> lines(total);   // indexed by expert, printed in one thread's order
+    auto hash_each = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= total) break;
+            const uint64_t off = complement_offsets_[i];
+            if (off == kNoComplement || off > complement_bytes_) continue;
+            const size_t layer = i / (size_t) n_expert_;
+            const uint64_t blob = layer_blob_bytes_[layer];
+            if (blob > complement_bytes_ - off) continue;
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "MMQH %d %zu %zu 0 %016llx", tag, layer, i % (size_t) n_expert_,
+                          (unsigned long long) fnv1a64(arena + off, blob));
+            lines[i] = buf;
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 8; ++t) pool.emplace_back(hash_each);
+    for (auto& t : pool) t.join();
+    for (const auto& s : lines) if (!s.empty()) basalt::log::info("basalt", "%s", s.c_str());
+}
+
 uint64_t FileExpertSource::pin_pending() const {
     const PendingComplement& pc = pending_complement_;
     return pc.pin_after_reads && pc.register_arena && !complement_allocation_.allocation_pinned()
@@ -893,32 +920,12 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // Debug: what the complement actually holds as it landed.  A staged blob whose bytes differ across runs was either
     // filled wrong here or delivered wrong by the copy; hashing every complement expert once, before any prefill,
-    // separates the two.  Level 13 of concur9_logit_hash; the reads have all landed at this point.
-    if (exp_flag("concur9_logit_hash", 0) >= 13 && complement_arena_ != nullptr) {
-        const uint8_t* arena = (const uint8_t*) complement_arena_;
-        const size_t total = complement_offsets_.size();
-        std::atomic<size_t> next {0};
-        std::vector<std::string> lines(total);   // indexed by expert, printed in order by one thread
-        auto hash_each = [&]() {
-            for (;;) {
-                const size_t i = next.fetch_add(1);
-                if (i >= total) break;
-                const uint64_t off = complement_offsets_[i];
-                if (off == kNoComplement || off > complement_bytes_) continue;
-                const size_t layer = i / (size_t) n_expert_;
-                const uint64_t blob = layer_blob_bytes_[layer];
-                if (blob > complement_bytes_ - off) continue;
-                char buf[96];
-                std::snprintf(buf, sizeof buf, "MMQH 20 %zu %zu 0 %016llx", layer, i % (size_t) n_expert_,
-                              (unsigned long long) fnv1a64(arena + off, blob));
-                lines[i] = buf;
-            }
-        };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < 8; ++t) pool.emplace_back(hash_each);
-        for (auto& t : pool) t.join();
-        for (const auto& s : lines) if (!s.empty()) basalt::log::info("basalt", "%s", s.c_str());
-    }
+    // separates the two.  The reads all landed at this point.  But 64 GiB of CPU reads shifts the run's timing like
+    // any other stall: at this level the flake vanished in 20 of 20 runs where the level below lost 2 of 10, so the
+    // pre-hash fires only where its own answer is the point (13) or where the window is already shut by costlier
+    // probes (15+), never at level 14, which needs the flake alive to witness with the run's tag 22 re-hash.
+    const long dbg9 = exp_flag("concur9_logit_hash", 0);
+    if (dbg9 == 13 || dbg9 >= 15) debug_hash_arena(20);
 
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
     basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);

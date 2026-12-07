@@ -68,6 +68,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const bool pinned = via == nullptr && m.src->pinned(l, e);
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
+    const uint8_t* hsrc = via != nullptr ? via : b;   // whose bytes this DMA reads, for level 14's witness
     if (via != nullptr) {
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
@@ -82,10 +83,12 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
         const uint8_t* hb = m.stager->wait(job_of[j]);
+        hsrc = hb;
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
         cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
         m.stager->issued_one(job_of[j], m.copy);
     }
+    if (p0 == 0) dbg_stage_src(hsrc, (size_t) lay.blob_bytes(l), l, e, sl);
     cudaEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;
     if (p0 == 0) dbg_slot_copy_hash(m.stage_dev[sl], (size_t) lay.blob_bytes(l), l, e, sl, m.copy);

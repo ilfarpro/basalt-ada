@@ -40,8 +40,16 @@ int dbg_lvl() { return (int) basalt::core::exp_flag("concur9_logit_hash", 0); } 
 // 11: level 10's coverage, tag 9 back on for EVERY use (resident blobs included, hashed on the compute stream
 // at the gather) and tag 10's meta carrying the real arena slot of a resident expert instead of -1
 // 13: level 12's coverage plus tag 20, every complement expert's bytes as the load left them in the page-locked
-// arena (core/expert_source.cpp), hashed once before any prefill -- off the copy schedule, so the flake survives
-// 14: level 13's coverage plus tag 16, the ahead copy's host bytes hashed inside the copy loop itself
+// arena (core/expert_source.cpp), hashed once before any prefill.  That 64 GiB scan closes the flake's window too
+// (20/20 clean against level 12's 2/10 -- reading the whole arena shifts the run's timing like any other stall),
+// so it fires at 13 and at 15+ where costlier probes already closed the window, but not at 14; a flake must first
+// survive to be witnessed
+// 14: level 12's coverage -- the pre-hash dropped, so the flake's rate is its own -- plus the host sides that cost
+// no reading: tag 15 also covers the main ring's source pointer, and tag 22 re-hashes the whole complement after
+// the run's last group is done, off the prefill.  A slot whose device hash (13, 9) differs while the run's tag 22
+// matches every other run's was copied wrong, not stored wrong; a tag 22 that moved is the arena itself
+// 15: level 14 plus tag 16, the staged blobs' host bytes hashed where the DMA is issued -- seconds of reading
+// inside the copy loop, which is the serialization that hides the flake
 void mqh_init_sink(MqhSink& z) {
     if (z.pin || z.bad) return;
     z.cap = 1u << 20;
@@ -101,14 +109,24 @@ void dbg_slot_copy_hash(const void* p, size_t bytes, int64_t l, int64_t e, int s
 
 // level 12: the ahead copy's host source at the moment its DMA is issued.  15 carries the pointer -- which home
 // in the page-locked complement the expert resolved to, where a differing value means the plan, not the bytes,
-// differed.  14 hashes the bytes themselves: reading them costs seconds inside the copy loop, which is exactly the
+// differed.  15 hashes the bytes themselves: reading them costs seconds inside the copy loop, which is exactly the
 // serialization that hides the flake, so it waits until the cheaper load-time hash (level 13's tag 20) has said
 // whether the complement itself is unstable.  Read them with the slot's tag 13: a source that differs across
 // runs was unstable under the copy; a source that matches while 13 differs puts the difference in the copy.
 void dbg_ahead_src(const void* p, size_t bytes, int64_t l, int32_t e, int sl) {
     if (!dbg6() || dbg_lvl() < 12 || p == nullptr) return;
     mqh_val((uint64_t) (uintptr_t) p, 15, l, e, sl);
-    if (dbg_lvl() >= 14) mqh_val(basalt::core::fnv1a64((const uint8_t*) p, bytes), 16, l, e, sl);
+    if (dbg_lvl() >= 15) mqh_val(basalt::core::fnv1a64((const uint8_t*) p, bytes), 16, l, e, sl);
+}
+
+// level 14: the main ring's host source, the byte of the page-locked complement (or of a stager buffer, or of a
+// peer card) whose bytes stage_one handed the DMA.  15 carries the pointer: a differing value means the walk sent
+// a different expert through this slot, which tags 9-13 already say it did not.  16 hashes the bytes at the
+// moment of the issue -- seconds of reading inside the copy loop, so it sits a level above the pointer.
+void dbg_stage_src(const void* p, size_t bytes, int64_t l, int32_t e, int sl) {
+    if (!dbg6() || dbg_lvl() < 14 || p == nullptr) return;
+    mqh_val((uint64_t) (uintptr_t) p, 15, l, e, sl);
+    if (dbg_lvl() >= 15) mqh_val(basalt::core::fnv1a64((const uint8_t*) p, bytes), 16, l, e, sl);
 }
 
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
@@ -282,6 +300,10 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     if (dbg && l == LE - 1 && j + 1 == order.size()) {   // the chunk's last group: print the table
         mqh_flush(m.cs);
         if (dbg_lvl() >= 10) mqh_flush_sink(mqhc(), m.copy);   // the copy stream's table: its copies are all in
+        // Level 14: what the page-locked complement still holds once the run is over.  A DRAM cell that flipped
+        // while a DMA read it keeps the flipped value, so a slot whose device hash differs while this re-read
+        // matches the load's tag 20 was copied wrong, not stored wrong.
+        if (dbg_lvl() >= 14) m.src->debug_hash_arena(22);
     }
     return true;
 

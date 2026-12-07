@@ -172,6 +172,12 @@ public:
 
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
+    /// (diagnostics, `--exp concur9_logit_hash`) Hashes the bytes this source holds in RAM for every expert it keeps
+    /// there, logging one `MMQH <tag>` line per expert.  The prefill ladder calls it once when the load has filled
+    /// them (tag 20) and once when its last group has run (tag 22): a slot whose bytes hash differently on the card
+    /// while both ends of the arena still agree puts the difference in the copy or the card, not in what the engine
+    /// held in memory.  Seconds of reading; the ladder calls it off the copy schedule.
+    virtual void debug_hash_arena(int tag) {}
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;
@@ -389,6 +395,7 @@ public:
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    void debug_hash_arena(int tag) override;
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
     int64_t reads() const override { return reads_; }
