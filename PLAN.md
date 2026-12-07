@@ -469,14 +469,19 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    a persistent wrong value, twice measured, not a hash artifact.  The plan never differs; only delivered
    bytes do.  Load-time arena hashes (tag 20, 21878 complement experts, 64 GiB) match across 20 runs; and
    levels carrying that 64 GiB pre-hash flake 0 of 20 against the level below's 2 of 10 - the probe reads
-   enough to shut the window, so it sits at 13 and 15+ only.  Level 14 (12-run ladder started 00:29) is the
-   discriminator: a run-end arena re-hash (tag 22); tag 13/9 diverging while tag 22 matches every clean
-   run's puts the wrong bytes in the copy path or VRAM, a tag 22 that moved puts them in the page-locked
-   arena - system RAM, where memtest hammer #13 already fails.  If neither implicates the engine's
-   scheduling, no native fix is owed.
-   Next: read the level-14 ladder, then the multi-chunk
+   enough to shut the window, so it sits at 13 and 15+ only.  Level 14 (pre-hash dropped, 2 flakes in 12 -
+   the flake's own rate) settled it: each flaky run holds exactly one expert whose PAGE-LOCKED ARENA BYTES
+   themselves differ at the run's end hash (tag 22) - l14l at layer 7 expert 428, l14h at layer 41 expert
+   177 - and its staged device hash (tag 13) diverges at that same (layer, expert) with the source pointer
+   identical ASLR-normalized.  The host bytes moved; the DMA carried them faithfully; everything downstream
+   is routing cascade.  The copy path and the engine's scheduling are exonerated - the flake is DRAM bit
+   flips in the arena, the same fault as memtest hammer #13, no native fix owed.  A level-15 ladder
+   (tag 16, host bytes hashed at the DMA issue) is the last confirmation: expect its flake, if any, to
+   diverge at tag 16 on the same expert.
+   Next: the multi-chunk
    channel (GDN stripe cost, expert resident/streamed plan shape, attention stay candidates -
-   chunk-boundary K/V rounding being by design); then make the CPU tier's selection width-safe, its
+   chunk-boundary K/V rounding being by design; after the RAM verdict its own run-to-run flake deserves a
+   re-look for the same origin); then make the CPU tier's selection width-safe, its
    fixed 0.6 share being deterministic across runs, never across widths.
 5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
    Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
@@ -494,7 +499,10 @@ Compiler/test segfaults (nvcc, ptxas, ctest) are the same noise; the class evide
 2026-12-06 18:00 finisher/kv_stream rerun pairs (non-repeating, position-random bitwise diffs confined to the
 per-epoch host-compare sections) and the 19:05 suite sweep (8 cold-pass reds, five of them names never seen
 before, 7 green on the immediate rerun, the finisher's epochs once again all-new) and the 21:0x sweep (11 cold
-reds, three never-seen names, 11/11 green on the immediate rerun with zero code changes).
+reds, three never-seen names, 11/11 green on the immediate rerun with zero code changes); the serve replay's
+width-identity flake joins the class with a complete evidence chain (item 4: one page-locked-arena expert's
+bytes per flaky run, moved between runs, carried faithfully by the copy - a DRAM fault in the arena's pages,
+not the engine's).
 
 The agent sandbox saw no GPU until 2026-12-07, when the card was handed to it (`nvidia-smi` and CUDA calls worked
 from the sandbox, on GPU 0 = the 4080 SUPER; the dead-driver message before that was real, not a phantom). GPU
