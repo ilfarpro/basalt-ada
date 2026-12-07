@@ -2567,9 +2567,11 @@ add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT BASALT_CUDA_CC STREQUAL "89")
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
-  # --bench for us a call, --tiers for tile schedules through the same launcher
+  # --bench for us a call, --tiers for tile schedules through the same launcher.  The test instantiates the TMA
+  # kernel itself, and an Ada build has no TMA to check: the target belongs to the Blackwell build (the library's
+  # Ada body keeps its portable path; Ada's own FP8 fast path will arrive with its own test)
   add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
   set_target_properties(fp8_a8_gemm_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
   target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
