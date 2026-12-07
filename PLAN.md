@@ -462,7 +462,19 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    prefill band moved its fingerprint in all three runs, twice at equal hits - the multi-chunk band is
    not bitwise stable run to run, and its rest width dependence cannot be attributed before the serve
    replay is pinned (or memory repairs exonerate it; the flake is RC5-like, ±2 hits, never repeating).
-   Next: attribute the flake (cache insertion order race against the machine), then the multi-chunk
+   Flake attribution (ladder `--exp concur9_logit_hash`, `80460dc30` + `7f1da1c3b`): one single-chunk 1920
+   prefill at share 0, cache 3000, warm 0 - the flake is exactly one staged slot's device bytes (tag 13,
+   hashed on the copy stream after its DMA) of 15944, its host source pointer identical ASLR-normalized
+   (tag 15), and the same novel value pair re-presents itself on the compute stream 18 layers later (tag 9) -
+   a persistent wrong value, twice measured, not a hash artifact.  The plan never differs; only delivered
+   bytes do.  Load-time arena hashes (tag 20, 21878 complement experts, 64 GiB) match across 20 runs; and
+   levels carrying that 64 GiB pre-hash flake 0 of 20 against the level below's 2 of 10 - the probe reads
+   enough to shut the window, so it sits at 13 and 15+ only.  Level 14 (12-run ladder started 00:29) is the
+   discriminator: a run-end arena re-hash (tag 22); tag 13/9 diverging while tag 22 matches every clean
+   run's puts the wrong bytes in the copy path or VRAM, a tag 22 that moved puts them in the page-locked
+   arena - system RAM, where memtest hammer #13 already fails.  If neither implicates the engine's
+   scheduling, no native fix is owed.
+   Next: read the level-14 ladder, then the multi-chunk
    channel (GDN stripe cost, expert resident/streamed plan shape, attention stay candidates -
    chunk-boundary K/V rounding being by design); then make the CPU tier's selection width-safe, its
    fixed 0.6 share being deterministic across runs, never across widths.
