@@ -341,6 +341,23 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    0.27x native). Next: stage/vectorize x and widen the output-row span of one x pass; split-K for narrow `n_out`.
    Untouched half of the item: the S-quant types' and the pair windows' wide calls still run the <= 8-column chunk
    route - the default-set bench shows `dtc us` equal to the 8-column column at every T, and slightly worse at T=64.
+4. **HC down projection 320 x 10240 - the width invariant, restored by our own kernel.** The pin probe found no cublasLt
+   algorithm valid at every width for this shape, so it ran `cublasGemmEx` width by width and the bits drifted with the
+   chunk's width: differing values at T=300 and T=700 only, ~98% of them, worst 4e-4 = last-mantissa scale, enough to
+   flip a greedy argmax between near-tied logits.  Landed and verified on the card: the shape takes the thin kernel like
+   the N <= 256 products, its block's M tile following the row count (BM 16/64) and K split between blocks (grid.z, FP32
+   partials in the Gemm's idle cuBLAS workspace, fixed-order reduce).  The split count is a figure of (N, K) alone -
+   never T, never the card's SMs, unlike i8_gemm whose int32 partials make grouping free - so every card and width gives
+   one set of bits; S=8 here, the N <= 256 shapes keep their S=1 bits.  `prefill_width_test` carries `hc_down` in its
+   invariance list and passes both dtypes; `--diag-batch-check` cannot see width drift (it compares at equal
+   `--prefill`), and the engine's own log carries this shape's `no one algorithm` warning, so the route is live end to
+   end.  Measured BF16 on the 4080 SUPER (`prefill_width_test --time`, warm): T=1 5.8 us - the 6.5 MB of weights sit in
+   L2, hence the 1134 GB/s - against cuBLAS's 6.9 before the change; T=512 56.1 against cuBLAS's 40.1, T=4096 428.7, so
+   62 TFLOP/s where the narrow-N cuBLAS anchor `shared_ff` reaches 103: the thin route still has room at wide widths,
+   through bit-free levers only (BN, pipeline depth), never through T or SM counts.  Odd and unresolved: the pinned
+   cuBLASLt rows report 147-199 TFLOP/s, above what an Ada GeForce allows with FP32 accumulate at this SM count, and the
+   clock sampler caught only idle samples (the timed run is well under a second of GPU work).  The per-launch us rows
+   hold as same-card comparisons; that TFLOP/s figure is not a hardware claim until the two disagree no more.
 
 ### Host health
 

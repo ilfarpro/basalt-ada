@@ -50,13 +50,20 @@ void note(cublasStatus_t s, const char* what) {
 
 
 // ---------------------------------------------------------------- thin products
-// Y[T, N] = X[T, K] . W[N, K]^T for N <= kThinMaxN (a GDN gate pair, a router, a one-row gate): one kernel of our own
-// instead of cuBLAS, whose first launch of each shape's kernel costs milliseconds of host heuristics and a lazy module
-// load inside the first prompt.  A block takes 64 tokens x 32 rows of W over the whole K in steps of 64 (cp.async, three
-// stages), each warp 16 tokens x 32 rows on m16n8k16 (FP32 accumulate); W rows past N and tokens past T read zeros.
-// The sum order depends on nothing but K, so every card gives the same bits.
-constexpr int TH_BM = 64, TH_BN = 32, TH_BK = 64, TH_ST = 3;
-constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
+// Y[T, N] = X[T, K] . W[N, K]^T for N <= kThinMaxN (a GDN gate pair, a router, a one-row gate) and for the wider shapes
+// cuBLAS holds no one algorithm for (pinned()): one kernel of our own instead of cuBLAS, whose first launch of each
+// shape's kernel costs milliseconds of host heuristics and a lazy module load inside the first prompt.  A block takes a
+// tile of tokens x 32 rows of W over its part of K in steps of 64 (cp.async, three stages) on m16n8k16 (FP32
+// accumulate); W rows past N and tokens past T read zeros.
+// What decides a token's bits is the WALK OF K: steps ascending, one accumulator, TH_BK wide, from the first step to the
+// last.  It depends on K alone, so every card and every row count give the same bits.  Which warp adds which product and
+// how many tokens share a block say nothing about that walk, so the block's tile follows the token count: a 64-row tile
+// spends 63/64 of its tensor work on padding when the chunk holds one token (thin_tile_m).  Where the tiles alone leave
+// the card idle, K splits between blocks; a split is a reassociation, so its count comes from (N, K) and never from T or
+// from the card's SMs, and the splits add in their own order (thin_split_k, thin_reduce_kernel).
+constexpr int TH_BM = 64, TH_BN = 32, TH_BK = 64, TH_ST = 3, TH_WM = 16;   // TH_WM: a warp's rows, one m16n8k16 tall
+constexpr int th_smem_bytes(int bm) { return TH_ST * (bm + TH_BN) * TH_BK * 2; }
+constexpr int TH_SMEM = th_smem_bytes(TH_BM);
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -67,6 +74,10 @@ __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
+}
+__device__ __forceinline__ void th_ldsm2(uint32_t (&r)[2], const void* smem) {
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(sa));
 }
 template <bool F16>
 __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -89,102 +100,237 @@ struct ThinSegs {
     int64_t ldy[3];
     int n;
 };
-template <bool F16>
+// One block's walk of K: BM rows of X against TH_BN rows of W, K steps kt0..kt1 of TH_BK each, the block's four warps
+// covering the tile as NW_M along M and the rest along N.  Every step issues its four m16n8k16 into the same acc, in kt
+// order, which is the whole of what decides a token's bits; the tile's shape only says which warp adds which product.
+// acc[nt][rh * 2 + e] is the caller's to store.
+template <bool F16, int BM>
+__device__ __forceinline__ void th_walk(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, int T, int N,
+                                        int K, int64_t t0, int n0, int kt0, int kt1, uint16_t* smem, float (&acc)[4][4]) {
+    constexpr int NW_M = BM / TH_WM;                  // warps along M ...
+    constexpr int WN = TH_BN * NW_M / 4;              // ... and rows of W each of them takes
+    constexpr int NT = WN / 8, NB = (WN + 15) / 16;   // m16n8k16 tiles of it; ldmatrix loads of B (8 rows still take one)
+    static_assert(NW_M >= 1 && WN >= 8 && WN <= TH_BN, "the four warps must tile a BM x TH_BN block");
+    uint16_t* As = smem;
+    uint16_t* Bs = smem + TH_ST * BM * TH_BK;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int ms = warp % NW_M, ns = warp / NW_M;   // this warp's place in the block's tile
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < BM / 16; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const bool ok = t0 + row < T;
+            th_cp16(As + st * BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < TH_BN / 16; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const bool ok = n0 + row < N;
+            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8,
+                    ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+#pragma unroll
+    for (int s = 0; s < TH_ST - 1; ++s) {
+        if (kt0 + s < kt1) load(s, kt0 + s);
+        else asm volatile("cp.async.commit_group;\n" ::);
+    }
+#pragma unroll 1
+    for (int kt = kt0; kt < kt1; ++kt) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
+        __syncthreads();
+        if (kt + TH_ST - 1 < kt1) load((kt - kt0 + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        const uint16_t* a_s = As + ((kt - kt0) % TH_ST) * BM * TH_BK;
+        const uint16_t* b_s = Bs + ((kt - kt0) % TH_ST) * TH_BN * TH_BK;
+#pragma unroll
+        for (int kk = 0; kk < TH_BK / 16; ++kk) {
+            uint32_t a[4];
+            th_ldsm4(a, a_s + th_at(ms * TH_WM + (lane & 15), kk * 2 + (lane >> 4)));
+            if constexpr (NT == 1) {
+                // A warp of eight rows: the two 8x8 matrices one mma wants and no more, so the load never reaches
+                // past the block's TH_BN rows (a warp's eight rows are not a whole 16-row ldmatrix).
+                uint32_t b[2];
+                th_ldsm2(b, b_s + th_at(ns * WN + (lane & 7), kk * 2 + ((lane >> 3) & 1)));
+                th_mma<F16>(acc[0], a, b[0], b[1]);
+            } else {
+                uint32_t b[NB][4];
+#pragma unroll
+                for (int nb = 0; nb < NB; ++nb)
+                    th_ldsm4(b[nb], b_s + th_at(ns * WN + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt)
+                    th_mma<F16>(acc[nt], a, b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+            }
+        }
+    }
+}
+// what the walk leaves: one warp's rows and columns, added to what the destination holds when add, and only where the
+// tile is inside T x N.
+template <int BM>
+__device__ __forceinline__ void th_store(float* __restrict__ out, int64_t ldl, const float (&acc)[4][4], int T, int N,
+                                         int64_t t0, int n0, bool add) {
+    constexpr int NW_M = BM / TH_WM, WN = TH_BN * NW_M / 4, NT = WN / 8;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ms = warp % NW_M, ns = warp / NW_M, g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int rh = 0; rh < 2; ++rh) {
+        const int64_t t = t0 + ms * TH_WM + rh * 8 + g;
+        if (t >= T) continue;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int n = n0 + ns * WN + nt * 8 + 2 * q + e;
+                if (n >= N) continue;
+                float* y = out + t * ldl + n;
+                *y = add ? *y + acc[nt][rh * 2 + e] : acc[nt][rh * 2 + e];
+            }
+    }
+}
+template <bool F16, int BM>
 __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
                                                    int T, int K, float beta) {
     int seg = 0;
     while (seg + 1 < sg.n && (int) blockIdx.x >= sg.tile0[seg + 1]) ++seg;
-    const uint16_t* __restrict__ W = sg.W[seg];
-    float* __restrict__ Y = sg.Y[seg];
-    const int N = sg.N[seg];
-    const int64_t ldy = sg.ldy[seg];
     extern __shared__ __align__(16) uint16_t th_smem[];
-    uint16_t* As = th_smem;
-    uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
-    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = K / TH_BK;
-    auto load = [&](int st, int kt) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const bool ok = t0 + row < T;
-            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
-        }
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const bool ok = n0 + row < N;
-            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
-        }
-        asm volatile("cp.async.commit_group;\n" ::);
-    };
+    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN;
+    const int64_t t0 = (int64_t) blockIdx.y * BM;
     float acc[4][4] = {};
-#pragma unroll
-    for (int s = 0; s < TH_ST - 1; ++s) {
-        if (s < KT) load(s, s);
-        else asm volatile("cp.async.commit_group;\n" ::);
-    }
-#pragma unroll 1
-    for (int kt = 0; kt < KT; ++kt) {
-        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
-        __syncthreads();
-        if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
-        else asm volatile("cp.async.commit_group;\n" ::);
-        const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
-        const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
-#pragma unroll
-        for (int kk = 0; kk < TH_BK / 16; ++kk) {
-            uint32_t a[4], b[2][4];
-            th_ldsm4(a, a_s + th_at(warp * 16 + (lane & 15), kk * 2 + (lane >> 4)));
-#pragma unroll
-            for (int nb = 0; nb < 2; ++nb)
-                th_ldsm4(b[nb], b_s + th_at(nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) th_mma<F16>(acc[nt], a, b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
-        }
-    }
-    const int g = lane >> 2, q = lane & 3;
-#pragma unroll
-    for (int rh = 0; rh < 2; ++rh) {
-        const int64_t t = t0 + warp * 16 + rh * 8 + g;
-        if (t >= T) continue;
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int n = n0 + nt * 8 + 2 * q + e;
-                if (n >= N) continue;
-                float* y = Y + t * ldy + n;
-                *y = beta != 0.0f ? *y + acc[nt][rh * 2 + e] : acc[nt][rh * 2 + e];
-            }
-    }
+    th_walk<F16, BM>(X, sg.W[seg], T, sg.N[seg], K, t0, n0, 0, K / TH_BK, th_smem, acc);
+    th_store<BM>(sg.Y[seg], sg.ldy[seg], acc, T, sg.N[seg], t0, n0, beta != 0.0f);
+}
+// One split of K: block z of grid.z walks [z * KT / S, (z + 1) * KT / S) and writes its FP32 sums to P[z]; the reduce
+// adds them back in z order.  Y here is the partial, whose rows are the wave's tokens, and no beta: the sums wait plain.
+template <bool F16, int BM>
+__global__ void __launch_bounds__(128) thin_split_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                                                         float* __restrict__ P, int T, int N, int K, int64_t ldy,
+                                                         int split) {
+    extern __shared__ __align__(16) uint16_t th_smem[];
+    const int n0 = (int) blockIdx.x * TH_BN;
+    const int64_t t0 = (int64_t) blockIdx.y * BM;
+    const int kt = K / TH_BK / split;
+    float acc[4][4] = {};
+    th_walk<F16, BM>(X, W, T, N, K, t0, n0, (int) blockIdx.z * kt, ((int) blockIdx.z + 1) * kt, th_smem, acc);
+    th_store<BM>(P + (int64_t) blockIdx.z * T * ldy, ldy, acc, T, N, t0, n0, false);
+}
+// The splits of one wave, in split order, into Y; beta 1 keeps what Y already held.  The order is fixed, so the sum is
+// the same for one token wherever its chunk began and however many rows the launch shared.
+__global__ void thin_reduce_kernel(const float* __restrict__ P, float* __restrict__ Y, int T, int N, int64_t ldy,
+                                   int64_t stride, int split, float beta) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (t >= T || n >= N) return;
+    const float* p = P + (int64_t) t * ldy + n;
+    float v = beta != 0.0f ? Y[(int64_t) t * ldy + n] : 0.0f;
+    for (int z = 0; z < split; ++z) v += p[(int64_t) z * stride];
+    Y[(int64_t) t * ldy + n] = v;
 }
 constexpr int64_t kThinMaxN = 256;
-// the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
-bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
-    return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
-           (beta == 0.0f || beta == 1.0f);
+// the thin kernel's operands: K a whole number of steps, 16-byte aligned rows, an epilogue it knows how to do.  Any
+// number of rows N suits it; thin_covers says which shapes it has always taken.
+bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t K, float beta) {
+    return K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 && (beta == 0.0f || beta == 1.0f);
 }
-void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
-void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-          float beta, cudaStream_t s) {
-    ThinSegs sg{};
-    sg.n = 1; sg.W[0] = W; sg.Y[0] = Y; sg.N[0] = (int) N; sg.ldy[0] = ldy; sg.tile0[0] = 0;
-    thin_launch(f16, X, sg, T, K, beta, s);
+// The shapes the thin kernel has always run keep their one pass over K: those are the bits every prompt so far read.
+// Only a wider shape, which ran on cuBLAS and for which cuBLAS holds no algorithm that every width agrees on, may
+// split - and a split is a reassociation, so once it is taken it is taken at every width.
+bool thin_covers(int64_t N) { return N <= kThinMaxN; }
+// How many blocks share K of a product.  A token's sums reassociate with the answer, so the count is a figure of the
+// weight shape alone - never the row count, never the card's SMs, which would give a peer card different bits.  The
+// tiles of TH_BN rows are the blocks a product of one token offers; while they are under half of what a card of this
+// family holds (kThinFill, a fixed figure of the same kind as the pinned algorithm, not a read of this card) K halves,
+// until each block still walks a run of steps worth its setup and no further than the sums of all splits fit at once.
+constexpr int kThinMaxSplit = 8, kThinMinSteps = 16;
+constexpr int64_t kThinFill = 128;
+int thin_split_k(int64_t N, int64_t K) {
+    const int64_t tiles = (N + TH_BN - 1) / TH_BN, kt = K / TH_BK;
+    int s = 1;
+    while (s < kThinMaxSplit && tiles * s <= kThinFill / 2 && kt % (s * 2) == 0 && kt / (s * 2) >= kThinMinSteps)
+        s *= 2;
+    return s;
 }
-void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
+// A block computes BM tokens' products whether or not they are all there, so a row count a narrow tile pads less takes
+// it: at one token the 64-row tile spends all but a sixteenth of its tensor work on the padding rows.  Nothing in a
+// token's sums changes with the tile, so this follows the row count freely.
+int thin_tile_m(int64_t T) {
+    const int64_t p16 = ((T + 15) / 16) * 16, p64 = ((T + 63) / 64) * 64;
+    return p16 < p64 ? 16 : TH_BM;
+}
+template <bool F16>
+void thin_launch_t(bool narrow, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
     int tiles = 0;
     for (int i = 0; i < sg.n; ++i) { sg.tile0[i] = tiles; tiles += (sg.N[i] + TH_BN - 1) / TH_BN; }
     sg.tile0[sg.n] = tiles;
-    const dim3 grid((unsigned) tiles, (unsigned) ((T + TH_BM - 1) / TH_BM));
-    if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
-    else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+    const int bm = narrow ? 16 : TH_BM;
+    const dim3 grid((unsigned) tiles, (unsigned) ((T + bm - 1) / bm));
+    if (narrow) {
+        if constexpr (F16) thin_kernel<true, 16><<<grid, 128, th_smem_bytes(16), s>>>(X, sg, (int) T, (int) K, beta);
+        else thin_kernel<false, 16><<<grid, 128, th_smem_bytes(16), s>>>(X, sg, (int) T, (int) K, beta);
+    } else {
+        if constexpr (F16) thin_kernel<true, TH_BM><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+        else thin_kernel<false, TH_BM><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
+    const bool narrow = thin_tile_m(T) == 16;
+    if (f16) thin_launch_t<true>(narrow, X, sg, T, K, beta, s);
+    else thin_launch_t<false>(narrow, X, sg, T, K, beta, s);
+}
+// One wave of tokens: every split of K, then their sum into Y.  The wave is a token count, not a bit: the reduce's order
+// is fixed, so a token's value does not care where its wave began or how many tokens shared it.
+template <bool F16>
+void thin_split_t(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                  int64_t ldy, float beta, int split, float* part, cudaStream_t s) {
+    const bool narrow = thin_tile_m(T) == 16;
+    const int bm = narrow ? 16 : TH_BM;
+    const dim3 grid((unsigned) ((N + TH_BN - 1) / TH_BN), (unsigned) ((T + bm - 1) / bm), (unsigned) split);
+    if (narrow) {
+        if constexpr (F16) thin_split_kernel<true, 16><<<grid, 128, th_smem_bytes(16), s>>>(X, W, part, (int) T, (int) N, (int) K, ldy, split);
+        else thin_split_kernel<false, 16><<<grid, 128, th_smem_bytes(16), s>>>(X, W, part, (int) T, (int) N, (int) K, ldy, split);
+    } else {
+        if constexpr (F16) thin_split_kernel<true, TH_BM><<<grid, 128, TH_SMEM, s>>>(X, W, part, (int) T, (int) N, (int) K, ldy, split);
+        else thin_split_kernel<false, TH_BM><<<grid, 128, TH_SMEM, s>>>(X, W, part, (int) T, (int) N, (int) K, ldy, split);
+    }
+    thin_reduce_kernel<<<dim3((unsigned) ((N + 127) / 128), (unsigned) T), 128, 0, s>>>(part, Y, (int) T, (int) N, ldy,
+                                                                                        T * ldy, split, beta);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+// The splits' FP32 sums live in the cuBLAS workspace: nothing else is on this stream between a wave's two launches, and
+// the next wave overwrites them only after its turn.  Waves of at most this many bytes of sums stay resident: split-K
+// only pays when the second read of a sum finds it in L2, not in DRAM.
+constexpr size_t kThinPartBytes = 8u << 20;
+// True when the split ran.  A shape too wide for even one wave of sums in the workspace runs the one pass instead:
+// still width-invariant, only slower, and never a mix of the two for one shape.
+bool thin_split(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                float beta, int split, float* part, size_t part_bytes, cudaStream_t s) {
+    if (part == nullptr) return false;
+    int64_t wave = (int64_t) (part_bytes < kThinPartBytes ? part_bytes : kThinPartBytes) / ((int64_t) split * ldy * 4);
+    wave = wave < 64 ? 64 : (wave / 64) * 64;   // a whole number of either tile, so the waves do not differ in shape
+    if ((size_t) split * (int64_t) wave * ldy * 4 > part_bytes) return false;
+    for (int64_t t0 = 0; t0 < T; t0 += wave) {
+        const int64_t n = T - t0 < wave ? T - t0 : wave;
+        if (f16) thin_split_t<true>(X + t0 * K, W, Y + t0 * ldy, n, N, K, ldy, beta, split, part, s);
+        else thin_split_t<false>(X + t0 * K, W, Y + t0 * ldy, n, N, K, ldy, beta, split, part, s);
+    }
+    return true;
+}
+void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+          float beta, cudaStream_t s, float* part, size_t part_bytes) {
+    const int split = thin_covers(N) ? 1 : thin_split_k(N, K);
+    if (split > 1 && thin_split(f16, X, W, Y, T, N, K, ldy, beta, split, part, part_bytes, s)) return;
+    ThinSegs sg{};
+    sg.n = 1; sg.W[0] = W; sg.Y[0] = Y; sg.N[0] = (int) N; sg.ldy[0] = ldy; sg.tile0[0] = 0;
+    thin_launch(f16, X, sg, T, K, beta, s);
 }
 
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
@@ -276,7 +422,8 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     p.ok = ok;
     if (!ok)
         basalt::log::warn("basalt", "prefill gemm: no one algorithm for a %lld x %lld product at every window width: "
-                                    "cublasGemmEx runs every width (a chunk's bits may depend on its width)",
+                                    "our own kernel runs the product where it fits, so its bits do not follow the "
+                                    "chunk's width (cublasGemmEx only where the kernel cannot take it)",
                            (long long) N, (long long) K);
     cudaSetDevice(cur);
     (void) cudaGetLastError();
@@ -322,12 +469,17 @@ bool Gemm::prepare_handle(std::string& err) {
     }
     // The prompt path's kernel files, and cuBLAS's products at the prompt's shapes, now, on zeroed memory of its own:
     // each loads its kernels on the first launch (milliseconds to tens of milliseconds each, cuBLAS's heuristics too),
-    // which would otherwise stall the first prompt.  The thin products (N <= 256) are our own kernel; cuBLAS keeps the
-    // FP16 native projections and the PLE block's key and value products (BF16, at the chunk sizes of the list below).
+    // which would otherwise stall the first prompt.  The thin products are our own kernel (N <= 256, and the wider
+    // shapes cuBLAS holds no one algorithm for); cuBLAS keeps the FP16 native projections and the PLE block's key and
+    // value products (BF16, at the chunk sizes of the list below).
     warm_prompt_kernels();
     {
         cudaFuncAttributes fa;
-        (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
+        // The thin variants all live in this file's module and one query loads the module; the three named are what a
+        // first prompt launches - the wide row tile of the plain product, of its split, and the sum of the splits.
+        (void) cudaFuncGetAttributes(&fa, thin_kernel<false, TH_BM>);
+        (void) cudaFuncGetAttributes(&fa, thin_split_kernel<false, TH_BM>);
+        (void) cudaFuncGetAttributes(&fa, thin_reduce_kernel);
         (void) cudaGetLastError();
     }
     // The PLE products run over sub-batches of a long chunk (up to the whole chunk), and cuBLAS picks a different kernel
@@ -494,28 +646,39 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
-    if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
-        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+    const bool ours = (type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, K, beta);
+    if (ours && thin_covers(N)) {
+        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, 0);
         return;
     }
     const float alpha = 1.0f;
-    if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
-        // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
-        // unless the diagnostic asks it to read with the main card's bits, as before.
-        Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
-        if (p.ok && p.need_ws <= ws_bytes_) {
-            const auto bc = pinned_layouts(p, type, N, K, T, ldy);
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (bc.first != nullptr &&
-                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
-                    CUBLAS_STATUS_SUCCESS) {
-                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
-                                  &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
-                   "cublasLtMatmul");
-                return;
-            }
-            warn_width_fallback(p, T, N, K);
+    // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
+    // unless the diagnostic asks it to read with the main card's bits, as before; the probe itself runs on the main
+    // card wherever the product was asked for, so a shape's decision - vendor kernel or ours - is the same on every
+    // card of a run.
+    Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
+    if (p.ok && lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits) &&
+        p.need_ws <= ws_bytes_) {
+        const auto bc = pinned_layouts(p, type, N, K, T, ldy);
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (bc.first != nullptr &&
+            cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
+                CUBLAS_STATUS_SUCCESS) {
+            ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
+                              &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
+               "cublasLtMatmul");
+            return;
         }
+        warn_width_fallback(p, T, N, K);
+    } else if (ours && !p.ok) {
+        // Only a shape with no pinned algorithm at all: a card keeping its own cuBLAS choice (a peer without the
+        // diagnostic) still gets the vendor kernel for the shapes the vendor does hold one algorithm for, as before.
+        // cuBLAS holds no one algorithm that every width agrees on for this shape, so its kernel would give a token bits
+        // that depend on how many rows shared the launch (#132).  Ours walks K the same way at every width, splitting it
+        // by the weight shape alone; the cuBLAS workspace, idle on this path, holds the splits' FP32 sums - it is this
+        // Gemm's own and stream-ordered, so nothing is in it between a wave's two launches.
+        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, (float*) workspace_, ws_bytes_);
+        return;
     }
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
@@ -578,7 +741,11 @@ void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, 
     bool one_launch = n >= 1 && n <= 3;
     for (int i = 0; one_launch && i < n; ++i) {
         basalt::kernels::Hc8View v;
-        one_launch = !(basalt::kernels::hc8_view(segs[i].W, v) && v.owned) && thin_fits(X, segs[i].W, segs[i].N, K, 0.0f);
+        // One launch of the thin kernel covers three weights, and no split of K, so only the shapes it has always
+        // covered belong in it: a wider segment goes the one-weight way, where a shape with no algorithm every width
+        // agrees on gets its split.
+        one_launch = !(basalt::kernels::hc8_view(segs[i].W, v) && v.owned) && thin_covers(segs[i].N) &&
+                     thin_fits(X, segs[i].W, K, 0.0f);
     }
     if (!one_launch) {
         for (int i = 0; i < n; ++i) bf16_w(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy);

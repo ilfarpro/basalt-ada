@@ -8,8 +8,9 @@
 // wider batch (700 rows, rows 0..511 unchanged) because a prompt chunk can be wider than one window.
 //
 // Geometries are the model's dense prompt products (gemm.hpp's callers): ssm_out / attn_output 2560 x 6144,
-// attn_k / attn_v 512 x 2560, attn_gate 6144 x 2560 and the shared expert's gate/up 640 x 2560, on random FP16 and
-// BF16 weights and activations.  Exit 77 without a CUDA device.
+// attn_k / attn_v 512 x 2560, attn_gate 6144 x 2560, the shared expert's gate/up 640 x 2560 and the HC down projection
+// 320 x 10240 - the shape cuBLAS pins no algorithm for, which the thin kernel takes with a split of K fixed by the
+// weight shape - on random FP16 and BF16 weights and activations.  Exit 77 without a CUDA device.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 
 #include <cuda_fp16.h>
@@ -143,8 +144,12 @@ int main(int argc, char** argv) {
         return 77;
     }
 
+    // hc_down joins the width list because cuBLAS holds no one algorithm for it at every width: it runs our thin kernel
+    // with a fixed split of K, and this is the gate that says the split holds (measured breach before the split: values
+    // differing at T=300 and T=700 only, ~98 % of them, worst 4e-4).
     const Geometry geometries[] = {
         {2560, 6144, "ssm_out"}, {2560, 2560, "attn_kv"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},
+        {320, 10240, "hc_down"},
     };
     basalt::prefill::Gemm gemm;
     std::string err;
