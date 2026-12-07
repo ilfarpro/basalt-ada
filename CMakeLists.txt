@@ -255,6 +255,11 @@ if(BUILD_TESTING)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
+  # the draft pages a slot copy takes from a sequence that ran on past its end (host only)
+  add_executable(mtp_store_span_test tests/models/qwen4exp/mtp_store_span_test.cpp)
+  target_include_directories(mtp_store_span_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mtp_store_span_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME mtp_store_span_test COMMAND mtp_store_span_test)
 endif()
 endif()
 
@@ -1149,6 +1154,11 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
   # the VRAM readings are device totals: a GPU test running beside these on the same card moves them mid-check
   set_tests_properties(expert_cache_segmented_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL TRUE)
+  # the window dispatch's exit hygiene: job_of reset on every return, and a plan branch without a residency table
+  add_executable(expert_dispatch_test tests/core/expert_dispatch_test.cpp)
+  target_link_libraries(expert_dispatch_test PRIVATE model_qwen4exp_engine)
+  basalt_cpu_test(NAME expert_dispatch_test COMMAND expert_dispatch_test)
+  set_tests_properties(expert_dispatch_test PROPERTIES TIMEOUT 60)
   add_executable(file_expert_homes_test tests/core/file_expert_homes_test.cpp)
   target_link_libraries(file_expert_homes_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_homes_test)
@@ -2044,6 +2054,10 @@ add_executable(platform_memory_test tests/platform/memory_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+# an integrated GPU's free memory from the host's available memory (CPU only).
+add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
+target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
 
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
@@ -2337,7 +2351,8 @@ target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Thre
 target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
-set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120)
+# The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
+set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
@@ -2552,6 +2567,15 @@ add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
+  # --bench for us a call, --tiers for tile schedules through the same launcher
+  add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
+  set_target_properties(fp8_a8_gemm_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
+  set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions,
 # narrow_bf16.cuh; sm_89 builds the same bf16x2 operands from their fields and f32)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
@@ -2812,6 +2836,19 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
+  # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
+  # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with
+  # its own: the executable's objects satisfy the symbols, the library's copy is never pulled in, and the shipping
+  # build carries no seam state and no per-wake branch.
+  add_executable(ple_gather_pool_test tests/kernels/ple_gather_pool_test.cpp
+    src/models/qwen4exp/kernels/ngram.cpp)
+  target_compile_definitions(ple_gather_pool_test PRIVATE BASALT_PLE_CAPTURE_SEAM)
+  target_include_directories(ple_gather_pool_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_gather_pool_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_gather_pool_test)
+  basalt_cpu_test(NAME ple_gather_pool_test COMMAND ple_gather_pool_test)
+  set_tests_properties(ple_gather_pool_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   # a synthetic Q5_1 PLE table through PleTable: single reads, the batched issue/collect path and the Direct
   # reader, every element against an independent decode of the logical codes on the d/m grid (host, synthetic)
   add_executable(ple_q5_1_parity tests/kernels/ple_q5_1_parity.cpp)
