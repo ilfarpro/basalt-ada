@@ -356,7 +356,8 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    38.4/35.5/35.3; TTFT is ~14 s of model load, not the GEMM).  Re-measured warm with the three-way `--time` timer:
    T=1 5.7 us - the 6.5 MB of weights sit in L2, hence the 1134 GB/s - beating cublasLt's own best, 6.9 us at split-K
    43; T=512 55.2 against the library's best 26.9 at split-K 8, so the thin route gives up 2x at chunk widths and the
-   headroom is bit-free levers only (BN, pipeline depth), never T or SM counts.  `build/lt_sweep` (gitignored) asks the
+   headroom is bit-free levers only (BN, pipeline depth), never T or SM counts - that was then, the tile tuning below
+   took it to 34.7.  `build/lt_sweep` (gitignored) asks the
    pin's own question for this shape: cublasLt lists no splitk-1 candidate at any width (splits 2..43 at T=1, 2..10 at
    T=512) - no algorithm can ever be pinned here, so the warning is permanent.  The odd 147-199 TFLOP/s cuBLASLt rows
    are real, not a timer fault: this 4080 SUPER boots with the gpu-unlock-ada kernel module, whose matched evidence on
@@ -377,6 +378,16 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    workspace exceeds the Gemm's 32 MiB pin workspace; the only passer inside 32 MiB is splitk-4 (20 MiB, 29.1 and
    20.6).  Rejected: ~2x on this one product at chunk widths is not worth ~-2.5% decode; the thin kernel stays, and
    its tuning target is the ~27 us territory at T=512 (BN, pipeline depth).
+   The tile tuning landed (`1aee92ad7`): `build/thin_bench` (gitignored) swept tiles at T=512 at full boost, the
+   winner is BM 128 / BN 64 / ST 2 / NW 8 at 37.9 us against the shipped 64/32/3/4's 59.2 - the wide tile halves X's
+   L2 re-reads and its 48 KB smem fits two blocks per SM, 160 blocks with no straggler wave.  `thin_split_t` picks it
+   as a third bucket at `kThinWideT` = 384 rows; below it nothing changes.  Engine timer: T=512 34.7 us (was 55.2,
+   x1.59), T=2048 146, T=4096 311; T=1 stays on the untouched 16-row path (6.3 vs the recorded 5.7, DVFS burst
+   noise, path bit-identical) and the width gate is clean at 37-700.  What the tuning did not do is reach 26.9: at
+   T=512 every walk-of-K geometry plateaus at 38-46 us - per-SM L2 read bandwidth on the X re-reads is the limit,
+   only less traffic goes under it, never another geometry - this design's floor, and the rejected split-K pin the
+   only thing that ever beat it.  Flagged oddity, pre-existing and untouched: T=300 costs 59.2 against T=512's 34.7,
+   the narrow 16-row bucket re-reading all of W once per 16-row tile (19 row tiles at T=300).
    The acceptance-and-swaps audit is done too, and its answer is sharper than the suspicion: the width disagreement
    is main-path bits, born in the prompt read, and the CPU expert tier is one proven channel of more than one.  With
    `concur9_logit_hash` extended to the generate windows (`6607e203b`), the 1200-id prompt at `--prefill` 4096
