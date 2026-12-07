@@ -351,17 +351,26 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    one set of bits; S=8 here, the N <= 256 shapes keep their S=1 bits.  `prefill_width_test` carries `hc_down` in its
    invariance list and passes both dtypes; `--diag-batch-check` cannot see width drift (it compares at equal
    `--prefill`), and the engine's own log carries this shape's `no one algorithm` warning, so the route is live end to
-   end.  Measured BF16 on the 4080 SUPER (`prefill_width_test --time`, warm): T=1 5.8 us - the 6.5 MB of weights sit in
-   L2, hence the 1134 GB/s - against cuBLAS's 6.9 before the change; T=512 56.1 against cuBLAS's 40.1, T=4096 428.7, so
-   62 TFLOP/s where the narrow-N cuBLAS anchor `shared_ff` reaches 103: the thin route still has room at wide widths,
-   through bit-free levers only (BN, pipeline depth), never through T or SM counts.  Odd and flagged: the pinned
-   cuBLASLt rows reported 147-199 TFLOP/s, past what 80 SMs at 2.55 GHz can do with FP32 accumulate on either reading of
-   an SM's BF16 rate (52 or 104 TFLOP/s), and the sampler caught only idle clocks because the timed run is well under a
-   second of GPU work.  A rate above the peak is a measurement, not a kernel, so `--time` now times every launch three
-   ways - the event pair around the rep loop, the host wall clock around the same loop, each launch fenced alone - takes
-   GB/s and TFLOP/s over the slowest of the three, marks a row whose timers disagree, and prints the card's max SM clock
-   so the ceiling sits on the same screen as the rate; the clock sampler holds the card busy for four seconds.  The us
-   rows above predate that timer and are being re-measured; they hold as same-card comparisons meanwhile.
+   end: the same 1200-token prompt through `--prefill` 4096, 900 and 400 returns 32 identical output ids in all three
+   arms, the `no one algorithm` line in every log, and the warned arm loses nothing (prefill 822/572/449 tok/s, decode
+   38.4/35.5/35.3; TTFT is ~14 s of model load, not the GEMM).  Re-measured warm with the three-way `--time` timer:
+   T=1 5.7 us - the 6.5 MB of weights sit in L2, hence the 1134 GB/s - beating cublasLt's own best, 6.9 us at split-K
+   43; T=512 55.2 against the library's best 26.9 at split-K 8, so the thin route gives up 2x at chunk widths and the
+   headroom is bit-free levers only (BN, pipeline depth), never T or SM counts.  `build/lt_sweep` (gitignored) asks the
+   pin's own question for this shape: cublasLt lists no splitk-1 candidate at any width (splits 2..43 at T=1, 2..10 at
+   T=512) - no algorithm can ever be pinned here, so the warning is permanent.  The odd 147-199 TFLOP/s cuBLASLt rows
+   are real, not a timer fault: this 4080 SUPER boots with the gpu-unlock-ada kernel module, whose matched evidence on
+   the same PCI id (10de:2702) puts BF16/FP16 -> FP32-accumulate tensor issue at exactly 2.00x stock (cuBLAS GEMM
+   4096^3 98.7 -> 190.7 TF/s; INT8, dp4a and scalar unchanged; a warm reboot reverts to stock).  The ceiling is then
+   80 SMs x 1024 FLOP/clk x the measured sustained 2.73 GHz = 223.6 TF/s, and cublasLt's own best for ssm_out at
+   T=4096 measured 202.9 of it - the pinned algorithm runs 646.7 us there, 98% of that best.  Every TFLOP/s ceiling
+   quoted from this box is the unlocked boot's; a stock card halves it.  The unlock moves rate only - its determinism
+   checks pass bitwise - so #132 is untouched by it.  Two follow-ups flagged here: untested whether a fixed-split-K
+   algorithm pinned to this shape (one split at every probe width, its reduce order then trusted) would take it near
+   the library's ~27 us; and the three arms agree on all 32 tokens yet disagree on MTP acceptance (22/31, 21/32,
+   21/31) and VRAM expert-tier swaps (192 at chunk 4096, 288 at 900 and 400), so end-to-end logits are not
+   width-invariant beyond this shape - the adaptive expert tier moving experts between GPU and CPU with chunk width
+   is the suspect; an audit of its own, apart from #132.
 
 ### Host health
 
@@ -377,6 +386,6 @@ per-epoch host-compare sections) and the 19:05 suite sweep (8 cold-pass reds, fi
 before, 7 green on the immediate rerun, the finisher's epochs once again all-new) and the 21:0x sweep (11 cold
 reds, three never-seen names, 11/11 green on the immediate rerun with zero code changes).
 
-The agent sandbox has no GPU access: `nvidia-smi` and any CUDA call fail inside it with the dead-driver message
-while the card is fine (learned 2026-12-06, twice misread as the driver dying). GPU suites and single-test reruns
-run on the host shell, from the build dir - ctest finds nothing in the checkout root.
+The agent sandbox saw no GPU until 2026-12-07, when the card was handed to it (`nvidia-smi` and CUDA calls worked
+from the sandbox, on GPU 0 = the 4080 SUPER; the dead-driver message before that was real, not a phantom). GPU
+suites and single-test reruns still run from the build dir - ctest finds nothing in the checkout root.
