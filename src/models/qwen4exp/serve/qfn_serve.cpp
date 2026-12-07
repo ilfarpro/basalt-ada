@@ -131,7 +131,7 @@ void QfnEngine::warm_batch_graphs() {
 }
 
 void QfnEngine::warm_prompt_path(QfnSession& s) {
-    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
+    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || o.prompt_warm == 0 || kv_floor <= 0) return;
     const auto t0 = Clock::now();
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
@@ -161,7 +161,8 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    const int64_t n1 = std::min<int64_t>(o.prefill_chunk + 1, cap), n2 = std::min<int64_t>(o.prefill_chunk / 2 + 257, cap);
+    const int64_t warm = o.prompt_warm >= 0 ? o.prompt_warm : o.prefill_chunk;   // (--prompt-warm: the width-invariant warm-up)
+    const int64_t n1 = std::min<int64_t>(warm + 1, cap), n2 = std::min<int64_t>(warm / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;

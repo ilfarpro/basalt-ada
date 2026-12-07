@@ -75,6 +75,11 @@ struct Options : CommonOptions {
     /// `auto:32768` lets it go further, never past the context
     int64_t prefill_auto_max = 8192;
     bool prefill_auto_fit = false;   // a bare `auto`: the ceiling is what the lend can fund (see auto_ceiling)
+    /// `--prompt-warm N`: the start's prompt-path warm-up (QfnEngine::warm_prompt_path) reads its two synthetic
+    /// prompts at `N + 1` and `N / 2 + 257` tokens. -1 (default): follow the asked `--prefill` chunk, so the first
+    /// request pays no capture cost. 0: no warm-up prompts. The warm prompts' routing stays in the expert cache's
+    /// membership, so a fixed N is the width-invariant warm-up a chunking family of runs needs to share a start state.
+    int64_t prompt_warm = -1;
     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.
