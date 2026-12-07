@@ -24,6 +24,19 @@ the 120a-only prefill bodies stay only as their named refusals) and narrows the 
 the one model an Ada main card serves. Every Ada optimization's before/after
 live in [Ada optimizations](ada-optimizations.md); the CI job `build-ada-main` builds 89 and runs its CPU tests.
 
+## The generator
+
+Build with Ninja (`-G Ninja`; `ninja-build` on Debian and Ubuntu). `cmake --build build` then runs one compile a CPU thread
+(Ninja's default; `-j <n>` sets another number), and a compile starts as soon as a thread is free: the libraries compile side by
+side.
+
+With Unix Makefiles, what CMake picks on Linux when `-G` is left out, a library's sources wait until every library it links is
+built, so threads sit idle: the same all-models build takes about a third longer at the same `-j`. There `cmake --build build -j`
+without a number puts no limit on the compiles that run at once, and the build can use more memory than the machine has (a
+compile takes up to about 1 GB); give the number, as in `cmake --build build -j 16`.
+
+The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
+
 ## Building only some models
 
 `-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later. Left out, it defaults to the card: `qwen4exp` on an Ada (89) build, `all` on every other. A model left out is not
@@ -31,7 +44,7 @@ compiled at all: its C++ and CUDA sources, its kernels and its tests are skipped
 
 | Model | Id |
 | --- | --- |
-| Qwen3.8-Flash-Next | `qwen4exp` |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
 | Qwen3.8-27B | `qwen35` |
 | Qwen3.6-35B-A3B | `qwen35moe` |
@@ -42,7 +55,7 @@ compiled at all: its C++ and CUDA sources, its kernels and its tests are skipped
 | GLM-5.3-Flash | `glm5next` |
 
 ```sh
-cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only
+cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
 cmake -S . -B build -DBASALT_MODELS=qwen35                    # the 27B only
 cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
