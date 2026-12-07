@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -239,6 +240,9 @@ int decode(Context& context) {
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        // concur9_logit_hash: a hash of the head logits of every kept row, on stderr, as the serve windows print them
+        const bool logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+        std::vector<float> lh_buf;
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -298,6 +302,15 @@ int decode(Context& context) {
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
                 adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+            if (logit_hash)
+                for (int r = 0; r <= a; ++r) {
+                    lh_buf.resize((size_t) n_vocab);
+                    if (!ver.copy_logits(r, lh_buf.data())) continue;
+                    uint64_t h = 1469598103934665603ull;
+                    const uint32_t* w = reinterpret_cast<const uint32_t*>(lh_buf.data());
+                    for (size_t i = 0; i < lh_buf.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
+                    basalt::log::raw("LH %d %lld %016llx\n", 0, (long long) (p + r), (unsigned long long) h);
+                }
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 return fatal_start_error(err);

@@ -3,6 +3,7 @@
 // the window's rows, all behind the same session hooks as a slot.
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/log.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
@@ -149,6 +150,9 @@ Result QfnEngine::solo_kept(int keep) {
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
+    if (logit_hash)   // the same accepted-row hashes the batch windows print (concur9_logit_hash)
+        for (int r = 0; r < keep; ++r)
+            basalt::log::raw("LH %d %lld %016llx\n", solo_b_, (long long) (solo_pos_ + r), (unsigned long long) row_hash(r));
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
