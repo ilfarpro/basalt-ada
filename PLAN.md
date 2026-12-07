@@ -290,6 +290,17 @@ one-bit-class corruption over ~1 GB of pool + pinned-host-copy traffic, the same
 (hardware) class, folded into the RC5 note; no code action.** Revisit trigger: same as RC5 (a memtest-clean box that
 still fails this).
 
+### Root cause 9: `gdn_chunk_parity` - the new chunk kernel is 2.5e-03 from the CPU double where its old twin is 1e-07
+
+Logged 2026-12-07, and it is not an RC5 flake: standalone runs reproduce the same numbers in 2.2 s, before and after
+the thin-kernel tile tuning (`1aee92ad7` touches no GDN code - the name was already failing on the unported tree,
+where the suite run also hung it into a 20-min unreaped driver-cleanup zombie). Yesterday's sweep greened the name on
+`--rerun-failed`, so the state postdates that sweep. The report: head 17 new output 2.51e-03 (worst 3.54e-03) and
+head 47 2.52e-03 against old output 1.27e-07/1.25e-07; the split-at-1397-vs-one-call check 2.69e-03 worst 4.48e-03.
+The old kernel and the CPU double agree at 1e-07, so the reference and the machine are fine and the new chunk kernel's
+arithmetic or its chunk-boundary handling is what moved. Triage owed; untouched by this session (scope was the thin
+kernel).
+
 ## Upstream sync 2026-12-06 - v0.7.0 merged, sm_89 survival pass
 
 `upstream/main` `6f472f6f5..29b8870c7` (299 commits, tag `v0.7.0`) merged into `sync-upstream-2026-12-05` as
