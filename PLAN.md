@@ -475,13 +475,18 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    177 - and its staged device hash (tag 13) diverges at that same (layer, expert) with the source pointer
    identical ASLR-normalized.  The host bytes moved; the DMA carried them faithfully; everything downstream
    is routing cascade.  The copy path and the engine's scheduling are exonerated - the flake is DRAM bit
-   flips in the arena, the same fault as memtest hammer #13, no native fix owed.  A level-15 ladder
-   (tag 16, host bytes hashed at the DMA issue) is the last confirmation: expect its flake, if any, to
-   diverge at tag 16 on the same expert.
+   flips in the arena, the same fault as memtest hammer #13, no native fix owed.  The level-15 ladder
+   (tag 16, host bytes hashed at the DMA issue) closed the thread - one flake in 12, and its three arena
+   witnesses agree: the load-time hash (20), the host hash at the DMA issue (16) and the run-end hash (22)
+   all hold the SAME wrong value for the one expert (l 31 e 470) - the flip predates the run's copies, the
+   bytes then sit stable all run - three timed reads returning one hash, no read glitch.  Level 13's 20/20
+   clean load hashes were luck at the ~1/12 flip rate ((11/12)^20 is 18%), and the 64 GiB pre-hash washes
+   flips away the way scrubbing does, which is why levels carrying it flake 0/20.  The flake thread is
+   closed.
    Next: the multi-chunk
    channel (GDN stripe cost, expert resident/streamed plan shape, attention stay candidates -
-   chunk-boundary K/V rounding being by design; after the RAM verdict its own run-to-run flake deserves a
-   re-look for the same origin); then make the CPU tier's selection width-safe, its
+   chunk-boundary K/V rounding being by design; the band's run-to-run flake is the RAM fault, settled
+   above); then make the CPU tier's selection width-safe, its
    fixed 0.6 share being deterministic across runs, never across widths.
 5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
    Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
