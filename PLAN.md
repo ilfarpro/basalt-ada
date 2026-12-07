@@ -354,10 +354,14 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    end.  Measured BF16 on the 4080 SUPER (`prefill_width_test --time`, warm): T=1 5.8 us - the 6.5 MB of weights sit in
    L2, hence the 1134 GB/s - against cuBLAS's 6.9 before the change; T=512 56.1 against cuBLAS's 40.1, T=4096 428.7, so
    62 TFLOP/s where the narrow-N cuBLAS anchor `shared_ff` reaches 103: the thin route still has room at wide widths,
-   through bit-free levers only (BN, pipeline depth), never through T or SM counts.  Odd and unresolved: the pinned
-   cuBLASLt rows report 147-199 TFLOP/s, above what an Ada GeForce allows with FP32 accumulate at this SM count, and the
-   clock sampler caught only idle samples (the timed run is well under a second of GPU work).  The per-launch us rows
-   hold as same-card comparisons; that TFLOP/s figure is not a hardware claim until the two disagree no more.
+   through bit-free levers only (BN, pipeline depth), never through T or SM counts.  Odd and flagged: the pinned
+   cuBLASLt rows reported 147-199 TFLOP/s, past what 80 SMs at 2.55 GHz can do with FP32 accumulate on either reading of
+   an SM's BF16 rate (52 or 104 TFLOP/s), and the sampler caught only idle clocks because the timed run is well under a
+   second of GPU work.  A rate above the peak is a measurement, not a kernel, so `--time` now times every launch three
+   ways - the event pair around the rep loop, the host wall clock around the same loop, each launch fenced alone - takes
+   GB/s and TFLOP/s over the slowest of the three, marks a row whose timers disagree, and prints the card's max SM clock
+   so the ceiling sits on the same screen as the rate; the clock sampler holds the card busy for four seconds.  The us
+   rows above predate that timer and are being re-measured; they hold as same-card comparisons meanwhile.
 
 ### Host health
 

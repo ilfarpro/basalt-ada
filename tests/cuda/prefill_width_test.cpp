@@ -16,6 +16,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -125,6 +127,13 @@ double bf16_of_pattern(unsigned char p) {
 // output starts as NaNs and every (t, n) wants its own number, so a launch that skipped a tile leaves NaNs where it
 // did not compute and one that shortened the reduction lands on another value, whatever route ran - a split of K with
 // its partial sums included.  A row that says MISMATCH did less than the time is charged for.
+//
+// The launch is timed three ways because one figure divided into 2*N*K*T is only a rate if the time is the work's.  A
+// GeForce of this class reaches somewhere near 100 TFLOP/s of BF16 with FP32 accumulate at best, and a row that claims
+// more has measured something other than the product: `batched` is the event pair around the rep loop, `host` is the
+// wall clock around the same loop (an event pair that missed the work would sit far below it), `solo` is the median of
+// the same launches fenced one by one (back-to-back launches can let a call return before its work lands).  Three
+// agreeing figures are a rate; a batched figure the other two deny is an artifact and gets reported as one.
 void time_geometry(basalt::prefill::Gemm& gemm, const Geometry& g, int64_t T) {
     const int64_t N = g.N, K = g.K, ldy = N;
     uint16_t* w = nullptr;
@@ -151,6 +160,7 @@ void time_geometry(basalt::prefill::Gemm& gemm, const Geometry& g, int64_t T) {
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
+    const auto host0 = std::chrono::steady_clock::now();
     cudaEventRecord(a, (cudaStream_t) 0);
     for (int i = 0; i < reps; i++) gemm.bf16(x, w, y, T, N, K, ldy, 0.0f);
     cudaEventRecord(b, (cudaStream_t) 0);
@@ -158,6 +168,21 @@ void time_geometry(basalt::prefill::Gemm& gemm, const Geometry& g, int64_t T) {
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, a, b);
     const double us = ms * 1000.0 / reps;
+    const double host_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - host0).count() / reps;
+
+    std::vector<float> solo(reps);
+    for (int i = 0; i < reps; i++) {
+        cudaEventRecord(a, (cudaStream_t) 0);
+        gemm.bf16(x, w, y, T, N, K, ldy, 0.0f);
+        cudaEventRecord(b, (cudaStream_t) 0);
+        cudaEventSynchronize(b);
+        cudaEventElapsedTime(&ms, a, b);
+        solo[i] = ms * 1000.0;
+    }
+    std::sort(solo.begin(), solo.end());
+    const double solo_us = solo[reps / 2];
+    const double slowest = std::max(us, std::max(host_us, solo_us));
     const double bytes = (double) K * N * 2 + (double) K * T * 2 + (double) N * T * 4;
 
     const int64_t probe_t[3] = {0, T / 2, T - 1}, probe_n[3] = {0, N / 2, N - 1};
@@ -178,8 +203,12 @@ void time_geometry(basalt::prefill::Gemm& gemm, const Geometry& g, int64_t T) {
     else std::snprintf(work, sizeof work, "WORK MISMATCH at t=%lld n=%lld: got %.6g, want %.6g", (long long) bad_t,
                        (long long) bad_n, got, want);
 
-    std::printf("  %-10s N=%lld K=%-5lld T=%-5lld %9.1f us  %7.0f GB/s  %7.2f TFLOP/s  %s\n", g.name, (long long) N,
-                (long long) K, (long long) T, us, bytes / us / 1000.0, 2.0 * N * K * T / us / 1e6, work);
+    char skew[64] = "";
+    if (slowest > us * 1.25)  // the batched loop measured less than the same launches do alone or from the host
+        std::snprintf(skew, sizeof skew, "  TIMINGS DISAGREE %.1fx, rate is over the slowest", slowest / us);
+    std::printf("  %-10s N=%lld K=%-5lld T=%-5lld batched %8.1f us  host %8.1f  solo %8.1f  %6.0f GB/s  %6.1f TFLOP/s  %s%s\n",
+                g.name, (long long) N, (long long) K, (long long) T, us, host_us, solo_us, bytes / slowest / 1000.0,
+                2.0 * N * K * T / slowest / 1e6, work, skew);
     cudaEventDestroy(a);
     cudaEventDestroy(b);
     cudaFree(w);
@@ -249,11 +278,13 @@ int main(int argc, char** argv) {
     }
     if (timed) {
         cudaDeviceProp p{};
-        int pageable = 0;
+        int pageable = 0, clk = 0;
         if (cudaGetDeviceProperties(&p, 0) == cudaSuccess)
             cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0);
-        std::printf("BF16 products on %s (%d SMs, L2 %.0f MiB, pageable memory access %d)\n", p.name, p.multiProcessorCount,
-                    p.l2CacheSize / 1048576.0, pageable);
+        cudaDeviceGetAttribute(&clk, cudaDevAttrClockRate, 0);   // kHz, the clock the peak figures are quoted at
+        std::printf("BF16 products on %s (%d SMs, L2 %.0f MiB, max SM clock %.2f GHz, pageable memory access %d)\n",
+                    p.name, p.multiProcessorCount, p.l2CacheSize / 1048576.0, clk / 1e6, pageable);
+        std::printf("%-32s %20s %13s %12s %9s %12s\n", "shape", "batched", "host", "solo", "GB/s", "TFLOP/s");
         for (const Geometry& g : timed_geometries)
             for (int64_t T : widths) time_geometry(gemm, g, T);
         return 0;
