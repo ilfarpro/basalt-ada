@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
         std::string answer;
         return engine_plan(engine_bin, {args[0], args[1], "--gpu", "0", flag, value}, plan_log, answer) == 0;
     };
-    const bool adapt_flags = model_takes("--adapt-swaps", "96"), share_flag = model_takes("--prefill-cpu-share", "0.6");
+    const bool adapt_flags = model_takes("--adapt-swaps", "96"), share_flag = model_takes("--prefill-cpu-share", "0.1");
     if (o.fixtures.empty()) {
         std::string answer;
         (void) engine_plan(engine_bin, {args[0], args[1], "--gpu", "0"}, plan_log, answer);
@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
             }
         }
         const std::string given = arg_value(args, "--prefill-cpu-share");
-        const double base = given.empty() ? 0.6 : std::atof(given.c_str());
+        const double base = given.empty() ? 0.10 : std::atof(given.c_str());
         if (share_flag && rates.pool_workers > 0 && engine_ctx >= kChunk + 16) {
             std::vector<ShareTrial> trials;
             const double star = measure_share(eng, ids, base, trials);

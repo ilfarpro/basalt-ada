@@ -105,9 +105,12 @@ struct Prefill::Impl {
     std::vector<char> cpu_need;
     cudaStream_t cpu_s = nullptr;
     cudaEvent_t cpu_ev_in = nullptr, cpu_ev_x = nullptr, cpu_gev[2] = {};
-    // The share of the streamed experts the CPU computes. Fixed, not timing-driven: the CPU and the GPU round
-    // differently, so a share that moved with timing would change the output from run to run.
-    double cpu_share_now = 0.6;
+    // The share of the routed (layer, expert) pairs the CPU computes: a pair is on the CPU when a fixed hash of
+    // it is under share * 2^64 (cpu_experts.cpp). Fixed, not timing-driven, and keyed on the pair alone, not on
+    // any chunk's row counts: the CPU and the GPU round differently, so a share that moved with timing would
+    // change the output from run to run, and a choice keyed on the chunk's width would change it from width to
+    // width - the same prompt must run the same experts on the CPU however it is chunked.
+    double cpu_share_now = 0.10;
     // The grouping tables in mapped pinned memory, [ids | slot | src] of T_max * K each, then the MMQ bounds: kernels
     // read and write them in place.  A cudaMemcpyAsync of them queues behind the expert blobs the copy stream already
     // holds (up to `ring` of them), and the GPU idles meanwhile.

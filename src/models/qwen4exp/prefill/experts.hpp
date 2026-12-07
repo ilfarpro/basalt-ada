@@ -111,7 +111,7 @@ struct Prefill::Run::Chunk::Experts {
     std::vector<char> on_cpu;
     double cpu_ms = 0;
     std::future<bool> cpu_fut;
-    int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
+    int64_t rows_cpu = 0, n_cpu = 0;
 };
 
 struct Prefill::Run::Chunk::Experts::Group {
@@ -205,7 +205,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
     decltype(Experts::rows_cpu)& rows_cpu = experts.rows_cpu;
     decltype(Experts::n_cpu)& n_cpu = experts.n_cpu;
-    decltype(Experts::n_stream)& n_stream = experts.n_stream;
 
     const bool grp_mapped = m.grp_host != nullptr;
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();

@@ -483,11 +483,22 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    clean load hashes were luck at the ~1/12 flip rate ((11/12)^20 is 18%), and the 64 GiB pre-hash washes
    flips away the way scrubbing does, which is why levels carrying it flake 0/20.  The flake thread is
    closed.
-   Next: the multi-chunk
-   channel (GDN stripe cost, expert resident/streamed plan shape, attention stay candidates -
-   chunk-boundary K/V rounding being by design; the band's run-to-run flake is the RAM fault, settled
-   above); then make the CPU tier's selection width-safe, its
-   fixed 0.6 share being deterministic across runs, never across widths.
+   CPU tier width-safety landed with this change: a (layer, expert) pair goes to the CPU iff
+   splitmix64 of the packed pair id passes a gate set by --prefill-cpu-share, so the pick reads
+   neither cnt, row order nor chunk width; hot experts split into MAXT-row jobs; the share is the
+   expected fraction of the layer's routed pairs.  Retuned on a 16672-token prefill at width 1920:
+   0 -> 27285/28973 ms (two runs), 0.05 -> 25913, 0.10 -> 24507 (fastest, two grid steps of margin
+   before the CPU-bound cliff, 0.20 -> 31997); default 0.6 -> 0.10.  Share 0 is the gates' control
+   and a natural no-op, and there the w1920 prefill hash still moved between two identical runs
+   (ec4511844415a453 -> 017a42dd6601ca73) while 1024 and 400 repeated bitwise: the width
+   dependence is upstream of the tier.  Structural cause found: the cache plan is width-shaped
+   (w1920 lends 743 prompt slots, 3094 elastic slots, 68.59 GB complement; w1024: 574, 3095,
+   68.06 GB), so the resident expert set the tier's predicate reads differs by width before any
+   expert is chosen; no width gate on multi-chunk prompts can read green until that plan is
+   width-shaped no more (the band's run-to-run flake is the RAM fault, settled above).
+   Next: the multi-chunk channel - the width-shaped cache plan first, then the GDN stripe cost,
+   expert resident/streamed plan shape and attention stay candidates (chunk-boundary K/V rounding
+   being by design); then item 5's cp.async mid chain design.
 5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
    Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
    counterpart is a cp.async design of our own, and until it exists `mid_chain_parity --a3b-parity` exits 77.

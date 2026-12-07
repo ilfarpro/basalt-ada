@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <utility>
 #include <vector>
 #include <future>
 
@@ -57,35 +56,40 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
 }
 
 void Prefill::Run::Chunk::Experts::Group::cpu_select() {
-    if (cpu_maybe) {
-        // Experts outside the VRAM cache with a host copy and few rows go to the CPU, fewest rows first, up to the
-        // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
-        // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
-        // loan (its chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
-        std::vector<std::pair<int32_t, int32_t>> cand;   // (rows, expert)
-        for (int32_t e = 0; e < m.g->n_expert; ++e) {
-            const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
-                (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
-                continue;
-            ++n_stream;
-            int fd = -1;
-            uint64_t fo = 0;
-            if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))
-                cand.emplace_back(c, e);
-        }
-        std::sort(cand.begin(), cand.end());
-        const size_t take = std::min(cand.size(), (size_t) std::llround(m.cpu_share_now * (double) n_stream));
-        if (take > 0) {
-            on_cpu.assign((size_t) m.g->n_expert, 0);
-            for (size_t i = 0; i < take; ++i) {
-                on_cpu[(size_t) cand[i].second] = 1;
-                rows_cpu += cand[i].first;
-            }
-            n_cpu = (int64_t) take;
-            rows_local -= rows_cpu;
-        }
+    // Width-safe by construction: everything the chunk's width moves - this chunk's rows per expert, the stream
+    // count, the fewest-rows-first order that used to pick - must not touch the choice, or the same prompt read
+    // at another width runs other experts on the CPU, and the CPU rounds an expert differently from the MMQ
+    // path.  So the choice is one threshold on a fixed hash of (layer, expert): the pair goes to the CPU at
+    // every width, its rows splitting across its chunks however the chunking splits them, and the share is the
+    // expected share of the layer's routed experts - hot ones included, which is why a job takes MAXT rows at
+    // most and a hot expert runs as several jobs (a token's CPU output is bitwise its own job's, so the split
+    // moves no bits).  Residency and blob availability stay in the predicate: the cache's own table, not the
+    // residency of this read (the slots a read lends follow its loan), a resident expert costs the GPU nothing
+    // to keep, and the CPU needs the host bytes.  The share now means what it says: with it at s, a pair's
+    // expert is on the CPU when hash(l, e) <= s * 2^64; at 0 no expert is, which is the width gates' control.
+    if (!cpu_maybe || m.cpu_share_now <= 0.0) return;
+    // 2^64 rounds up at shares very near 1; a double of exactly 2^64 would be out of uint64's range, so it means all-ones
+    const double gd = m.cpu_share_now * 18446744073709551616.0;
+    const uint64_t gate = gd >= 18446744073709551616.0 ? ~0ull : (uint64_t) gd;
+    for (int32_t e = 0; e < m.g->n_expert; ++e) {
+        const int32_t c = m.cnt[(size_t) e];
+        if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
+            (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
+            continue;
+        int fd = -1;
+        uint64_t fo = 0;
+        if (!(m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo))) continue;
+        uint64_t h = (uint64_t) (uint32_t) l << 32 | (uint32_t) e;   // splitmix64's finalizer: a fixed pair, a fixed value
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+        h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+        h ^= h >> 31;
+        if (h > gate) continue;   // at share 1 the gate is ~0, so every pair passes
+        if (on_cpu.empty()) on_cpu.assign((size_t) m.g->n_expert, 0);
+        on_cpu[(size_t) e] = 1;
+        rows_cpu += c;
+        ++n_cpu;
     }
+    rows_local -= rows_cpu;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
@@ -119,19 +123,24 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         m.cpu_jobs.clear();
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
-            kc::ExpertJobMulti j;
-            j.blob = m.src->blob(l, e);
-            if (j.blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
-            j.nt = m.cnt[(size_t) e];
-            for (int r = 0; r < j.nt; ++r) {
-                const int64_t pr = (int64_t) m.off[(size_t) e] + r;
-                const int32_t tk = src_h[(size_t) pr];
-                m.cpu_need[(size_t) tk] = 1;
-                if (q2) j.act[r] = &m.cpu_actq[(size_t) tk];
-                else j.nact[r] = m.cpu_nact.data() + (size_t) tk * act_stride;
-                j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
+            const uint8_t* blob = m.src->blob(l, e);
+            if (blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
+            // a hot expert's rows run as several jobs: one ExpertJobMulti holds MAXT rows at most
+            for (int32_t r0 = 0; r0 < m.cnt[(size_t) e]; r0 += kc::MAXT) {
+                kc::ExpertJobMulti j;
+                j.blob = blob;
+                const int32_t nt = std::min((int32_t) kc::MAXT, m.cnt[(size_t) e] - r0);
+                j.nt = nt;
+                for (int32_t r = 0; r < nt; ++r) {
+                    const int64_t pr = (int64_t) m.off[(size_t) e] + r0 + r;
+                    const int32_t tk = src_h[(size_t) pr];
+                    m.cpu_need[(size_t) tk] = 1;
+                    if (q2) j.act[r] = &m.cpu_actq[(size_t) tk];
+                    else j.nact[r] = m.cpu_nact.data() + (size_t) tk * act_stride;
+                    j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
+                }
+                m.cpu_jobs.push_back(j);
             }
-            m.cpu_jobs.push_back(j);
         }
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride]() -> bool {
             const core::OnDevice od(m.device);
