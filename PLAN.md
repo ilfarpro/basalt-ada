@@ -420,10 +420,16 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    16-token internal chunk boundaries coincide at both widths - its per-call stripe cost model stays a candidate,
    beside the expert resident/streamed plan's shape and attention.  MTP acceptance (22/31, 21/32, 21/31; reruns
    20/30, 21/31) and expert-tier swaps (192 vs 288) are downstream consequences, not channels; the decode tier is
-   bit-preserving by design (scaled quantizer, a hit reproduces a miss).  Next, in order: a full-prompt width bit
-   test - the missing gate, since per-product tests cannot see the chain - then attribute the share-0 channel; then
-   make the CPU tier's selection width-safe, its fixed 0.6 share being deterministic across runs, never across
-   widths.
+   bit-preserving by design (scaled quantizer, a hit reproduces a miss).  The full-prompt gate landed as
+   `tools/width_identity.py` - one engine per width arm, the four bench fixtures (16672-id prefill last), everything
+   but the chunk pinned.  On UD-Q4_K_XL (4080 SUPER) at widths 4096/900/400: the three single-chunk prompts' 96
+   rows are bitwise equal (the control), and all 32 decode rows of the multi-chunk prompt differ from its first
+   (pos 16671), greedy tokens equal; at `--prefill-cpu-share 0` the same holds - the share-0 channel reproduces.
+   The arms' setup logs are identical (expert cache 2630 slots, same plans), so no static plan moves with the
+   width.  Flagged oddity: the 4096 arm hashes the same at shares 0.6 and 0 while the 900 and 400 arms do not, as
+   if the 5-chunk read streams nothing for the CPU tier.  Next: attribute the share-0 channel (GDN stripe cost,
+   expert resident/streamed plan shape, attention stay candidates); then make the CPU tier's selection width-safe,
+   its fixed 0.6 share being deterministic across runs, never across widths.
 5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
    Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
    counterpart is a cp.async design of our own, and until it exists `mid_chain_parity --a3b-parity` exits 77.
