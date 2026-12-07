@@ -16,6 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -103,6 +104,89 @@ void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int6
     if (differing_values) failures++;
 }
 
+// One BF16 value per operand row: a row of the activations carries its token's pattern, a row of the weights its
+// column's, so every output (t, n) has an expected value of its own, K * a_t * b_n.  The eight patterns are the BF16
+// 0x3838 .. 0x3f3f, one narrow band: no overflow and no denormals, and no operand equal all over - which would both
+// make every output the same number (so a launch could skip tiles unnoticed) and give the card the cheapest possible
+// toggling to clock itself up on.
+unsigned char row_pattern(int64_t i) { return (unsigned char) (0x38 + (i & 7)); }
+
+double bf16_of_pattern(unsigned char p) {
+    const uint32_t bits = (uint32_t) p * 0x101u << 16;   // both bytes alike: the BF16 as the high word of a float
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+// The price of the route a shape takes: one launch in microseconds, the bytes it moves and the MMA it does.  Weights,
+// activations and output are device buffers here, as in every caller.  BF16 because that is what the prompt path's
+// non-MMQ products are; the bitwise gate above covers FP16 too.  Each row also says whether the launch really did the
+// whole product, because a µs figure divided into 2*N*K*T only means something if the launch did the 2*N*K*T: the
+// output starts as NaNs and every (t, n) wants its own number, so a launch that skipped a tile leaves NaNs where it
+// did not compute and one that shortened the reduction lands on another value, whatever route ran - a split of K with
+// its partial sums included.  A row that says MISMATCH did less than the time is charged for.
+void time_geometry(basalt::prefill::Gemm& gemm, const Geometry& g, int64_t T) {
+    const int64_t N = g.N, K = g.K, ldy = N;
+    uint16_t* w = nullptr;
+    uint16_t* x = nullptr;
+    float* y = nullptr;
+    cudaMalloc(&w, (size_t) K * N * sizeof(uint16_t));
+    cudaMalloc(&x, (size_t) K * T * sizeof(uint16_t));
+    cudaMalloc(&y, (size_t) ldy * T * sizeof(float));
+    for (int64_t n = 0; n < N; n++) cudaMemset((char*) w + (size_t) n * K * 2, row_pattern(n), (size_t) K * 2);
+    for (int64_t t = 0; t < T; t++) cudaMemset((char*) x + (size_t) t * K * 2, row_pattern(t), (size_t) K * 2);
+    cudaMemset(y, 0xff, (size_t) ldy * T * sizeof(float));   // NaN, so an unwritten row shows up as one
+    gemm.bf16(x, w, y, T, N, K, ldy, 0.0f);
+    cudaDeviceSynchronize();
+
+    const int reps = T <= 512 ? 50 : 10;
+    for (int i = 0; i < 3; i++) gemm.bf16(x, w, y, T, N, K, ldy, 0.0f);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("  %-10s N=%lld K=%lld T=%lld: the launch failed\n", g.name, (long long) N, (long long) K,
+                    (long long) T);
+        cudaGetLastError();
+        cudaFree(w); cudaFree(x); cudaFree(y);
+        return;
+    }
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    cudaEventRecord(a, (cudaStream_t) 0);
+    for (int i = 0; i < reps; i++) gemm.bf16(x, w, y, T, N, K, ldy, 0.0f);
+    cudaEventRecord(b, (cudaStream_t) 0);
+    cudaEventSynchronize(b);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, a, b);
+    const double us = ms * 1000.0 / reps;
+    const double bytes = (double) K * N * 2 + (double) K * T * 2 + (double) N * T * 4;
+
+    const int64_t probe_t[3] = {0, T / 2, T - 1}, probe_n[3] = {0, N / 2, N - 1};
+    bool whole = true;
+    float got = 0.0f;
+    double want = 0.0;
+    int64_t bad_t = 0, bad_n = 0;
+    for (int i = 0; i < 3 && whole; i++)
+        for (int j = 0; j < 3 && whole; j++) {
+            const int64_t t = probe_t[i], n = probe_n[j];
+            cudaMemcpy(&got, y + (size_t) t * ldy + n, sizeof got, cudaMemcpyDeviceToHost);
+            want = (double) K * bf16_of_pattern(row_pattern(t)) * bf16_of_pattern(row_pattern(n));
+            const double rel = std::fabs((double) got - want) / std::fabs(want);
+            if (!(rel <= 1e-4)) { whole = false; bad_t = t; bad_n = n; }
+        }
+    char work[120];
+    if (whole) std::snprintf(work, sizeof work, "whole product");
+    else std::snprintf(work, sizeof work, "WORK MISMATCH at t=%lld n=%lld: got %.6g, want %.6g", (long long) bad_t,
+                       (long long) bad_n, got, want);
+
+    std::printf("  %-10s N=%lld K=%-5lld T=%-5lld %9.1f us  %7.0f GB/s  %7.2f TFLOP/s  %s\n", g.name, (long long) N,
+                (long long) K, (long long) T, us, bytes / us / 1000.0, 2.0 * N * K * T / us / 1e6, work);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaFree(w);
+    cudaFree(x);
+    cudaFree(y);
+}
+
 void run_geometry(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g) {
     const int64_t N = g.N, K = g.K, ldy = N;
     std::vector<uint16_t> weights((size_t) K * N), wide_x((size_t) K * WIDE);
@@ -136,8 +220,7 @@ void run_geometry(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void) argc;
-    (void) argv;
+    const bool timed = argc > 1 && std::strcmp(argv[1], "--time") == 0;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("no CUDA device - skipped\n");
@@ -151,11 +234,29 @@ int main(int argc, char** argv) {
         {2560, 6144, "ssm_out"}, {2560, 2560, "attn_kv"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},
         {320, 10240, "hc_down"},
     };
+    // The timing runs the model's shapes plus the HC down that has no pinned algorithm (320 x 10240) and a 256-row
+    // shape at the same K, which the thin kernel takes in every build: the pair says where the thin threshold sits.
+    const Geometry timed_geometries[] = {
+        {2560, 6144, "ssm_out"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},
+        {256, 10240, "thin_ref"}, {320, 10240, "hc_down"},
+    };
+    const int64_t widths[] = {1, 96, 300, 512, 2048, 4096};
     basalt::prefill::Gemm gemm;
     std::string err;
     if (!gemm.init(nullptr, 0, err)) {
         std::fprintf(stderr, "prefill width: %s\n", err.c_str());
         return 1;
+    }
+    if (timed) {
+        cudaDeviceProp p{};
+        int pageable = 0;
+        if (cudaGetDeviceProperties(&p, 0) == cudaSuccess)
+            cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0);
+        std::printf("BF16 products on %s (%d SMs, L2 %.0f MiB, pageable memory access %d)\n", p.name, p.multiProcessorCount,
+                    p.l2CacheSize / 1048576.0, pageable);
+        for (const Geometry& g : timed_geometries)
+            for (int64_t T : widths) time_geometry(gemm, g, T);
+        return 0;
     }
     for (bool bf16 : {false, true}) {
         std::printf("%s products\n", bf16 ? "BF16" : "FP16");
