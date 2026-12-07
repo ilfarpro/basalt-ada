@@ -365,12 +365,36 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    80 SMs x 1024 FLOP/clk x the measured sustained 2.73 GHz = 223.6 TF/s, and cublasLt's own best for ssm_out at
    T=4096 measured 202.9 of it - the pinned algorithm runs 646.7 us there, 98% of that best.  Every TFLOP/s ceiling
    quoted from this box is the unlocked boot's; a stock card halves it.  The unlock moves rate only - its determinism
-   checks pass bitwise - so #132 is untouched by it.  Two follow-ups flagged here: untested whether a fixed-split-K
-   algorithm pinned to this shape (one split at every probe width, its reduce order then trusted) would take it near
-   the library's ~27 us; and the three arms agree on all 32 tokens yet disagree on MTP acceptance (22/31, 21/32,
-   21/31) and VRAM expert-tier swaps (192 at chunk 4096, 288 at 900 and 400), so end-to-end logits are not
-   width-invariant beyond this shape - the adaptive expert tier moving experts between GPU and CPU with chunk width
-   is the suspect; an audit of its own, apart from #132.
+   checks pass bitwise - so #132 is untouched by it.  `build/lt_sweep` and `build/lt_splitk` (gitignored) ask the
+   pin's own question for this shape: the T=512 heuristic list that `pinned()` samples carries no splitk-1 candidate
+   (splits 2..10; T=1 offers 2..43), so none can ever be pinned and the warning is permanent; the oddity that the
+   T=4096 list does offer three splitk-1 blobs resolves the same way - they pass check, determinism and width
+   against each other, yet run 66-69 us at T=512 against the thin kernel's 55.2.  The fixed-split-K question is
+   settled: over the union of the heuristics at T=1/512/4096, requiring AlgoCheck at every probe width, two repeat
+   runs bit for bit, and agreement over the full output overlap across widths, 15 of 23 blobs pass - a pinned
+   split-K's reduce order is bit-stable.  Best: splitk-8 at 27.1 us at T=512 (library best 26.9; ~124 of the 142.3
+   TF/s this narrow-N shape itself reaches), but 20.6 us at T=1 against the thin kernel's 5.7, and its 40 MiB
+   workspace exceeds the Gemm's 32 MiB pin workspace; the only passer inside 32 MiB is splitk-4 (20 MiB, 29.1 and
+   20.6).  Rejected: ~2x on this one product at chunk widths is not worth ~-2.5% decode; the thin kernel stays, and
+   its tuning target is the ~27 us territory at T=512 (BN, pipeline depth).
+   The acceptance-and-swaps audit is done too, and its answer is sharper than the suspicion: the width disagreement
+   is main-path bits, born in the prompt read, and the CPU expert tier is one proven channel of more than one.  With
+   `concur9_logit_hash` extended to the generate windows (`6607e203b`), the 1200-id prompt at `--prefill` 4096
+   against 400 hashes every kept row's head logits, and all 33 rows differ - from the first row, the T=1 window
+   straight after the prompt, before any draft path can matter - while all 32 greedy output ids stay equal: argmax
+   luck, not invariance.  The prefill CPU tier picks experts by per-chunk row counts and cache placement, both
+   width-driven (7354 (layer, expert) pairs run on the CPU at chunk 4096, 19593 at 400x3, share 0.60), and CPU
+   experts round differently - now proven, not just commented: the same width at share 0.6 against 0 hashes
+   differently.  At share 0 every row still hashes differently at the two widths, so the GPU prompt path carries at
+   least one further width channel.  Ruled out here: the thin hc_down product and the pinned dense products
+   (`prefill_width_test` passes its widths 37-700; the thin kernel's split is shape-pinned by design) and GDN, whose
+   16-token internal chunk boundaries coincide at both widths - its per-call stripe cost model stays a candidate,
+   beside the expert resident/streamed plan's shape and attention.  MTP acceptance (22/31, 21/32, 21/31; reruns
+   20/30, 21/31) and expert-tier swaps (192 vs 288) are downstream consequences, not channels; the decode tier is
+   bit-preserving by design (scaled quantizer, a hit reproduces a miss).  Next, in order: a full-prompt width bit
+   test - the missing gate, since per-product tests cannot see the chain - then attribute the share-0 channel; then
+   make the CPU tier's selection width-safe, its fixed 0.6 share being deterministic across runs, never across
+   widths.
 
 ### Host health
 
