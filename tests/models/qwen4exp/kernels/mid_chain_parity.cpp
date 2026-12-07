@@ -418,9 +418,13 @@ static int a3b_parity() {
     }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { std::printf("a3b parity: %s\n", cudaGetErrorString(e)); return 1; }
-    if (bad == 0 && runs > 0) std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches, %d of them stamped with every point in its record)\n", runs, stamped);
+    if (bad == 0 && runs == 0) {   // no grid took the shape: the fused read is not this target's (its note above)
+        std::printf("mid_chain_parity --a3b-parity: the fused mid chain is not built for this target\n");
+        return 77;
+    }
+    if (bad == 0) std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches, %d of them stamped with every point in its record)\n", runs, stamped);
     else std::printf("mid_chain_parity --a3b-parity: %d differing outputs, %d launches\n", bad, runs);
-    return bad != 0 || runs == 0;
+    return bad != 0;
 }
 
 int main(int argc, char** argv) {

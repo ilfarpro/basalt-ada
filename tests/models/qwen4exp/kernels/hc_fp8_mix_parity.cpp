@@ -6,6 +6,8 @@
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -39,6 +41,11 @@ struct Out {
 }  // namespace
 
 int main() {
+    // the FP8 mix is Blackwell's TMA chain (hc_fp8_mix.cu's own guard): an older target's build only holds the stub
+    if (basalt::core::kCudaCC < 120) {
+        std::printf("hc_fp8_mix_parity: the FP8 hyper-connection read is not built for an sm_%d target\n", basalt::core::kCudaCC);
+        return 77;
+    }
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {
