@@ -437,12 +437,22 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    reproduced it exactly.  The gate's BASE pins `--reproducible` (the driver's 28.4 GB/s link rate, untimed,
    frac 0.55 every start), verified after the pin: 1024 four starts bitwise, 900 at share 0 four starts
    bitwise - and the 900 arm at share 0.6 was the probe's victim, its hash moving from the frac-0.49 start
-   to the pin's.  Oddity that
-   stands: a 1920 against 1024 pair drifted one decode row of the single-chunk prose prompt too - the expert
-   cache state a width-chunked warm-up read leaves behind is a second, state-carrying channel.  Next:
-   attribute the share-0 read channel (GDN stripe cost, expert resident/streamed plan shape, attention stay
-   candidates); then make the CPU tier's selection width-safe, its fixed 0.6 share being deterministic across
-   runs, never across widths.
+   to the pin's.  A 1920 against 1024
+   pair proved a second, real channel: cross-request state.  With the frac and the cache size both pinned
+   (`--expert-cache 3000`: both arms keep 3441 slots, no resize mid-run), the single-chunk prompts - read at
+   38/98/19 tokens into chunk-256 parts in both arms - still drift: the struct prompt's 13 tail rows and
+   every row of the 16671-token prompt, and prose's rows too when the cache size could move; which
+   single-chunk prompt drifts shifts start to start, greedy near-ties.  The micro level is green on this
+   card (`quantize_act_parity`, `s2_expert_grouped_parity`, `native_expert_parity_q8k_quant`): a hit
+   reproduces a miss at the kernels.  The concrete injector is `warm_prompt_path` - it warms the prompt path
+   with two synthetic prompts sized by the asked chunk (`chunk + 1` and `chunk / 2 + 257`,
+   `serve/qfn_serve.cpp:164`) - so each arm's expert-cache membership and PLE warm rows start elsewhere, and
+   no CLI turns it off without re-backing the KV too.  Cache membership moves bits at the pack level even at
+   one width (a 1-slot against a 3441-slot cache at 1024 flips conv and prose tokens, struct's stay equal;
+   the reserve moved with the cache, so the read-side pairing is untested).  Next: a knob for the warm size
+   to settle the warm-state channel; attribute the share-0 read channel (GDN stripe cost, expert
+   resident/streamed plan shape, attention stay candidates); then make the CPU tier's selection width-safe,
+   its fixed 0.6 share being deterministic across runs, never across widths.
 5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
    Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
    counterpart is a cp.async design of our own, and until it exists `mid_chain_parity --a3b-parity` exits 77.
