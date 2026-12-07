@@ -301,6 +301,13 @@ The old kernel and the CPU double agree at 1e-07, so the reference and the machi
 arithmetic or its chunk-boundary handling is what moved. Triage owed; untouched by this session (scope was the thin
 kernel).
 
+**Closed 2026-12-07 (v0.7.1 merge), cause unidentified.** `gdn_chunk_parity` passes standalone (14.9 s) on the merged
+tree `0a5a219dd`. The attribution hunt over `29b8870c7..82946e650` found no upstream commit on the chunk kernel's
+path (no touch to `gdn_prompt.hpp`/`.cu`, the test, or its include chain - `q8_mma` is not in it), and the fork's own
+diff of the test was the multi-device CC skip only. Flagged oddity: the name was green on the 12-06 rerun, red on the
+pre-merge tree, green again on the merge, with nothing in the diff that moves its bits. Reopen on recurrence; if it
+recurs cold, it joins the RC5 class discussion with a GPU-arithmetic twist.
+
 ## Upstream sync 2026-12-06 - v0.7.0 merged, sm_89 survival pass
 
 `upstream/main` `6f472f6f5..29b8870c7` (299 commits, tag `v0.7.0`) merged into `sync-upstream-2026-12-05` as
@@ -417,6 +424,9 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    test - the missing gate, since per-product tests cannot see the chain - then attribute the share-0 channel; then
    make the CPU tier's selection width-safe, its fixed 0.6 share being deterministic across runs, never across
    widths.
+5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
+   Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
+   counterpart is a cp.async design of our own, and until it exists `mid_chain_parity --a3b-parity` exits 77.
 
 ### Host health
 
@@ -435,3 +445,24 @@ reds, three never-seen names, 11/11 green on the immediate rerun with zero code 
 The agent sandbox saw no GPU until 2026-12-07, when the card was handed to it (`nvidia-smi` and CUDA calls worked
 from the sandbox, on GPU 0 = the 4080 SUPER; the dead-driver message before that was real, not a phantom). GPU
 suites and single-test reruns still run from the build dir - ctest finds nothing in the checkout root.
+
+## Upstream sync 2026-12-07 - v0.7.1 merged, sm_89 survival pass
+
+`upstream/main` `29b8870c7..82946e650` (147 commits, tag `v0.7.1`) merged into `sync-upstream-2026-12-07` as
+`0a5a219dd` (merge: upstream v0.7.1 - the fork catches the line; conflict-by-conflict notes in the commit body).
+Follow-up `f356efc69` (tests: the v0.7.1 arrivals take their target gates). Nothing pushed.
+
+Full rebuild clean (949 targets). Survival pass on the merged tree, targeted `-R` gpu names: 8 passed (among them
+`gdn_chunk_parity` - RC9 closed above - `gdn_seg_split_parity`, `dec_gdn_parity`, `dense_tc_parity`, `hc8_parity`,
+`dec_moe_parity_a3b_kq`), 5 skip-77 as designed. `dec_moe_parity_kq` red in the batch, green standalone (9.3 s) -
+the RC5 class signature, no code change. Upstream's `DM_REC_NO_CLUSTERS` mechanism arrived as its own upstream
+form (the fork's was upstreamed verbatim), and upstream `40c4079b6` deleted all `dense_w8a8` dispatch: the unit
+still builds, with no callers.
+
+Two new sm_89 gates (`f356efc69`, both refuse-77 in the test plus ctest SKIP, the fork pattern):
+- `hc_fp8_mix_parity`: the unit's body is a Blackwell TMA FP8 chain (`#if BASALT_CUDA_CC >= 120`), and the sm_89
+  stub's `hc_fp8_mix_read()` never lands a copy - the test refuses below sm_120. The mixed-input hc8 design for
+  Ada stays open item 2.
+- `mid_chain_parity --a3b-parity`: the fused mid chain read refuses sm_89 at runtime (its note: 80 SMs where 16
+  are wanted, 101376 B optin smem); when no grid took the shape, the test exits 77. The Ada fused mid chain is
+  open item 5.
