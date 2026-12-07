@@ -166,8 +166,14 @@ Result QfnEngine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     if (logit_hash)   // the same accepted-row hashes the batch windows print (concur9_logit_hash)
-        for (int r = 0; r < keep; ++r)
-            basalt::log::raw("LH %d %lld %016llx\n", solo_b_, (long long) (solo_pos_ + r), (unsigned long long) row_hash(r));
+        for (int r = 0; r < keep; ++r) {
+            const uint64_t h = (uint64_t) row_hash(r);
+            if (logit_hash_lvl >= 2)
+                basalt::log::raw("LH %d %lld %016llx T %d/%.9g %d/%.9g %d/%.9g\n", solo_b_, (long long) (solo_pos_ + r),
+                                 (unsigned long long) h, lh_i3_[0], lh_v3_[0], lh_i3_[1], lh_v3_[1], lh_i3_[2], lh_v3_[2]);
+            else
+                basalt::log::raw("LH %d %lld %016llx\n", solo_b_, (long long) (solo_pos_ + r), (unsigned long long) h);
+        }
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};

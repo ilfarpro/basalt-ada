@@ -6,17 +6,119 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/pinned.hpp"
+#include "basalt/core/host_plan.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
+
+namespace {
+// --exp concur9_logit_hash=6: an on-device FNV hash of each first-chunk MMQ group's inputs and outputs, read
+// after the group's down product (stream-ordered), 8 bytes each to a pinned table printed at the chunk's end.
+struct MqhSink {
+    uint64_t* pin = nullptr;                  // the hashes' pinned landing table
+    uint64_t* dev = nullptr;                  // the hash kernels' device result word, reused per call
+    uint64_t* scratch = nullptr;              // the hash kernels' device parts, per stream: one sink per stream
+    std::vector<std::array<int64_t, 4>> lab;  // tag, layer, group row start, expert in group
+    size_t n = 0, cap = 0;
+    bool bad = false;
+};
+MqhSink& mqh() { static MqhSink s; return s; }
+MqhSink& mqhc() { static MqhSink s; return s; }   // level 10's own sink: the copy stream's hashes, keyed
+// (13, layer, expert, slot): a staged slot's bytes as the copy stream has just written them, before any gather
+bool dbg6() { return basalt::core::exp_flag("concur9_logit_hash", 0) >= 6; }
+int dbg_lvl() { return (int) basalt::core::exp_flag("concur9_logit_hash", 0); }   // 8: skip the staged blob's
+// hash (9), 9: also the gathered gate/up bytes' (7) - each extra hash is stream work that can close the very
+// timing window a divergent run needs to open, so the levels peel coverage off until the flake returns;
+// 10: level 8's coverage plus tag 13, each staged slot's bytes hashed on the copy stream right after its DMA;
+// 11: level 10's coverage, tag 9 back on for EVERY use (resident blobs included, hashed on the compute stream
+// at the gather) and tag 10's meta carrying the real arena slot of a resident expert instead of -1
+// 13: level 12's coverage plus tag 20, every complement expert's bytes as the load left them in the page-locked
+// arena (core/expert_source.cpp), hashed once before any prefill -- off the copy schedule, so the flake survives
+// 14: level 13's coverage plus tag 16, the ahead copy's host bytes hashed inside the copy loop itself
+void mqh_init_sink(MqhSink& z) {
+    if (z.pin || z.bad) return;
+    z.cap = 1u << 20;
+    if (basalt::core::host_alloc((void**) &z.pin, z.cap * 8, cudaHostAllocDefault) != cudaSuccess) z.bad = true;
+    else if (cudaMalloc((void**) &z.dev, 8) != cudaSuccess) z.bad = true;
+}
+void mqh_init() {
+    mqh_init_sink(mqh());
+    if (dbg_lvl() >= 10) mqh_init_sink(mqhc());
+}
+void mqh_hash(const void* p, size_t bytes, int tag, int64_t l, int64_t j0, int q, cudaStream_t s) {
+    MqhSink& z = mqh();
+    if (z.bad || z.n >= z.cap) return;
+    mmq::debug_hash(p, bytes, z.dev, &z.scratch, s);
+    cudaMemcpyAsync(z.pin + z.n, z.dev, 8, cudaMemcpyDeviceToHost, s);
+    z.lab.push_back({tag, l, j0, q});
+    ++z.n;
+}
+void mqh_val(uint64_t v, int tag, int64_t l, int64_t j0, int q) {   // a plain value in the table's next slot
+    MqhSink& z = mqh();
+    if (z.bad || z.n >= z.cap) return;
+    z.pin[z.n] = v;
+    z.lab.push_back({tag, l, j0, q});
+    ++z.n;
+}
+void mqhc_hash(const void* p, size_t bytes, int64_t l, int64_t e, int64_t sl, cudaStream_t s) {
+    MqhSink& z = mqhc();
+    if (z.bad || z.n >= z.cap) return;
+    mmq::debug_hash(p, bytes, z.dev, &z.scratch, s);
+    cudaMemcpyAsync(z.pin + z.n, z.dev, 8, cudaMemcpyDeviceToHost, s);
+    z.lab.push_back({13, l, e, sl});
+    ++z.n;
+}
+void mqh_flush_sink(MqhSink& z, cudaStream_t s) {
+    if (z.bad || z.n == 0) return;
+    cudaStreamSynchronize(s);
+    for (size_t i = 0; i < z.n; ++i)
+        basalt::log::info("basalt prefill", "MMQH %lld %lld %lld %lld %016llx", (long long) z.lab[i][0],
+                          (long long) z.lab[i][1], (long long) z.lab[i][2], (long long) z.lab[i][3],
+                          (unsigned long long) z.pin[i]);
+    z.n = 0;
+    z.lab.clear();
+    cudaFreeHost(z.pin);
+    cudaFree(z.dev);
+    cudaFree(z.scratch);
+    z.pin = nullptr, z.dev = nullptr, z.scratch = nullptr, z.cap = 0;   // one table per process
+}
+void mqh_flush(cudaStream_t s) { mqh_flush_sink(mqh(), s); }
+}  // namespace
+
+// level 10: hash a staged slot's bytes on the copy stream, right after the DMA that filled it and after the
+// copied event is recorded: what a later gather reads must match what this hash saw, stream order aside
+void dbg_slot_copy_hash(const void* p, size_t bytes, int64_t l, int64_t e, int sl, cudaStream_t s) {
+    if (!dbg6() || dbg_lvl() < 10 || p == nullptr) return;
+    mqhc_hash(p, bytes, l, e, sl, s);
+}
+
+// level 12: the ahead copy's host source at the moment its DMA is issued.  15 carries the pointer -- which home
+// in the page-locked complement the expert resolved to, where a differing value means the plan, not the bytes,
+// differed.  14 hashes the bytes themselves: reading them costs seconds inside the copy loop, which is exactly the
+// serialization that hides the flake, so it waits until the cheaper load-time hash (level 13's tag 20) has said
+// whether the complement itself is unstable.  Read them with the slot's tag 13: a source that differs across
+// runs was unstable under the copy; a source that matches while 13 differs puts the difference in the copy.
+void dbg_ahead_src(const void* p, size_t bytes, int64_t l, int32_t e, int sl) {
+    if (!dbg6() || dbg_lvl() < 12 || p == nullptr) return;
+    mqh_val((uint64_t) (uintptr_t) p, 15, l, e, sl);
+    if (dbg_lvl() >= 14) mqh_val(basalt::core::fnv1a64((const uint8_t*) p, bytes), 16, l, e, sl);
+}
 
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     if (use_mmq) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
         if (!fp4_l) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+        if (dbg6() && p0 == 0 && !fp4_l) {   // the layer's whole activation buffer (tag 6: q = -1)
+            mqh_init();
+            mqh_hash(m.Xq, mmq::q8_bytes(T * K, N), 6, l, -1, -1, m.cs);
+        }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
@@ -73,11 +175,14 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
+    const bool dbg = dbg6() && p0 == 0;
+    if (dbg) mqh_init();
     const size_t q = j % MMQ_GROUP;
     const auto& f = lay.fmt[(size_t) l];
     const void** ptrs = (const void**) m.grp_gu;   // in place: the group's matrix pointers, where a gathered group's gate/up sit
     if (in_place) {
         gg.blob[q] = blob_dev;
+        if (dbg) dbg_blob[q] = blob_dev;
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
         if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
@@ -99,6 +204,22 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     } else {
         mmq::gather_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
     }
+    if (dbg && !in_place && !group_gather) {   // the gather's input as it stands now (a staged slot may be
+        if (dbg_lvl() >= 11 || (slot >= 0 && dbg_lvl() <= 7))   // rewritten right after its release below) and
+            mqh_hash(blob_dev, (size_t) lay.blob_bytes(l), 9, l, (int64_t) (j - q), (int64_t) q, m.cs);   // the slot's meta
+        const int32_t msm = slot >= 0 || dbg_lvl() < 11 || m.host_res == nullptr
+                                ? slot : m.host_res[(size_t) l * m.g->n_expert + order[j]];
+        mqh_val(((uint64_t) (uint32_t) order[j] << 32) | (uint32_t) (int32_t) msm, 10, l, (int64_t) (j - q),
+                (int64_t) q);   // value: expert id << 32 | the staging slot (arena slot at 11, else -1: resident)
+    }
+    if (dbg && j == 0) {   // the live mode's bits and the kernel's read-past (tag 11, once a layer)
+        const uint64_t rp = (uint64_t) mmq::read_past_bytes(mmq_gt, N) + ((uint64_t) mmq::read_past_bytes(mmq_ut, N) << 18)
+                          + ((uint64_t) mmq::read_past_bytes(mmq_dt, FF) << 36);
+        mqh_val((uint64_t) lay.native | ((uint64_t) group_gather << 1) | ((uint64_t) in_place << 2)
+                    | ((uint64_t) fp4_l << 4) | ((uint64_t) (lay.native && f.tail != 0) << 5)
+                    | ((uint64_t) use_mmq << 6) | ((uint64_t) stream_all << 7) | (rp << 16),
+                11, l, -1, -1);
+    }
     if (slot >= 0 && !group_gather && !in_place) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
     // the group's products: gate/up, swiglu, the group's H to q8_1, down
@@ -110,6 +231,14 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     if (!in_place) {   // the zeroed tail after the group's last expert (see MMQ_TAIL)
         cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
         cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+    }
+    if (dbg && !in_place) {   // the group's weight bytes exactly as the products read them (tag 7 gate/up,
+        const size_t gu_bytes = mmq_ut == mmq_gt ? 2 * mmq_gb : mmq_gb + mmq_ub;   // 8 down), the bounds (12)
+        for (int i = 0; i < ngx && (dbg_lvl() <= 8 || dbg_lvl() >= 10); ++i)
+            mqh_hash(m.grp_gu + (size_t) i * mmq_gub, gu_bytes, 7, l, (int64_t) j0, i, m.cs);
+        for (int i = 0; i < ngx; ++i)
+            mqh_hash(m.grp_d + (size_t) i * mmq_db, mmq_db, 8, l, (int64_t) j0, i, m.cs);
+        mqh_hash(m.bounds_dev, m.bounds_host.size() * 4, 12, l, (int64_t) j0, 0, m.cs);
     }
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
@@ -136,11 +265,23 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ld_dst = N;
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
     m.mmq_ctx->run(dn, m.cs);
+    if (dbg) {   // the group's weights and products as of the down product's end (tag: 1 weights, 2 GU, 3 Hq, 4 Dm, 5 tails)
+        for (int i = 0; i < ngx; ++i)
+            if (in_place) mqh_hash(dbg_blob[i], f.bytes, 1, l, (int64_t) j0, i, m.cs);
+        mqh_hash(m.GU + r0 * 2 * FF, (size_t) nr * 2 * FF * 4, 2, l, (int64_t) j0, 0, m.cs);
+        mqh_hash(m.Hq, mmq::q8_bytes(nr, FF), 3, l, (int64_t) j0, 0, m.cs);
+        mqh_hash(m.Dm + r0 * N, (size_t) nr * N * 4, 4, l, (int64_t) j0, 0, m.cs);
+        if (scaled) mqh_hash(grp_scales(m.grp_d), 16 * (size_t) ngx, 5, l, (int64_t) j0, 0, m.cs);
+    }
     if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel], m.cs);
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
         gg_nslots = 0;
+    }
+    if (dbg && l == LE - 1 && j + 1 == order.size()) {   // the chunk's last group: print the table
+        mqh_flush(m.cs);
+        if (dbg_lvl() >= 10) mqh_flush_sink(mqhc(), m.copy);   // the copy stream's table: its copies are all in
     }
     return true;
 

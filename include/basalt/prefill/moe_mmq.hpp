@@ -146,4 +146,10 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
 
+/// (diagnostics, --exp concur9_logit_hash=6) An FNV-1a hash of the `bytes` bytes at `p`, written as 8 bytes to the
+/// device word `out` on `stream`.  The hash is a fixed function of the bytes alone: blocks cover adjacent byte
+/// ranges, threads adjacent ranges within a block, one launch combines the block parts in block order.
+/// `scratch` is the call sequence's device parts buffer: one per stream, since the static buffer is shared.
+void debug_hash(const void* p, size_t bytes, uint64_t* out, uint64_t** scratch, void* stream);
+
 }  // namespace basalt::prefill::mmq

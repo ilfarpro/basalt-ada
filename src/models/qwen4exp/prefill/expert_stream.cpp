@@ -88,6 +88,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     }
     cudaEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;
+    if (p0 == 0) dbg_slot_copy_hash(m.stage_dev[sl], (size_t) lay.blob_bytes(l), l, e, sl, m.copy);
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
     ++owner.stats_.experts_streamed;

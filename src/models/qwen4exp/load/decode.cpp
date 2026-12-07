@@ -241,7 +241,8 @@ int decode(Context& context) {
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
         // concur9_logit_hash: a hash of the head logits of every kept row, on stderr, as the serve windows print them
-        const bool logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+        const int logit_hash_lvl = (int) basalt::core::exp_flag("concur9_logit_hash", 0);
+        const bool logit_hash = logit_hash_lvl != 0;
         std::vector<float> lh_buf;
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
@@ -308,8 +309,23 @@ int decode(Context& context) {
                     if (!ver.copy_logits(r, lh_buf.data())) continue;
                     uint64_t h = 1469598103934665603ull;
                     const uint32_t* w = reinterpret_cast<const uint32_t*>(lh_buf.data());
-                    for (size_t i = 0; i < lh_buf.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
-                    basalt::log::raw("LH %d %lld %016llx\n", 0, (long long) (p + r), (unsigned long long) h);
+                    float v3[3] = {-3.402823466e+38f, -3.402823466e+38f, -3.402823466e+38f};
+                    int i3[3] = {-1, -1, -1};
+                    for (size_t i = 0; i < lh_buf.size(); ++i) {
+                        h ^= w[i];
+                        h *= 1099511628211ull;
+                        const float v = lh_buf[i];
+                        if (v > v3[2]) {
+                            if (v > v3[0]) { v3[2] = v3[1]; i3[2] = i3[1]; v3[1] = v3[0]; i3[1] = i3[0]; v3[0] = v; i3[0] = (int) i; }
+                            else if (v > v3[1]) { v3[2] = v3[1]; i3[2] = i3[1]; v3[1] = v; i3[1] = (int) i; }
+                            else { v3[2] = v; i3[2] = (int) i; }
+                        }
+                    }
+                    if (logit_hash_lvl >= 2)
+                        basalt::log::raw("LH %d %lld %016llx T %d/%.9g %d/%.9g %d/%.9g\n", 0, (long long) (p + r),
+                                         (unsigned long long) h, i3[0], v3[0], i3[1], v3[1], i3[2], v3[2]);
+                    else
+                        basalt::log::raw("LH %d %lld %016llx\n", 0, (long long) (p + r), (unsigned long long) h);
                 }
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();

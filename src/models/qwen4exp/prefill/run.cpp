@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <string>
 
@@ -42,13 +44,46 @@ bool Prefill::Run::execute() {
                 if (rows > 0 && rows != 4096 && rows != 16384 && rows != 32768) basalt::prefill::Gemm::warm_ple_products(rows);
         }
     }
+    // --exp concur9_logit_hash=4: the residual stream at every chunk boundary, copied page-locked on the compute
+    // stream (a host sync beside a chunk would change the run's timing, and a pageable copy syncs) and hashed after
+    // the prompt, so a run-to-run difference can be placed at the chunk whose rows first differ.
+    static const int pch_lvl = (int) basalt::core::exp_flag("concur9_logit_hash", 0);
+    struct Pch {
+        float* h = nullptr;
+        int64_t p0 = 0, rows = 0;
+    };
+    std::vector<Pch> pch;
+    bool pch_on = pch_lvl >= 4;
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);
         if (!chunk.execute()) return false;
         const int flow = chunk.finish();
         if (flow < 0) return false;
+        if (pch_on) {
+            Pch snap;
+            snap.p0 = chunk.p0, snap.rows = chunk.T;
+            if (core::host_alloc((void**) &snap.h, (size_t) chunk.T * D * sizeof(float), cudaHostAllocDefault) ==
+                    cudaSuccess &&
+                cudaMemcpyAsync(snap.h, m.R, (size_t) chunk.T * D * sizeof(float), cudaMemcpyDeviceToHost, m.cs) ==
+                    cudaSuccess)
+                pch.push_back(snap);
+            else {
+                if (snap.h != nullptr) cudaFreeHost(snap.h);
+                pch_on = false;   // no room for the snapshots: the run goes on without them
+            }
+        }
         if (flow > 0) break;
+    }
+    if (!pch.empty()) {
+        (void) cudaStreamSynchronize(m.cs);
+        for (const Pch& snap : pch) {
+            uint64_t h = 1469598103934665ull;
+            const uint32_t* u = (const uint32_t*) snap.h;
+            for (int64_t j = 0; j < snap.rows * D; ++j) h = (h ^ u[j]) * 1099511628211ull;
+            basalt::log::info("basalt prefill", "PCH %lld %016llx", (long long) snap.p0, (unsigned long long) h);
+            cudaFreeHost(snap.h);
+        }
     }
     return finish();
 }

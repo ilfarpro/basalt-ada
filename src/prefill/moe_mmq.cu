@@ -410,4 +410,45 @@ void iota(int32_t* dst, int64_t n, void* stream) {
     ck(cudaGetLastError(), "iota");
 }
 
+// ---- debug_hash (--exp concur9_logit_hash=6): FNV-1a over bytes, in an order fixed by the shape alone
+constexpr uint64_t kFnvOff = 1469598103934665ull, kFnvPrime = 1099511628211ull;
+
+__global__ void fnv_parts_kernel(const uint8_t* __restrict__ p, int64_t n, uint64_t* __restrict__ parts) {
+    const int64_t per = (n + (int64_t) gridDim.x - 1) / (int64_t) gridDim.x;
+    const int64_t b0 = (int64_t) blockIdx.x * per, b1 = b0 + per < n ? b0 + per : n;
+    const int64_t tper = (b1 - b0 + (int64_t) blockDim.x - 1) / (int64_t) blockDim.x;
+    const int64_t t0 = b0 + (int64_t) threadIdx.x * tper, t1 = t0 + tper < b1 ? t0 + tper : b1;
+    uint64_t h = kFnvOff;
+    for (int64_t k = t0; k < t1; ++k) { h ^= p[k]; h *= kFnvPrime; }
+    __shared__ uint64_t sh[256];
+    sh[threadIdx.x] = h;
+    __syncthreads();
+    if (threadIdx.x == 0) {   // fold the thread parts in thread order
+        uint64_t g = kFnvOff;
+        for (unsigned i = 0; i < blockDim.x; ++i)
+            for (int k = 0; k < 8; ++k) { g ^= (sh[i] >> (8 * k)) & 0xffull; g *= kFnvPrime; }
+        parts[blockIdx.x] = g;
+    }
+}
+
+__global__ void fnv_final_kernel(const uint64_t* __restrict__ parts, int nb, uint64_t* __restrict__ out) {
+    uint64_t h = kFnvOff;
+    for (int i = 0; i < nb; ++i)
+        for (int k = 0; k < 8; ++k) { h ^= (parts[i] >> (8 * k)) & 0xffull; h *= kFnvPrime; }
+    *out = h;
+}
+
+void debug_hash(const void* p, size_t bytes, uint64_t* out, uint64_t** scratch, void* stream) {
+    if (!*scratch) cudaMalloc((void**) scratch, 8192 * 8);   // one parts buffer per stream: the stream orders its calls
+    uint64_t* parts = *scratch;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t n = (int64_t) bytes;
+    int nb = (int) ((n + 65535) / 65536);
+    if (nb > 8192) nb = 8192;
+    if (nb < 1) nb = 1;
+    if (n > 0) fnv_parts_kernel<<<nb, 256, 0, s>>>((const uint8_t*) p, n, parts);
+    fnv_final_kernel<<<1, 1, 0, s>>>(parts, n > 0 ? nb : 0, out);
+    ck(cudaGetLastError(), "debug_hash");
+}
+
 }  // namespace basalt::prefill::mmq

@@ -244,6 +244,14 @@ struct Prefill::Run::Chunk::Experts::Group {
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;
     int fp4_n = 0;
+    // (--exp concur9_logit_hash=6) the open group's blobs, kept past the group for the diagnostics' hashes
+    const uint8_t* dbg_blob[MMQ_GROUP] = {};
 };
+
+// (--exp concur9_logit_hash=10) hash a staged slot's bytes on the copy stream right after its DMA (see
+// expert_mmq.cpp): keyed (13, layer, expert, slot) in the MMQH table, the input side of the gather forensics
+void dbg_slot_copy_hash(const void* p, size_t bytes, int64_t l, int64_t e, int sl, cudaStream_t s);
+// (--exp concur9_logit_hash=12) record the ahead copy's host source (its pointer at 12, its bytes at 13)
+void dbg_ahead_src(const void* p, size_t bytes, int64_t l, int32_t e, int sl);
 
 }  // namespace basalt::prefill

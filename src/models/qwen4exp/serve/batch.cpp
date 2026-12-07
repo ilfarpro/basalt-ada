@@ -12,7 +12,25 @@ uint64_t QfnEngine::row_hash(int t) {
     if (!ver.copy_logits(t, lh_buf.data())) return 0;
     uint64_t h = 1469598103934665603ull;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(lh_buf.data());
-    for (size_t i = 0; i < lh_buf.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
+    lh_v3_[0] = lh_v3_[1] = lh_v3_[2] = -3.402823466e+38f;   // -FLT_MAX: the row's top three, printed at level 2
+    lh_i3_[0] = lh_i3_[1] = lh_i3_[2] = -1;
+    for (size_t i = 0; i < lh_buf.size(); ++i) {
+        h ^= w[i];
+        h *= 1099511628211ull;
+        const float v = lh_buf[i];
+        if (v > lh_v3_[2]) {
+            if (v > lh_v3_[0]) {
+                lh_v3_[2] = lh_v3_[1]; lh_i3_[2] = lh_i3_[1];
+                lh_v3_[1] = lh_v3_[0]; lh_i3_[1] = lh_i3_[0];
+                lh_v3_[0] = v; lh_i3_[0] = (int) i;
+            } else if (v > lh_v3_[1]) {
+                lh_v3_[2] = lh_v3_[1]; lh_i3_[2] = lh_i3_[1];
+                lh_v3_[1] = v; lh_i3_[1] = (int) i;
+            } else {
+                lh_v3_[2] = v; lh_i3_[2] = (int) i;
+            }
+        }
+    }
     return h;
 }
 

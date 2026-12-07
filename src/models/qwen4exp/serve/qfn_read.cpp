@@ -120,6 +120,13 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
     struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
+    static const int rsh_lvl = (int) basalt::core::exp_flag("concur9_logit_hash", 0);
+    if (rsh_lvl >= 3) {   // flake capture: the residency table and the claimed slots as this read starts
+        uint64_t h = 1469598103934665ull;
+        for (const int32_t s : rt_.host_res) h = (h ^ (uint64_t) (uint32_t) s) * 1099511628211ull;
+        basalt::log::info("basalt batch", "RSH %lld %016llx %lld", (long long) tokens,
+                          (unsigned long long) h, (long long) rt_.xcache.resident());
+    }
     // what this segment needs, capped by the configured chunk: a request lends only what its own
     // prompt needs, so a large chunk costs a short prompt nothing
     // A bare `auto` reads a prompt in equal chunks of at most this many tokens: past a few thousand tokens

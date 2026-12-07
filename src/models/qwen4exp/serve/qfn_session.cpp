@@ -129,8 +129,15 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         rt.bt_dr_off += Tw - 1;
         rt.bt_dr_acc += a;
         if (rt.logit_hash)
-            for (int e = 0; e < kept[i]; ++e)
-                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
+            for (int e = 0; e < kept[i]; ++e) {
+                const uint64_t h = (uint64_t) rt.row_hash(s.r0_ + e);
+                if (rt.logit_hash_lvl >= 2)
+                    basalt::log::raw("LH %d %lld %016llx T %d/%.9g %d/%.9g %d/%.9g\n", s.b_, (long long) (s.pos0_ + e),
+                                     (unsigned long long) h, rt.lh_i3_[0], rt.lh_v3_[0], rt.lh_i3_[1], rt.lh_v3_[1],
+                                     rt.lh_i3_[2], rt.lh_v3_[2]);
+                else
+                    basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) h);
+            }
     }
     std::string err;
     if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass

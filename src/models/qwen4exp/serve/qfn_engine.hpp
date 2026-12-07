@@ -404,7 +404,10 @@ private:
     int64_t bt_dr_off{};
     int64_t bt_dr_acc{};
     bool logit_hash{};
+    int logit_hash_lvl{};   // concur9_logit_hash: 1 hashes each accepted row, 2 also prints the row's top three logits
     std::vector<float> lh_buf{};
+    float lh_v3_[3]{};   // concur9_logit_hash=2: the row's three largest logits and their ids (row_hash fills them)
+    int lh_i3_[3]{};
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};

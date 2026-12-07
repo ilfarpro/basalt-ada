@@ -7,11 +7,31 @@
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
+
+// --exp concur9_logit_hash=5: the residual stream's BF16 bytes at every half of the prompt's first chunk,
+// each a pinned snapshot copied on the compute stream (a host sync beside a half would change the run's
+// timing) and hashed after the chunk's last half, so a run-to-run difference lands on the half whose
+// launch first changed.
+namespace {
+struct Lch {
+    uint16_t* h = nullptr;
+    int64_t l = 0;
+    int half = 0;
+};
+std::vector<Lch>& lch_snap() {
+    static std::vector<Lch> v;
+    return v;
+}
+}  // namespace
 
 // hc_read's weights: the norm weights (FP32) and the inject rows (BF16 [HC][D]), 16-byte aligned for its vector reads
 static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, const std::string& name, std::string& err) {
@@ -168,6 +188,29 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
+        static const int lch_lvl = (int) basalt::core::exp_flag("concur9_logit_hash", 0);
+        if (lch_lvl >= 5 && p0 == 0) {   // the first chunk's halves, one snapshot each
+            Lch snap;
+            snap.l = l, snap.half = half;
+            if (core::host_alloc((void**) &snap.h, (size_t) T * D * sizeof(uint16_t), cudaHostAllocDefault) ==
+                    cudaSuccess &&
+                cudaMemcpyAsync(snap.h, m.Rb, (size_t) T * D * sizeof(uint16_t), cudaMemcpyDeviceToHost, m.cs) ==
+                    cudaSuccess)
+                lch_snap().push_back(snap);
+            else if (snap.h != nullptr) cudaFreeHost(snap.h);
+            if (l == LE - 1 && half == 1) {   // the chunk's last half: hash the snapshots, then let go
+                (void) cudaStreamSynchronize(m.cs);
+                for (const Lch& s : lch_snap()) {
+                    uint64_t h = 1469598103934665ull;
+                    const uint32_t* u = (const uint32_t*) s.h;
+                    for (int64_t j = 0; j < T * D / 2; ++j) h = (h ^ u[j]) * 1099511628211ull;
+                    basalt::log::info("basalt prefill", "LCH %lld %d %016llx", (long long) s.l, s.half,
+                                      (unsigned long long) h);
+                    cudaFreeHost(s.h);
+                }
+                lch_snap().clear();
+            }
+        }
         if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
