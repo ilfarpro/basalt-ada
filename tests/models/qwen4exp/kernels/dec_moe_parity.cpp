@@ -1515,8 +1515,9 @@ int main(int argc, char** argv) {
                                              n, n, d_xq2, dv[0].scr, d_parts, s0);
                 }) - r0;
                 const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
-                // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan)
-                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
+                // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan),
+                // and an older build does not build it at all (dec_moe_vram refuses a kind 1 there)
+                const bool tma_fits = basalt::core::kCudaCC >= 90 && L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
                 const double ut = !tma_fits ? std::nan("") :
                     time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
                 const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;
