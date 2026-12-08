@@ -266,9 +266,18 @@ int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64
 // three or four (the copy at the third stage), partial token and row tiles, the few-token tiles, 128 x 128 tiles, the
 // workspace's K split and stream-K (their token counts found for this card), and outputs the 16-byte stores do not fit
 // (a row stride or a first row off 16 bytes), which keep the pair stores, and which a K split's finishing pass stores.
+// An sm_89 build has no TMA ring: it checks the read shapes at the GEMV's token count and none of the tile paths.
 int cpu_parity_all() {
     std::mt19937 rng(23);
     int bad = 0;
+#if BASALT_CUDA_CC < 90
+    //  Past the GEMV's tokens the unit refuses the product and i8_gemm.cu's launch exits, so the read shapes are put
+    //  through the CPU parity on the GEMV route - the card's own route - and the tile routes below (the persistent,
+    //  tiny, small and mid tiles, the K split, stream-K) are Blackwell's ring and are not asked of this build.
+    for (const Shape& sh : read_shapes())
+        bad += cpu_parity(sh.name, i8::kGemvMaxT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
+    return bad;
+#else
     for (const Shape& sh : read_shapes()) bad += cpu_parity(sh.name, kT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
     void* ws = nullptr;
     const size_t ws_bytes = 64ull << 20;
@@ -322,6 +331,7 @@ int cpu_parity_all() {
         bad += cpu_parity(c.name, c.T, c.K, c.rows, c.pad, c.base, c.ws ? ws : nullptr, c.ws ? ws_bytes : 0, c.want, rng);
     CK(cudaFree(ws));
     return bad;
+#endif
 }
 
 int per_cta(const std::vector<int64_t>& rows) {
