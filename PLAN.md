@@ -565,3 +565,14 @@ so no rebase was needed and every commit keeps its title. Pre-merge `main` tagge
 (`d908680b9`). Pushed to the fork as a fast-forward, `origin/main` `d908680b9..1606bb2a8`. Upstream moved on
 again in the meantime: `25a08270b..5b79371eb`, 32 commits, mostly
 serve disk-tier parking and the ScriptGuard line, plus the interleaved text/image prefill chunks.
+
+**Arch gates closed on the 4080 SUPER, 2026-12-08** (the sm_89 build already carried `abe19de52`, `61596b5e3`
+and `1dc29cb7b`, so no rebuild): `hc_fused_parity` and the four `mid_chain*` skip with 77 - the fused hc read
+reports unsupported and the fused mid chain refuses sm_89 (open items 2 and 5); `dec_moe_parity_nvfp4` and
+`dec_moe_parity_a3b` skip with 77 - NVFP4 experts are not built for an sm_89 target; `dec_moe_parity_kq` and
+`dec_moe_parity_a3b_kq` pass, and neither runs a `VRAM kind 1` section, which is what the build-target gate
+is meant to show. The first attempt at the two kq names died in `cudaMalloc`: with both cards in view the
+test takes `ndev >= 2` and puts its peer buffers on the second GPU, here a 5060 Ti held at 15.7/16.3 GiB by
+another install's live serve - an environment clash, not a red. Green under `CUDA_VISIBLE_DEVICES=0`, where
+the peer and two-card window sections skip by design; the two-card window path stays uncovered while the
+second card is busy.
