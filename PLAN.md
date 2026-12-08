@@ -499,9 +499,11 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    Next: the multi-chunk channel - the width-shaped cache plan first, then the GDN stripe cost,
    expert resident/streamed plan shape and attention stay candidates (chunk-boundary K/V rounding
    being by design); then item 5's cp.async mid chain design.
-5. **Fused mid chain read** (upstream v0.7.1's Q8_0/Q6_K mid chain at widths >= 4096): the fused read is built
-   Blackwell-shaped and its runtime refuses sm_89 (80 SMs where 16 are wanted, 101376 B optin smem); the Ada
-   counterpart is a cp.async design of our own, and until it exists `mid_chain_parity --a3b-parity` exits 77.
+5. **Fused HC read + mid chain (`hc_fused.cu` + `mid_chain.cu`):** native `sm_89` cooperative `cp.async.cg` pipelines
+   implemented on `merge-upstream-2026-12-08b` (`88f61d1f6`, `dce46d760`) for both Flash-Next (`2560/48`) and A3B
+   (`2048/32`) shapes; awaiting sm_89 build, parity (`hc_fused_parity`, all four `mid_chain*` tests), and decode
+   benchmark on the RTX 4080 SUPER. Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
+   `prefill_width_test` are green; diminishing returns vs decode speedups).
 
 ### Host health
 
@@ -610,3 +612,16 @@ skip → 36.90 s. `window_gemm_two_gpu` stays skipped on this box by its own rul
 replays the main card's kernels on CUDA1, the split of one capability, and CUDA1 is sm_120 against an sm_89 build
 ([window_gemm_two_gpu.cpp:147](tests/kernels/window_gemm_two_gpu.cpp#L147)). It wants two Ada cards, so with a
 4080 SUPER and a 5060 Ti it cannot run and stays uncovered here.
+
+## Upstream sync 2026-12-08b + native sm_89 `hc_fused` / `mid_chain` (branch `merge-upstream-2026-12-08b`)
+
+- Merged `upstream/main` `25a08270b..4d6b72839` (57 commits: disk-tier parking, ScriptGuard, interleaved text/image
+  prefill chunks, rotated 4-bit KV batch windows, prefill chunking between decode windows, start VRAM accounting) as
+  `effa27c79`. Conflicts resolved in `cache_size.cpp` and `qfn_solo.cpp`; CUDA diff audited clean for `sm_89`.
+- Landed native `sm_89` cooperative `cp.async.cg` pipelines for `hc_fused.cu` (`88f61d1f6`) and `mid_chain.cu`
+  (`dce46d760`) covering both Flash-Next (`N=2560, HV=48`) and A3B (`N=2048, HV=32`).
+- **Pending on the RTX 4080 SUPER box (authored on macOS, not yet compiled/tested):**
+  1. Build `-DCMAKE_CUDA_ARCHITECTURES=89` (`Release`, `BUILD_TESTING=ON`).
+  2. Run `ctest -R 'hc_fused_parity|mid_chain'` (all 5 should now run and pass instead of skipping with 77).
+  3. Microbench (`hc_fused_parity --bench`, `mid_chain_parity --bench`) and end-to-end decode A/B on
+     `Qwen3.8-FN-UD-Q5_K_XL.basalt` against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose 41.85 tok/s).
