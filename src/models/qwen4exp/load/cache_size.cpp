@@ -21,6 +21,8 @@ int cache_size(Context& context) {
     auto& K = *context.K;
     auto& profile = *context.profile;
     auto& pf_borrow = *context.pf_borrow;
+    // the fork's --spec window hold-back below prices its window off the same margin the layer plan carries
+    auto& kWindowMib = *context.kWindowMib;
     auto& expert_total_bytes = *context.expert_total_bytes;
     auto& wt = *context.wt;
     auto& ss = *context.ss;
