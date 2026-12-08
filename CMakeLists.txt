@@ -269,6 +269,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # auto-sized batch window row bounds (full-resident vs partial-resident cards, host only)
+  add_executable(qwen4exp_window_rows_test tests/models/qwen4exp/load/window_rows_test.cpp)
+  target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -950,6 +955,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/native_mmvq_wide_q80.cu
+                        src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
@@ -996,7 +1003,10 @@ if(BUILD_TESTING)
 endif()
 endif()
 # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
-set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+set_source_files_properties(src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_mmvq_wide_q80.cu
+    src/kernels/cuda/native_mmvq_wide_kquant.cu
+    src/kernels/cuda/native_bf16.cu
     src/kernels/cuda/q6k_vhead.cu
     src/kernels/cuda/q80_screen.cu
     src/models/qwen4exp/kernels/native_gr_norm.cu
@@ -1712,6 +1722,12 @@ add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+# native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
+# position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
+add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
+target_include_directories(mmvq_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvq_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvq_wide_parity COMMAND mmvq_wide_parity)
 # the draft head screen (q80_screen) against native_mmvq's one-column logits and their argmax, and against a CPU reference
 # (synthetic at the real width, GPU, no model; --bench adds the microbench)
 add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
@@ -1767,7 +1783,7 @@ set_tests_properties(pair_snapshot_parity PROPERTIES SKIP_RETURN_CODE 77)
 # dense_tc (DEC_DTC) against native_mmvq: its columns' T contract bitwise, its error vs the dp4a kernels
 add_executable(dense_tc_parity tests/models/qwen4exp/kernels/dense_tc_parity.cpp)
 target_include_directories(dense_tc_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
@@ -2893,7 +2909,7 @@ if(BUILD_TESTING)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
-  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
   set_tests_properties(dec_moe_parity_nvfp4 dec_moe_parity_a3b dec_moe_parity_kq dec_moe_parity_a3b_kq PROPERTIES SKIP_RETURN_CODE 77)
