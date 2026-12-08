@@ -502,6 +502,17 @@ private:
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
+    /// The block drafter's commit kernels' first launch inside a live window wedges a turns/solo start: under the
+    /// default lazy module loading (cli/startup.cpp) that launch loads the window_gemm module — the commit's kernels
+    /// are the commit's — this engine's first use of the module on a turns/solo start — and a first launch synchronizes with the context behind the window just launched (the
+    /// hazard startup.cpp works around with EAGER for the batch reader, mtp/graphs.cpp with explicit uploads at
+    /// capture), while the window waits for this same host to serve it.  One throwaway commit at startup, on an idle
+    /// device, makes the first in-window launch an ordinary one.
+    void warm_dflash2_commit();
+    /// Set when the warm above failed: the taps early-commit would then be the commit kernels' first launch
+    /// beside a live window - the wedge this warm exists to prevent - so solo_window leaves it unset and every
+    /// commit takes the post-window fallback instead.
+    bool df_early_off = false;
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
     /// instead of shrinking the cache
     bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
@@ -594,8 +605,9 @@ private:
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);
-    size_t slot_cells_bytes(int b, int64_t positions);
-    bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
+    size_t slot_cells_bytes(int b, int64_t positions, size_t* full_segments = nullptr);
+    bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
+                         basalt::core::ConversationSegmentPool* pool);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);

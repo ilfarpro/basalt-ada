@@ -62,8 +62,9 @@ int failures = 0;
 // `w` is the DEVICE weights, as every caller hands the product device pointers; the host vector here used to be passed
 // instead, which this box served through pageable memory access (and so gave the same numbers) while a box without that
 // attribute would have read host memory from the kernel.
-void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int64_t batch_rows, const uint16_t* w,
-                 const std::vector<uint16_t>& wide_x, const std::vector<float>& wide_y, uint16_t* x, float* y) {
+void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int64_t batch_rows,
+                 const uint16_t* w, const std::vector<uint16_t>& wide_x,
+                 const std::vector<float>& wide_y, uint16_t* x, float* y) {
     const int64_t N = g.N, K = g.K, ldy = N;
     // Narrow: row r of the wide problem sits at (r + 7) % batch_rows.  Wider: the first WIDE rows stay in place.
     std::vector<uint16_t> host_x((size_t) K * batch_rows);
@@ -74,7 +75,7 @@ void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int6
     }
     cudaMemcpy(x, host_x.data(), host_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
     cudaMemset(y, 0, (size_t) ldy * batch_rows * sizeof(float));
-    if (bf16) gemm.bf16(x, w, y, batch_rows, N, K, ldy, 0.0f);
+    if (bf16) gemm.bf16(x, w, y, batch_rows, N, K, ldy, 0.0f);   // the weights on the device (a host pointer reads only under HMM)
     else gemm.f16(x, w, y, batch_rows, N, K, ldy, 0.0f);
     cudaDeviceSynchronize();
 

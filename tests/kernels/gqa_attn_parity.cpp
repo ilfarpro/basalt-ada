@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -1129,12 +1130,23 @@ int main(int argc, char** argv) {
             cudaFree(dmeta);
             cudaFree(dkv);
         }
-        // the hashes freeze each target's own codegen: the values an older target compiles differ from Blackwell's
+        // the hashes freeze each target's own codegen and each standard library's normal draws: the values an older
+        // target compiles differ from Blackwell's, and std::normal_distribution's draws are the library's own, so the
+        // inputs differ between them (the MSVC set below is with Blackwell's codegen, first draw 0x3f6d9ae4)
         const unsigned long long k_blackwell[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull,
                                                    0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
         const unsigned long long k_older[4] = {0xec78e5deba2e2dfbull, 0x493718b7e4c861d4ull,
                                                0x8752e49cc5f0b348ull, 0xb0eaf8f13b4c89f0ull};
-        const unsigned long long* frozen = basalt::core::kCudaCC >= 120 ? k_blackwell : k_older;
+        const unsigned long long k_msvc[4] = {0x4a8675564e19f4f0ull, 0x8d652fcb367e3acdull,
+                                              0xac8c3ba3d0ba5e33ull, 0x1d2012ee1b903b97ull};
+        std::mt19937 dr(99);
+        std::normal_distribution<float> dn(0.f, 1.f);
+        const float first = dn(dr);
+        uint32_t first_bits = 0;
+        std::memcpy(&first_bits, &first, 4);
+        const unsigned long long* frozen = first_bits == 0x3f6d9ae4u
+            ? k_msvc
+            : (basalt::core::kCudaCC >= 120 ? k_blackwell : k_older);
         std::printf("decode hashes: %016llx %016llx %016llx %016llx (dev %016llx)\n", hash[0], hash[1], hash[2], hash[3], hash_dev);
         bool frozen_ok = hash_dev == frozen[3];
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
