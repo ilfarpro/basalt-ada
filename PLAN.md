@@ -559,3 +559,8 @@ serve pytest 1924 passed, 18 skipped, 11 failed - all 11 are the same Startup/Cl
 they need port 8080 and this box's live serve owns it, an environment clash, not a regression. Nothing pushed.
 `sync-upstream-2026-12-07` stays the pre-merge safety net; plan work continues on the merge branch unless the
 user rules otherwise. An upstream-watch scheduled task re-checks and adapts every 30 min.
+
+**Landed 2026-12-08:** `main` fast-forwards to the branch tip `1dc29cb7b` — main held nothing the branch lacked,
+so no rebase was needed and every commit keeps its title. Pre-merge `main` tagged `pre-merge-main-2026-12-08`
+(`d908680b9`). Not pushed. Upstream moved on again in the meantime: `25a08270b..5b79371eb`, 32 commits, mostly
+serve disk-tier parking and the ScriptGuard line, plus the interleaved text/image prefill chunks.
