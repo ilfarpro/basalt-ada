@@ -569,10 +569,11 @@ serve disk-tier parking and the ScriptGuard line, plus the interleaved text/imag
 **Arch gates closed on the 4080 SUPER, 2026-12-08** (the sm_89 build already carried `abe19de52`, `61596b5e3`
 and `1dc29cb7b`, so no rebuild): `hc_fused_parity` and the four `mid_chain*` skip with 77 - the fused hc read
 reports unsupported and the fused mid chain refuses sm_89 (open items 2 and 5); `dec_moe_parity_nvfp4` and
-`dec_moe_parity_a3b` skip with 77 - NVFP4 experts are not built for an sm_89 target; `dec_moe_parity_kq` and
-`dec_moe_parity_a3b_kq` pass, and neither runs a `VRAM kind 1` section, which is what the build-target gate
-is meant to show. The first attempt at the two kq names died in `cudaMalloc`: with both cards in view the
-test takes `ndev >= 2` and puts its peer buffers on the second GPU, here a 5060 Ti held at 15.7/16.3 GiB by
-another install's live serve - an environment clash, not a red. Green under `CUDA_VISIBLE_DEVICES=0`, where
-the peer and two-card window sections skip by design; the two-card window path stays uncovered while the
-second card is busy.
+`dec_moe_parity_a3b` skip with 77 - NVFP4 experts are not built for an sm_89 target. `dec_moe_parity_kq` and
+`dec_moe_parity_a3b_kq` are green with the 5060 Ti as the peer card (`2 device(s)`, window test on device 1):
+1775 sections bitwise equal, none differing, the peer window rows included on every layer, and no `VRAM kind 1`
+section anywhere - the build-target gate doing its job. Two notes. An earlier attempt OOMed in `cudaMalloc`
+because the peer buffers go to device 1 and the 5060 Ti was then held at 15.7/16.3 GiB by a live serve - an
+environment clash, not a red; the pair is green under `CUDA_VISIBLE_DEVICES=0` too, minus the peer sections.
+And the a3b pair's layer 2 window printed `0 entries`: that routing sent nothing to the peer, so the section
+compared nothing.
