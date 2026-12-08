@@ -233,6 +233,11 @@ if(_qwen4exp_cuobjdump)
     core kernels kernels_tile window_gemm fp8_tma mmq
     prefill_i8 prefill_fp4 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
+  if(BASALT_CUDA_CC STREQUAL "89")
+    # Ada builds compile these three archives' translation units empty: the FP8 TMA, NVFP4 and hc
+    # FP8 mix chains sit under the CC >= 120 guards, so cuobjdump has no kernels to floor here.
+    list(REMOVE_ITEM _qwen4exp_kernel_archives fp8_tma prefill_fp4 model_qwen4exp_hc_fp8_mix)
+  endif()
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
