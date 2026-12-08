@@ -577,3 +577,27 @@ because the peer buffers go to device 1 and the 5060 Ti was then held at 15.7/16
 environment clash, not a red; the pair is green under `CUDA_VISIBLE_DEVICES=0` too, minus the peer sections.
 And the a3b pair's layer 2 window printed `0 entries`: that routing sent nothing to the peer, so the section
 compared nothing.
+
+**Full `-L gpu` sweep on the 4080 SUPER alone, 2026-12-08** (`gates_gpu_full_2026-12-08b.log`, 678 s): 165 tests,
+144 green, 21 skips, none red. The 5060 Ti was kept out of the run (`CUDA_VISIBLE_DEVICES=0`) - its live serve
+holds 15.7/16.3 GiB, and a visible busy peer turns the multi-card units into OOMs. The skips are the designed
+ones: `peer_reassign_test`, `window_gemm_two_gpu` and `peer_share_parity` have no second card here;
+`gdn_head_split_parity` wants thread-block clusters; the fused hc read and the fused mid chain refuse sm_89 (open
+items 2 and 5); `generate_prompt_test` found no model pack; and the card-feature units stand down - `fp8_gemm_test`,
+`e4m3_producers_test`, `bf16_chunk_test`, `moe_mxfp8_test`, `q8_gemm_test`, `fp4_dense_tma_test`, `moe_fp4_tma_test`,
+`prefill_fp4_test`, `dec_moe_parity_nvfp4` and `_a3b`.
+
+The first pass (`gates_gpu_full_2026-12-08.log`) had two reds, and both were the tests asking the card for a path
+the build never compiles - each reproduced on `--rerun-failed`, so no flake:
+- `moe_fp4_tma_test` failed its own `tma_fits` check: `moe_fp4.cu` answers `tma_fits` with `return false` below
+  sm_120, so an sm_89 target has no NVFP4 expert TMA route at any width. It skips with 77 on that target now,
+  the rule `fp4_dense_tma_test` carries (`426a64748`).
+- `i8_gemm_epilogue_test` exited 1 with no FAIL, no FAILED and no verdict: the sm_89 pass over that file gated the
+  epilogue loops, the stress lengths and the bench, but not `cpu_parity_all`, whose read shapes at 16739 tokens
+  reach `i8_gemm.cu`'s refusal - a `std::exit(1)` inside the launch. Its seven read shapes now take the CPU parity
+  on the GEMV route (T 8, FP32 and BF16, 0 differ), and the ring's tile routes - persistent, tiny, small, mid,
+  the K split, stream-K - stay Blackwell's until open item 1 replaces the ring (`83f23ade0`).
+
+Both green after the gates, the i8 unit in 6.3 s over 53 checks. One-card coverage is still thin where it is thin
+by nature: `ds41_peer_parity`, `host_registration_test` and `cvec_parity` pass in vacuo without a peer, and the
+`dec_moe` peer sections rest on the two-card run above alone.
