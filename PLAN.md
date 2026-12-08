@@ -562,5 +562,6 @@ user rules otherwise. An upstream-watch scheduled task re-checks and adapts ever
 
 **Landed 2026-12-08:** `main` fast-forwards to the branch tip `1dc29cb7b` — main held nothing the branch lacked,
 so no rebase was needed and every commit keeps its title. Pre-merge `main` tagged `pre-merge-main-2026-12-08`
-(`d908680b9`). Not pushed. Upstream moved on again in the meantime: `25a08270b..5b79371eb`, 32 commits, mostly
+(`d908680b9`). Pushed to the fork as a fast-forward, `origin/main` `d908680b9..1606bb2a8`. Upstream moved on
+again in the meantime: `25a08270b..5b79371eb`, 32 commits, mostly
 serve disk-tier parking and the ScriptGuard line, plus the interleaved text/image prefill chunks.
