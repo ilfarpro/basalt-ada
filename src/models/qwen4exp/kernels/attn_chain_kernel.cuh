@@ -83,7 +83,11 @@ __device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0,
 #define mwait(b, p) mkb_mwait(smem_u32(b), p, __LINE__)
 // thread / block index read opaquely: values derived from them are recomputed per phase instead of being hoisted
 // out of the layer loop (and spilled: a local-memory reload after an acquire is an L2 round trip)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void pfence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+#else
+__device__ __forceinline__ void pfence() {}
+#endif
 __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     if (ldacq(c) < target) {
         const unsigned long long t0_ = mkb_now();
@@ -91,6 +95,7 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
             if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) return;
     }
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
     spin_ge(ctr, target);
     asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -106,6 +111,9 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
 }
+#else
+__device__ __forceinline__ void pf_l2(const void*, size_t) {}
+#endif
 
 enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OX = 8, PB_OW = 9 };   // bits of the parity register
 #define MW(bar, bit) do { mwait(bar, (PH >> (bit)) & 1u); PH ^= 1u << (bit); } while (0)
@@ -128,6 +136,7 @@ constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) 
                             make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ox <= OFF_PERM;
 
 extern __shared__ __align__(128) char sm_dyn[];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // weight copies: L2 evict-first policy (read once per layer; keeps the kernel's code and the activations in L2)
 __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
 #ifdef MK_NOEF
@@ -139,7 +148,8 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
 // pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)
