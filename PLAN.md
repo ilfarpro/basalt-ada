@@ -601,3 +601,12 @@ the build never compiles - each reproduced on `--rerun-failed`, so no flake:
 Both green after the gates, the i8 unit in 6.3 s over 53 checks. One-card coverage is still thin where it is thin
 by nature: `ds41_peer_parity`, `host_registration_test` and `cvec_parity` pass in vacuo without a peer, and the
 `dec_moe` peer sections rest on the two-card run above alone.
+
+**The peer set with the 5060 Ti as the peer card, 2026-12-08** (`gates_peer_2026-12-08.log`, 54 s, run by the user):
+6 of 7 green, and the times say the peer sections really ran rather than passing in vacuo - `peer_reassign_test`
+0.08 s skip → 0.48 s, `host_registration_test` 0.18 → 0.35 s, `cvec_parity` 0.23 → 0.37 s, `expert_tier_test`
+0.93 → 1.14 s, `ds41_peer_parity` 0.09 s of "one card, nothing to compare" → 14.56 s, `peer_share_parity` 0.09 s
+skip → 36.90 s. `window_gemm_two_gpu` stays skipped on this box by its own rule, not for want of a second card: it
+replays the main card's kernels on CUDA1, the split of one capability, and CUDA1 is sm_120 against an sm_89 build
+([window_gemm_two_gpu.cpp:147](tests/kernels/window_gemm_two_gpu.cpp#L147)). It wants two Ada cards, so with a
+4080 SUPER and a 5060 Ti it cannot run and stays uncovered here.
