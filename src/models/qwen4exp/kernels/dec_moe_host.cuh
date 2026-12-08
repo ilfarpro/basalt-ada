@@ -406,7 +406,10 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         check("dec_moe_vram");
         return;
     }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
+    // the TMA path is built on sm_90+ only: this is host code, where `__CUDA_ARCH__` never exists, so the build's
+    // own target (BASALT_CUDA_CC) decides; below it the refusal below is what a kind 1 gets, not a kernel whose
+    // device function was never registered and whose occupancy then fails with the pair's formats in the message
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     if (kind == 1) {
         if (L.gu_row * kTmaGuRows > (size_t) kTmaStage || L.d_row * kTmaDownRows > (size_t) kTmaStage ||
             (L.gu_row * kTmaGuRows) % 16 != 0 || (L.d_row * kTmaDownRows) % 16 != 0 || L.down_off % 16 != 0 ||
