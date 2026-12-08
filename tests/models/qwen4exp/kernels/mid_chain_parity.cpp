@@ -583,6 +583,16 @@ int main(int argc, char** argv) {
     if (hold_ms >= 0) {
         const Layer w = make_layer(14, 14, 14, false);
         const int T = 2;
+        // the chain's CTAs hand off to each other, so the launch ends only while enough of them are resident at once.
+        // Where the chain takes the output projection every CTA waits for the recurrence's releases, so the least it can
+        // wait on is the whole grid and holding one SM starves it. Where it stops after the recurrence — a shape
+        // dense_tc does not take one-to-one, as Ada's out projection — the CTAs that draw no rec head leave after the
+        // pair, and the least is the rec CTAs: the rest is slack the holder has to take too, or the deferred CTA just
+        // runs on the SM a finished CTA left and the chain never waits. (The holder's block takes 64 KB of shared
+        // memory, over half of an Ada SM's, so one of its blocks does pin one SM here.)
+        const int hold_grid = std::min(sms, K::kMidStampCtas);
+        const int hold_need = mid_args(w, T, true).out ? hold_grid : (hold_grid < HV ? hold_grid : HV);
+        const int hold_k = sms - hold_need + 1;
         auto differing = [](const std::vector<std::vector<uint8_t>>& a, const std::vector<std::vector<uint8_t>>& b2) {
             size_t d = 0;
             for (size_t k = 0; k < a.size(); ++k) for (size_t j = 0; j < a[k].size(); ++j) d += a[k][j] != b2[k][j];
@@ -600,11 +610,11 @@ int main(int argc, char** argv) {
         *(volatile int*) h_go = 0;
         *(volatile int*) h_started = 0;
         reset();
-        K::hc_test_hold_sms(1, d_go, d_started, sb);
+        K::hc_test_hold_sms(hold_k, d_go, d_started, sb);
         auto t0 = std::chrono::steady_clock::now();
         auto ms_since = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-        while (*(volatile int*) h_started < 1 && ms_since() < 2000) {}
-        if (*(volatile int*) h_started < 1) { std::printf("mid_chain_parity: the SM holder never started\n"); *(volatile int*) h_go = 1; return 1; }
+        while (*(volatile int*) h_started < hold_k && ms_since() < 2000) {}
+        if (*(volatile int*) h_started < hold_k) { std::printf("mid_chain_parity: the SM holders never started\n"); *(volatile int*) h_go = 1; return 1; }
         t0 = std::chrono::steady_clock::now();
         run(w, T, true, true, s);
         bool early = false;
@@ -616,8 +626,8 @@ int main(int argc, char** argv) {
         CK(cudaStreamSynchronize(sb));
         const unsigned long long code = K::wait_abort_code();
         const bool expect_abort = (unsigned long long) hold_ms * 1000000ull > (unsigned long long) MKB_NS;
-        std::printf("hold 1 of %d SMs for %d ms (wait bound %.0f ms): k_mid %s, ended %.1f ms after its launch (%s), abort word %s\n",
-                    sms, hold_ms, MKB_NS / 1e6, early ? "ended with the SM held" : "stuck until the release", ended,
+        std::printf("hold %d of %d SMs (%d resident CTAs is the least the chain can wait on) for %d ms (wait bound %.0f ms): k_mid %s, ended %.1f ms after its launch (%s), abort word %s\n",
+                    hold_k, sms, hold_need, hold_ms, MKB_NS / 1e6, early ? "ended with the SMs held" : "stuck until the release", ended,
                     cudaGetErrorString(e), code != 0 ? K::wait_abort_text(code).c_str() : "clear");
         // past the bound the resident CTAs give up and leave, and the last one runs on an SM they free
         bad += early && (!expect_abort || ended * 1e6 < (double) MKB_NS) ? 1 : 0;
