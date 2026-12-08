@@ -111,6 +111,10 @@ int cache_size(Context& context) {
         const int win_t = std::max(o.spec, o.serve ? 2 : 0);
         int64_t late_b = (o.serve || o.spec >= 2)
                              ? ((kWindowMib + (win_t > 2 ? (int64_t) (win_t - 2) * 5 : 0)) << 20) : 0;
+        // the first slot's solo window graphs are captured at the start too (QfnEngine::warm_solo_graphs).  A cache with
+        // the elastic KV's tail gives them room then (QfnEngine::graph_room); any other cannot shrink, so it is sized to
+        // leave their room
+        if (o.serve && slot0_is_solo && kv_floor <= 0) late_b += (int64_t) serve::kSoloGraphBytes;
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
         // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
         constexpr int64_t kWindowRowMib = 6;
