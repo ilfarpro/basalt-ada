@@ -544,3 +544,18 @@ Two new sm_89 gates (`f356efc69`, both refuse-77 in the test plus ctest SKIP, th
 - `mid_chain_parity --a3b-parity`: the fused mid chain read refuses sm_89 at runtime (its note: 80 SMs where 16
   are wanted, 101376 B optin smem); when no grid took the shape, the test exits 77. The Ada fused mid chain is
   open item 5.
+
+## Upstream sync 2026-12-08 - 100 commits merged on a branch, tested
+
+`upstream/main` `82946e650..380e45736` (100 commits: serve telemetry/sleep, convert `--exl3`/`--sections-from`
+fixes, drafter DFlash2 device tables, #1767/#1248/#1750/#1725) merged into new branch
+`merge-upstream-2026-12-08` (from `sync-upstream-2026-12-07` @ `b3dfa7799`) as `84d91a4a2`; the fork's
+`elastic_floor_mib()` reserve plugged into every upstream VRAM-room site (serve kv.cpp, qfn_slots, qfn_solo).
+Ada fallout, new commits: `b37e7ff2c` gates `fp8_a8_gemm_test` out of the sm_89 build (the test instantiates
+the TMA kernel directly - nothing Ada-shaped to check), `b5d0a14d9` gives `i8_gemm_epilogue_test` the Ada
+route (arch-guarded lens to kGemvMaxT, bench refused below sm_90). Full rebuild clean; targeted gates green
+(14-test batch, 5 drafter names, #217, #221, #231, kv/cache/slots batch of 8); converter pytest 393 passed;
+serve pytest 1924 passed, 18 skipped, 11 failed - all 11 are the same Startup/Cli names on clean upstream too:
+they need port 8080 and this box's live serve owns it, an environment clash, not a regression. Nothing pushed.
+`sync-upstream-2026-12-07` stays the pre-merge safety net; plan work continues on the merge branch unless the
+user rules otherwise. An upstream-watch scheduled task re-checks and adapts every 30 min.
