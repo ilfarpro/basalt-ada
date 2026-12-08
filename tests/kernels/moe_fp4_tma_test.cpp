@@ -13,9 +13,12 @@
 //   - a token's H and output rows are the same bits under a second routing that moves its rows to other blocks,
 //     neighbours and batches.
 // The read's routing (16739 tokens, top 8, uneven expert load) is checked on sampled rows.  `hash` lines give an FNV-1a
-// hash of each case's H and output for comparing builds.  --bench: that routing timed, us a layer.  Exit 77 without a GPU.
+// hash of each case's H and output for comparing builds.  --bench: that routing timed, us a layer.  Exit 77 without a GPU,
+// and on a target that does not build the NVFP4 expert TMA kernels: moe_fp4.cu keeps the block-scaled MMA path for the
+// Blackwell card, so an sm_89 build has no fp4::run_batch to check.
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -576,6 +579,10 @@ void print_hash(const char* name, const Run& r) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (basalt::core::kCudaCC < 120) {   // moe_fp4.cu: the block-scaled MMA path is Blackwell's
+        std::printf("moe_fp4_tma_test: the NVFP4 expert TMA path is not built for an sm_%d target\n", basalt::core::kCudaCC);
+        return 77;
+    }
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     if (!fp4::tma_fits(N, FF)) {
         std::printf("FAIL: %d / %d do not take the TMA kernels\n", N, FF);
