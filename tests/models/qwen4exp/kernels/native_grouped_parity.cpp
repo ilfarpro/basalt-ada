@@ -793,6 +793,8 @@ int main(int argc, char** argv) {
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
             for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
             for (int T : {1, 3, 8, 12}) glue_bench(s, rng, 40, 40, 512, T, glue_pool, 20, false, -1, 2048);
+            for (int dt : {7, 8})
+                for (int T : {1, 3, 8}) glue_bench(s, rng, 12, dt, 640, T, glue_pool, 20);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
         return g_fail ? 1 : 0;
