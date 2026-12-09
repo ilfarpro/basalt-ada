@@ -426,3 +426,14 @@ Replaced the `BASALT_CUDA_CC < 90` refusal in `src/prefill/i8_gemm.cu` with a co
 | `z IQ3_S` (`2560×6144`, 6.8 MB) | 16 / 32 / 64 / 128 / 224 | 51.0 / 104.1 / 211.9 / 446.3 / 782.9 | 30.5 / 55.7 / 105.1 / 204.3 / 353.0 | **17.1 (395) / 29.9 (226) / 51.7 (131) / 85.9 (79) / 141.4 (48)** | **1.8–2.5× / 3.0–5.5×** |
 | `out I8ROW` (`4096×2048`, 8.4 MB) | 16 / 32 / 64 / 128 / 224 | 17.8 / 19.0 / 22.0 / 27.4 / 40.1 | 25.9 / 41.8 / 18.6 / 35.9 / 51.6 (prev) | **15.8 (532) / 15.8 (532) / 18.7 (449) / 28.0 (300) / 39.9 (210)** | **1.0–2.6× vs prev / 1.0–1.2× vs `native`** |
 | `q I8ROW` (`2048×8192`, 16.8 MB) | 16 / 32 / 64 / 128 / 224 | 38.3 / 29.2 / 30.6 / 46.4 / 86.8 | 46.8 / 85.4 / 163.0 / 320.3 / 554.3 | **26.4 (637) / 26.5 (634) / 26.9 (625) / 44.0 (382) / 78.3 (215)** | **1.8–7.1× vs 8-col / 1.05–1.45× vs `native`** |
+
+### End-to-end ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-09, RTX 4080 SUPER 320 W, RAM 79.7 GB/s)
+
+Baseline **A** = `08869f32d` (before `i8_gemm` + `dense_tc_wide`), Candidate **B** = `d03e06987`. Hardware pre-check (`basalt-bench --hardware`): Intel Core i7-14700KF (20 cores), **RAM read 79.7 GB/s** (vs 56.8 GB/s on the 2026-11-26 DDR5-4000 rows), RTX 4080 SUPER PCIe 4.0 x16 H2D 20.5 GB/s.
+
+- **Single-slot `basalt-bench` (`-p 16384 -t conv,struct,prose --seed 7 --gpu 0 -- --kv int8 --expert-cache 2900`; 3130 VRAM slots / 0 SSD spill; cold process per arm):**
+  - `pp16384`: A `4277.0 / 4265.0` (mean `4271.0 tok/s`, `3904.5 ms`) vs B `4275.9 / 4271.5` (mean `4273.7 tok/s`, `3902.0 ms`, **+0.06%**). Note: `UD-Q4_K_XL` (and all other Qwen3.8 packs currently on this box) has no `dense_i8` section, so `i8_gemm` is not called.
+  - `tg conv / struct / prose`: A `73.22 / 115.11 / 74.90` vs B `72.98 / 114.48 / 75.13 tok/s` (`ms/w`: `28.69 / 67.68 / 29.51` → `28.78 / 68.05 / 29.42`, −0.34% / −0.55% / +0.30%; 100% bitwise identical tokens/drafts across all 4 arms). Single-slot `spec=8` stays `T <= 8`, so `dense_tc_wide` is not called.
+- **8-slot continuous batching ABBA (`--serve --max-running 8 --prompt-cache 0 --kv int8 --gpu 0 --max-context 4096 --expert-cache 1800`; 2299 VRAM slots / 91% RAM / 0 SSD spill; batch windows up to `T = 25`; 2048 generated tokens per workload):**
+  - **8-slot mixed (`conv/struct/prose`):** A1 `71.81` / B1 `72.79` / B2 `72.88` / A2 `72.00` → mean `71.91 → 72.83 tok/s` (**+1.29%**, `28.48 → 28.12 s`; `A1==B1==B2` bitwise identical, `A2` had 1 host-RAM/swap divergence).
+  - **8-slot `struct`:** A1 `92.75` / B1 `94.61` / B2 `94.47` / A2 `91.59` → mean `92.17 → 94.54 tok/s` (**+2.57%**, `22.22 → 21.66 s`; `A1==B1==B2==A2` 100% bitwise identical). Captured batch CUDA graphs also shrank by ~2 MiB (`16 → 14 MiB` at 16 rows, `14 → 12 MiB` at 24–25 rows).
