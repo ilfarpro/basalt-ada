@@ -668,6 +668,6 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   access from moving across it. `hc_fused.cu` was the one site where the reader was not even `volatile`, and it
   broke. Recommended follow-up, not yet landed: add the `"memory"` clobber to those ~10 one-line helpers (a
   semantics-preserving constraint that costs scheduling freedom, so it needs the six affected suites plus their
-  benches, and it belongs in its own commit, not in this one).
+  benches, and it belongs in its own commit, not in this one). Owner decision 2026-12-09: record only, do not land.
 - Still pending: the end-to-end decode A/B against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose
   41.85 tok/s).
