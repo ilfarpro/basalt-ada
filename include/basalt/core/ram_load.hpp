@@ -10,6 +10,7 @@
 
 namespace basalt::platform {
 struct HostMemory;
+struct ThpAdvice;
 }
 
 namespace basalt::core {
@@ -48,8 +49,9 @@ public:
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma); when non-null, `thp` receives the OS advice
+    /// outcome for ordinary huge-page allocations.
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, platform::ThpAdvice* thp = nullptr);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -172,7 +174,14 @@ inline uint64_t pinned_cache_keep(uint64_t keep, uint64_t unpinnable) {
 
 /// Memory a pin takes whole large pages of: aligned to and padded to 2 MiB.
 uint64_t ram_padded(uint64_t bytes);
-uint8_t* alloc_ram(uint64_t bytes, bool huge = true);
+uint8_t* alloc_ram(uint64_t bytes, bool huge = true, platform::ThpAdvice* thp = nullptr);
+
+/// Human-readable warning when a transparent-huge-page request for RAM experts was withheld or clipped by the OS
+/// policy (`enabled=never`, stalling `defrag=madvise`/`always`/`defer+madvise`, or `madvise` failure); empty string
+/// when all requested bytes received MADV_HUGEPAGE (or on platforms without THP).
+std::string thp_advice_warning(uint64_t bytes, const platform::ThpAdvice& a);
+/// Logs `thp_advice_warning(bytes, a)` via `basalt::log::warn` when non-empty.
+void warn_thp_shortfall(uint64_t bytes, const platform::ThpAdvice& a, const char* log_tag = "basalt");
 
 /// Whether `bytes` of memory filled before its pin would take pages from the CMA pageblocks: the kernel serves movable
 /// faults from them once their free pages outnumber the free pages outside them.  The pin moves every such page out,

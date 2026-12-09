@@ -315,10 +315,14 @@ uint64_t ram_padded(uint64_t bytes) {
     return (bytes + kHuge - 1) / kHuge * kHuge;
 }
 
-uint8_t* alloc_ram(uint64_t bytes, bool huge) {
+uint8_t* alloc_ram(uint64_t bytes, bool huge, platform::ThpAdvice* thp) {
+    if (thp != nullptr) *thp = {};
     const uint64_t padded = ram_padded(bytes);
     auto* p = (uint8_t*) platform::alloc_aligned((size_t) padded, 2ull << 20);
-    if (p != nullptr) (huge ? platform::advise_hugepages : platform::advise_no_hugepages)(p, padded);
+    if (p != nullptr) {
+        if (huge) platform::advise_hugepages(p, padded, thp);
+        else platform::advise_no_hugepages(p, padded);
+    }
     return p;
 }
 
@@ -382,6 +386,31 @@ bool pin_huge_pages_ok(uint64_t bytes, const char* log_tag) {
     return false;
 }
 
+std::string thp_advice_warning(uint64_t bytes, const platform::ThpAdvice& a) {
+    if (a.requested == 0 || a.granted >= a.requested) return {};
+    const std::string fill = fmt_mem_size(bytes > 0 ? bytes : a.requested);
+    const std::string req = fmt_mem_size(a.requested);
+    const std::string got = fmt_mem_size(a.granted);
+    if (a.enabled == "never")
+        return "RAM experts (" + fill +
+               ") cannot use 2 MiB huge pages: /sys/kernel/mm/transparent_hugepage/enabled is \"never\" (set "
+               "enabled=madvise and defrag=defer to enable huge pages)";
+    if (a.stalls) {
+        const std::string ready = fmt_mem_size(a.ready_huge);
+        const std::string detail = a.granted == 0 ? ("got no 2 MiB huge pages (0 of " + req + ")")
+                                                  : ("got 2 MiB huge pages for only " + got + " of " + req);
+        return "RAM experts (" + fill + ") " + detail + ": /sys/kernel/mm/transparent_hugepage/defrag is \"" +
+               a.defrag + "\" with " + ready +
+               " ready (set defrag=defer to allow huge pages without compaction stalls)";
+    }
+    return "RAM experts (" + fill + "): MADV_HUGEPAGE was not applied (" + got + " of " + req + " granted)";
+}
+
+void warn_thp_shortfall(uint64_t bytes, const platform::ThpAdvice& a, const char* log_tag) {
+    const std::string msg = thp_advice_warning(bytes, a);
+    if (!msg.empty()) basalt::log::warn(log_tag ? log_tag : "basalt", "%s", msg.c_str());
+}
+
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -396,7 +425,8 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, platform::ThpAdvice* thp) {
+    if (thp != nullptr) *thp = {};
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -412,7 +442,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
         allocation_pinned_ = data_ != nullptr;
     }
     if (!data_) {
-        data_ = alloc_ram(bytes, huge);
+        data_ = alloc_ram(bytes, huge, thp);
         if (data_) capacity_ = ram_padded(bytes);
     }
     if (!data_) return false;

@@ -691,16 +691,30 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = core::pin_huge_pages_ok(ram_total);   // (see pin_reaches_cma)
+    platform::ThpAdvice thp_sum;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        platform::ThpAdvice layer_thp;
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, huge ? &layer_thp : nullptr)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
+        if (huge && layer_thp.requested > 0) {
+            thp_sum.requested += layer_thp.requested;
+            thp_sum.granted += layer_thp.granted;
+            if (layer_thp.ready_huge > thp_sum.ready_huge) thp_sum.ready_huge = layer_thp.ready_huge;
+            if (thp_sum.enabled.empty()) {
+                thp_sum.enabled = layer_thp.enabled;
+                thp_sum.defrag = layer_thp.defrag;
+                thp_sum.stalls = layer_thp.stalls;
+            }
+            thp_sum.madvise_ok = thp_sum.madvise_ok || layer_thp.madvise_ok;
+        }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
     }
+    if (huge) core::warn_thp_shortfall(ram_total, thp_sum);
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);

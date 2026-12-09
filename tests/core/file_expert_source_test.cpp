@@ -566,6 +566,32 @@ void test_host_memory() {
         require(w_cma.find("CMA reservation") != std::string::npos && w_cma.find("cma=") != std::string::npos &&
                     w_cma.find("kho=off") == std::string::npos,
                 "explicit CMA warning");
+        // THP shortfall / withheld warning messages
+        basalt::platform::ThpAdvice ok{72 * GiB, 72 * GiB, 0, "madvise", "defer", false, true};
+        require(basalt::core::thp_advice_warning(72 * GiB, ok).empty() &&
+                    basalt::core::thp_advice_warning(72 * GiB, basalt::platform::ThpAdvice{}).empty(),
+                "no THP warning when fully granted or unrequested");
+        basalt::platform::ThpAdvice disabled{72 * GiB, 0, 0, "never", "madvise", true, false};
+        const std::string w_never = basalt::core::thp_advice_warning(72 * GiB, disabled);
+        require(w_never.find("enabled is \"never\"") != std::string::npos &&
+                    w_never.find("defrag=defer") != std::string::npos,
+                "THP enabled=never warning");
+        basalt::platform::ThpAdvice stalled_zero{72 * GiB, 0, 512ull << 20, "madvise", "madvise", true, false};
+        const std::string w_zero = basalt::core::thp_advice_warning(72 * GiB, stalled_zero);
+        require(w_zero.find("got no 2 MiB huge pages") != std::string::npos &&
+                    w_zero.find("defrag is \"madvise\"") != std::string::npos &&
+                    w_zero.find("512 MiB ready") != std::string::npos &&
+                    w_zero.find("defrag=defer") != std::string::npos,
+                "THP defrag=madvise zero-grant warning");
+        basalt::platform::ThpAdvice stalled_part{72 * GiB, 10 * GiB, 14 * GiB, "madvise", "madvise", true, true};
+        const std::string w_part = basalt::core::thp_advice_warning(72 * GiB, stalled_part);
+        require(w_part.find("for only 10.00 GiB of 72.00 GiB") != std::string::npos &&
+                    w_part.find("defrag is \"madvise\"") != std::string::npos,
+                "THP defrag=madvise partial-grant warning");
+        basalt::platform::ThpAdvice failed{72 * GiB, 0, 0, "madvise", "defer", false, false};
+        require(basalt::core::thp_advice_warning(72 * GiB, failed).find("MADV_HUGEPAGE was not applied") !=
+                    std::string::npos,
+                "THP madvise failure warning");
     }
     put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
     // no MemAvailable: the RAM cannot be determined

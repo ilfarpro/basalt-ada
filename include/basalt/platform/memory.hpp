@@ -35,14 +35,25 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 /// The matching release for `alloc_aligned`. A null is fine.
 void free_aligned(void* p);
 
+/// Outcome of a Linux `advise_hugepages` call (all zero on Windows).
+struct ThpAdvice {
+    uint64_t requested = 0;   // huge-page-aligned bytes requested
+    uint64_t granted = 0;     // bytes that received MADV_HUGEPAGE
+    uint64_t ready_huge = 0;  // buddyinfo ready huge bytes observed under stalling defrag
+    std::string enabled;      // transparent_hugepage/enabled mode (e.g. "madvise", "never")
+    std::string defrag;       // transparent_hugepage/defrag mode (e.g. "madvise", "defer")
+    bool stalls = false;      // true when defrag mode can stall on synchronous compaction
+    bool madvise_ok = false;  // true when MADV_HUGEPAGE succeeded for `granted`
+};
+
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
 /// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux,
 /// under a stalling defrag policy (`madvise`, `defer+madvise`, `always`), the hint is budgeted to the kernel's ready
 /// contiguous 2 MiB pages (outside CMA, within cgroup non-reclaim headroom, minus a watermark margin and prior
 /// unfaulted grants) so faults stay on the fast path instead of triggering synchronous reclaim and compaction. When
 /// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
-/// stall either.
-void advise_hugepages(void* p, uint64_t bytes);
+/// stall either. When `report` is non-null, it receives the grant outcome and observed THP policy.
+void advise_hugepages(void* p, uint64_t bytes, ThpAdvice* report = nullptr);
 /// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);

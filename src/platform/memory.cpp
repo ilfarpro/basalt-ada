@@ -1107,19 +1107,15 @@ uint64_t read_buddyinfo_ready_huge(uint64_t page_size, uint64_t huge_size) {
     return thp_ready_huge_bytes(ss.str(), page_size, huge_size);
 }
 
-struct ThpAdviceResult {
-    uint64_t requested = 0;   // huge-page-aligned request
-    uint64_t granted = 0;     // bytes that received MADV_HUGEPAGE (0 when refused or unbudgeted)
-    uint64_t ready_huge = 0;  // buddyinfo ready huge bytes observed under stalling defrag
-    bool madvise_ok = false;
-};
-
 std::mutex g_thp_budget_mu;
 ThpBudgetTracker g_thp_budget;
 
-ThpAdviceResult apply_thp_advice(void* p, uint64_t bytes) {
-    ThpAdviceResult r;
+ThpAdvice apply_thp_advice(void* p, uint64_t bytes) {
+    ThpAdvice r;
     const ThpPolicy& thp = thp_policy();
+    r.enabled = thp.enabled;
+    r.defrag = thp.defrag;
+    r.stalls = thp.stalls;
     const uint64_t huge = thp.huge_size;
     if (p == nullptr || bytes < huge) return r;
     r.requested = bytes & ~(huge - 1);
@@ -1231,14 +1227,16 @@ Collapse collapse_hugepages(void* p, uint64_t bytes) {
 #endif
 }
 
-void advise_hugepages(void* p, uint64_t bytes) {
+void advise_hugepages(void* p, uint64_t bytes, ThpAdvice* report) {
+    if (report != nullptr) *report = {};
     constexpr uint64_t kHugePage = 2ull << 20;
     if (p == nullptr || bytes < kHugePage) return;
 #if defined(_WIN32)
     (void) p;
     (void) bytes;
 #else
-    (void) apply_thp_advice(p, bytes);
+    const ThpAdvice r = apply_thp_advice(p, bytes);
+    if (report != nullptr) *report = r;
 #endif
 }
 
@@ -1651,7 +1649,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             note.resize(note.size() - four_k.size());
     };
     const ThpPolicy& thp = thp_policy();
-    const ThpAdviceResult rep = apply_thp_advice(p, map_bytes);
+    const ThpAdvice rep = apply_thp_advice(p, map_bytes);
     if (rep.madvise_ok && rep.granted >= rep.requested) {
         drop_four_k();
         note += "; transparent huge pages requested (MADV_HUGEPAGE)";

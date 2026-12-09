@@ -809,7 +809,9 @@ bool FileExpertSource::plan_cache_complement(
         if (pin) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
             const bool huge = pin_huge_pages_ok(bytes);
-            if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
+            basalt::platform::ThpAdvice thp;
+            if (allocation.allocate(bytes, true, huge, huge ? &thp : nullptr)) arena = allocation.data();
+            if (arena != nullptr && huge) warn_thp_shortfall(bytes, thp);
             if (arena != nullptr) {
                 register_arena = true;
             } else {
