@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -338,6 +339,47 @@ bool pin_reaches_cma(uint64_t bytes) {
     platform::HostMemory m;
     (void) platform::host_available_memory(m);   // a malformed cgroup file still leaves the meminfo figures
     return pin_reaches_cma(bytes, m);
+}
+
+namespace {
+std::string fmt_mem_size(uint64_t bytes) {
+    char buf[48];
+    if (bytes >= (1ull << 30))
+        std::snprintf(buf, sizeof buf, "%.2f GiB", (double) bytes / 1073741824.0);
+    else
+        std::snprintf(buf, sizeof buf, "%.0f MiB", (double) bytes / 1048576.0);
+    return buf;
+}
+}  // namespace
+
+std::string pin_cma_warning(uint64_t bytes, const platform::HostMemory& m, uint64_t zone_cma_bytes) {
+    if (!pin_reaches_cma(bytes, m)) return {};
+    const std::string fill = fmt_mem_size(bytes);
+    const std::string cfree = fmt_mem_size(m.cma_free);
+    if (m.cma_total == 0) {
+        if (zone_cma_bytes > m.cma_free)
+            return "RAM experts (" + fill + ") fall back to 4 KB pages instead of 2 MiB huge pages: kernel reports " +
+                   fmt_mem_size(zone_cma_bytes) + " of MIGRATE_CMA pageblocks (" + cfree +
+                   " free) with CmaTotal=0 (likely Kexec HandOver; add kho=off to the kernel command line to restore "
+                   "huge pages and pinnable RAM)";
+        return "RAM experts (" + fill + ") fall back to 4 KB pages instead of 2 MiB huge pages: kernel reports " +
+               cfree +
+               " CmaFree with CmaTotal=0 (likely Kexec HandOver; add kho=off to the kernel command line to restore "
+               "huge pages and pinnable RAM)";
+    }
+    return "RAM experts (" + fill + ") fall back to 4 KB pages instead of 2 MiB huge pages: CMA reservation (" +
+           fmt_mem_size(m.cma_total) + ", " + cfree +
+           " free) overlaps the pinned fill (reduce or disable cma= on the kernel command line to restore huge pages)";
+}
+
+bool pin_huge_pages_ok(uint64_t bytes, const char* log_tag) {
+    platform::HostMemory m;
+    (void) platform::host_available_memory(m);   // a malformed cgroup file still leaves the meminfo figures
+    if (!pin_reaches_cma(bytes, m)) return true;
+    const uint64_t zone_cma = m.cma_total == 0 ? platform::host_zoneinfo_cma_bytes() : 0;
+    const std::string msg = pin_cma_warning(bytes, m, zone_cma);
+    if (!msg.empty()) basalt::log::warn(log_tag ? log_tag : "basalt", "%s", msg.c_str());
+    return false;
 }
 
 RamAllocation::~RamAllocation() { reset(); }

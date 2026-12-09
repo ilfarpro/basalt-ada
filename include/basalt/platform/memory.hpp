@@ -87,6 +87,13 @@ bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag)
 /// Returns 0 on malformed text or invalid `page_size` / `huge_size`.
 uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size = 2ull << 20);
 
+/// Total MIGRATE_CMA bytes summed across every zone's `cma <pages>` line in `/proc/zoneinfo` given base `page_size`.
+/// Captures hidden MIGRATE_CMA pageblocks (such as Linux Kexec HandOver scratch areas) that are not counted in
+/// `/proc/meminfo` `CmaTotal`. Returns 0 on absent/malformed text or invalid `page_size`.
+uint64_t zoneinfo_cma_bytes(std::string_view zoneinfo, uint64_t page_size);
+/// The live host's `/proc/zoneinfo` MIGRATE_CMA total in bytes (0 on non-Linux or when unreadable/absent).
+uint64_t host_zoneinfo_cma_bytes();
+
 /// Inputs for deciding how many bytes of a huge-page request can safely take MADV_HUGEPAGE without triggering
 /// synchronous reclaim or compaction under a stalling defrag policy.
 struct ThpBudgetInput {

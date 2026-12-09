@@ -540,6 +540,33 @@ void test_host_memory() {
                 !basalt::core::pin_reaches_cma(99 * GiB, small_cma) &&
                 !basalt::core::pin_reaches_cma(99 * GiB, HostMemory{100 * GiB, ~0ull, 100 * GiB}),
             "pin_reaches_cma");
+    // /proc/zoneinfo MIGRATE_CMA parser and CMA/KHO warning messages
+    {
+        const std::string zi =
+            "Node 0, zone      DMA\n        cma      0\n      nr_free_cma  0\n"
+            "Node 0, zone    DMA32\n        cma      123904\n      nr_free_cma  123819\n"
+            "Node 0, zone   Normal\n        cma      1782784\n      nr_free_cma  43383\n"
+            "Node 0, zone  Movable\n        cma      bad\n";
+        require(basalt::platform::zoneinfo_cma_bytes(zi, 4096) == (123904ull + 1782784ull) * 4096ull &&
+                    basalt::platform::zoneinfo_cma_bytes(zi, 0) == 0 &&
+                    basalt::platform::zoneinfo_cma_bytes("", 4096) == 0,
+                "zoneinfo_cma_bytes");
+        require(basalt::core::pin_cma_warning(60 * GiB, cma).empty(), "no warning when CMA is not reached");
+        const std::string w_kho_z =
+            basalt::core::pin_cma_warning(72 * GiB, HostMemory{94 * GiB, ~0ull, 93 * GiB, 70 * GiB, 646ull << 20, 0},
+                                          (123904ull + 1782784ull) * 4096ull);
+        require(w_kho_z.find("MIGRATE_CMA") != std::string::npos && w_kho_z.find("CmaTotal=0") != std::string::npos &&
+                    w_kho_z.find("kho=off") != std::string::npos && w_kho_z.find("7.27 GiB") != std::string::npos,
+                "KHO warning with zoneinfo total");
+        const std::string w_kho =
+            basalt::core::pin_cma_warning(80 * GiB, cma, 0);
+        require(w_kho.find("CmaFree with CmaTotal=0") != std::string::npos && w_kho.find("kho=off") != std::string::npos,
+                "KHO warning without zoneinfo total");
+        const std::string w_cma = basalt::core::pin_cma_warning(70 * GiB, room_only, 0);
+        require(w_cma.find("CMA reservation") != std::string::npos && w_cma.find("cma=") != std::string::npos &&
+                    w_cma.find("kho=off") == std::string::npos,
+                "explicit CMA warning");
+    }
     put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
     // no MemAvailable: the RAM cannot be determined
     put("meminfo-old", "MemTotal: 134217728 kB\nMemFree: 1024 kB\n");

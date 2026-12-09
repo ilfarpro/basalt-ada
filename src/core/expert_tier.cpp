@@ -690,7 +690,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
         ram_total += core::ram_padded(span);
     }
-    const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    const bool huge = core::pin_huge_pages_ok(ram_total);   // (see pin_reaches_cma)
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;

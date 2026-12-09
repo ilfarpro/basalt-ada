@@ -1178,6 +1178,39 @@ bool hugepage_hint_withheld() {
 #endif
 }
 
+uint64_t zoneinfo_cma_bytes(std::string_view zoneinfo, uint64_t page_size) {
+    if (page_size == 0 || (page_size & (page_size - 1)) != 0) return 0;
+    uint64_t pages = 0;
+    size_t pos = 0;
+    while (pos < zoneinfo.size()) {
+        const size_t nl = zoneinfo.find('\n', pos);
+        const std::string_view line = nl == std::string_view::npos ? zoneinfo.substr(pos) : zoneinfo.substr(pos, nl - pos);
+        pos = nl == std::string_view::npos ? zoneinfo.size() : nl + 1;
+        std::istringstream iss{std::string(line)};
+        std::string key;
+        uint64_t val = 0;
+        std::string extra;
+        if ((iss >> key >> val) && key == "cma" && !(iss >> extra)) {
+            pages = val > std::numeric_limits<uint64_t>::max() - pages ? std::numeric_limits<uint64_t>::max() : pages + val;
+        }
+    }
+    return pages > std::numeric_limits<uint64_t>::max() / page_size ? std::numeric_limits<uint64_t>::max()
+                                                                     : pages * page_size;
+}
+
+uint64_t host_zoneinfo_cma_bytes() {
+#if defined(__linux__)
+    std::ifstream in("/proc/zoneinfo");
+    if (!in) return 0;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    return zoneinfo_cma_bytes(ss.str(), ps > 0 ? (uint64_t) ps : 4096ull);
+#else
+    return 0;
+#endif
+}
+
 Collapse collapse_hugepages(void* p, uint64_t bytes) {
 #if defined(_WIN32)
     (void) p;

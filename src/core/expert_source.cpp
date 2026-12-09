@@ -808,10 +808,7 @@ bool FileExpertSource::plan_cache_complement(
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
-            const bool huge = !pin_reaches_cma(bytes);
-            if (!huge)
-                basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
-                                            "pages, so its pin moves no huge page");
+            const bool huge = pin_huge_pages_ok(bytes);
             if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;

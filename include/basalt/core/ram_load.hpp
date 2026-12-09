@@ -181,6 +181,12 @@ uint8_t* alloc_ram(uint64_t bytes, bool huge = true);
 bool pin_reaches_cma(uint64_t bytes);
 /// The same for the reading `m`.
 bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m);
+/// Human-readable warning explaining why `bytes` of pinned RAM experts must use base 4 KB pages instead of 2 MiB huge
+/// pages (distinguishing an explicit CMA reservation from hidden MIGRATE_CMA blocks with CmaTotal=0, such as Linux
+/// Kexec HandOver); empty string when `pin_reaches_cma(bytes, m)` is false.
+std::string pin_cma_warning(uint64_t bytes, const platform::HostMemory& m, uint64_t zone_cma_bytes = 0);
+/// True when `bytes` of pinned RAM experts may request 2 MiB huge pages; otherwise logs a warning and returns false.
+bool pin_huge_pages_ok(uint64_t bytes, const char* log_tag = "basalt");
 
 /// Pins each span, stopping the driver at the shared-memory budget; the rest are locked.
 std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);
