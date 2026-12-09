@@ -697,8 +697,9 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   settles it is the next bullet.
 - **Controlled pair, one checkout, the two commits reverted (2026-12-09).** `db92a43c5` + `6430dfbb5` revert
   `88f61d1f6` + `dce46d760` and are HEAD of `merge-upstream-2026-12-08b` (the same pair also sits in the
-  `/home/ilfarpro/Code/ab-revert` worktree). With them out, `dev_info().ok` asks `major == 12` again, so
-  `hc_fused_supported()` is false on the 4080 SUPER and the engine says so twice at startup, `mid_chain: not
+  `/home/ilfarpro/Code/ab-revert` worktree). With them out the fused read refuses on this build at its TMA floor
+  (`hc_fused.cu:1703` asks `kCudaCC >= 90` and the build's own arch is 89, so the device's `major` never gets a
+  vote), hence `hc_fused_supported()` is false on the 4080 SUPER and the engine says so twice at startup, `mid_chain: not
   covered (the fused read is not supported here; 80 SMs need 16, 101376 B optin smem need 101376): the unfused
   kernels run`, while the pre-existing staged hc path still prints its own line from `fused_gr_body.inc:889`, which
   is **not** evidence of these pipelines. Rebuilt (`cmake --build build-sync-89 -j 8`), same card / harness / seed /
@@ -722,7 +723,11 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
 - **State and cost.** Keep-or-drop of `88f61d1f6` + `dce46d760` is the owner's open call: +0.5-3.8 % decode and 3×
   on the hc read, against 141 lines of `sm_89`-only path and one unreproducible one-float `h` diff in
   `mid_chain_parity`; that diff lives in the mid chain's rec phase, so dropping mid chain takes it off the table
-  too. `a30243bc0` is now **vacuous**, its `ldsm_x4` sites were inside the reverted pipeline, and the hazard itself
+  too. They are not separable by revert though: `mid_chain_init` refuses on `hc_fused_supported()`, so re-landing
+  `88f61d1f6` alone also switches the *unpipelined* `mid_chain.cu` shell on for `sm_89` — Ada would run it for the
+  first time and its parity suite would stop skipping, so it needs its own verdict rather than a reuse of
+  `88f61d1f6`'s green run. Either land both or give `mid_chain` its own device gate.
+  `a30243bc0` is now **vacuous**, its `ldsm_x4` sites were inside the reverted pipeline, and the hazard itself
   stays recorded above. Two harness lessons: give each side of a pair its own `--logs` directory (reusing
   `/tmp/ab-2026-12-09` overwrote the on-side `engine.log`, only its JSON survives) and read the commit stamp out of
   the log instead of assuming which build answered.
