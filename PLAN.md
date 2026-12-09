@@ -502,7 +502,8 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
 5. **Fused HC read + mid chain (`hc_fused.cu` + `mid_chain.cu`):** native `sm_89` cooperative `cp.async.cg` pipelines
    implemented on `merge-upstream-2026-12-08b` (`88f61d1f6`, `dce46d760`) for both Flash-Next (`2560/48`) and A3B
    (`2048/32`) shapes; built and parity-green on the RTX 4080 SUPER (see the 2026-12-08b section: one `ldmatrix`
-   `volatile` fix, one unreproducible rare `h` float). Decode benchmark against the 2026-12-06 baseline still open.
+   `volatile` fix, one unreproducible rare `h` float). Microbenched: fused read 1.54-3.0×, mid chain at 78-82 % of
+   the three-kernel path on Q6_K and at parity on Q8_0. Decode benchmark against the 2026-12-06 baseline still open.
    Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
    `prefill_width_test` are green; diminishing returns vs decode speedups).
 
@@ -624,7 +625,8 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
 - **Pending on the RTX 4080 SUPER box (authored on macOS, not yet compiled/tested):**
   1. Build `-DCMAKE_CUDA_ARCHITECTURES=89` (`Release`, `BUILD_TESTING=ON`).
   2. Run `ctest -R 'hc_fused_parity|mid_chain'` (all 5 should now run and pass instead of skipping with 77).
-  3. Microbench (`hc_fused_parity --bench`, `mid_chain_parity --bench`) and end-to-end decode A/B on
+  3. Microbench (`hc_fused_parity ITERS`, `mid_chain_parity ITERS`, `mid_chain_parity --a3b-bench` — neither binary
+     takes a `--bench` flag) and end-to-end decode A/B on
      `Qwen3.8-FN-UD-Q5_K_XL.basalt` against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose 41.85 tok/s).
 - **Built and parity-green on the 4080 SUPER (2026-12-09):** `ctest -R 'hc_fused_parity|mid_chain'` 5/5 on a full
   rebuild. The two pipeline commits were not correct as authored; one root cause, fixed in `a30243bc0`: `ldmatrix`
@@ -645,4 +647,27 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   path carries a wrong *value* to `h` alone — every `yv`/`yq`/`yk` feeds both `h` and the smem staging — so the two
   survivors (lost store, misaddressed store) would be invisible or move two elements. Left as a ~1-in->30k-launch
   event, sm_89-vs-upstream still undecided (GPU1 is sm_120 and busy). Next lever if it recurs: the
-  never-exercised `MCP_RECFLAGS` per-tile flag wait (`mid_chain.cu:309`). Item 3 (microbench + decode A/B) pending.
+  never-exercised `MCP_RECFLAGS` per-tile flag wait (`mid_chain.cu:309`).
+- **Microbench on the 4080 SUPER (item 3, first half).** Fused hc read, hot: T1 12.4 µs vs 19.1 old (565 GB/s,
+  1.54×), T4 16.4 vs 31.8 (1.94×), T8 24.9 vs 74.7 (3.0×); with the router T8 41.0 vs 86.7 (2.1×). Mid chain
+  against today's three kernels, `mid / 3 kernels`: Q6_K (47.3 MB) T3 79.7 % hot / 90.0 % cold, T5 77.9 / 89.0,
+  T8 82.3 / 90.2; Q8_0 (61.3 MB) 94.6-96.7 and T8 99.3-99.4 - only parity there, which is the known gap: on
+  `sm_89` the mid chain does not take the FN out projection, so a layer still pays an extra `dense_tc` /
+  `native_mmvq` (+3.3 MB of the measured bytes). Its own pair phase runs 100.5-107.4 % of today's: the win is the
+  fusion, not the pair. Oddities, unflagged until now: the `Q8_0` hot and cold rows land within 0.5 % of each
+  other while `Q6_K`'s cold is 25-30 % behind its hot one - the eviction looks ineffective for the larger set, so
+  the `Q8_0` GB/s rows are hot-resident (61.3 MB in a 64 MB L2), and the cold fused read at 224 GB/s is far off
+  the card's limit (the old path is equally low, so it is the measurement, not the kernel). Also a harness trap:
+  neither binary takes `--bench`, the flag lands in positional `iters`, and `iters = 0` gives `hc_fused_parity`
+  `hot: inf us` and `mid_chain_parity` a SIGSEGV - both of which read like kernel failures.
+- **The `ldmatrix` hazard is tree-wide, and only `hc_fused.cu` was actually broken.** Every `ldmatrix` in
+  `src/` (deepseek41 `mqa_tc_helpers.cuh` / `attn_index.cu`, inkling2 `attn_mma.cuh` / `attn.cu`, ernie55
+  `mla_dsa.cu`, qwen4exp `dense_sk.cu` / `qsa_*_attn_body.inc`) is `asm volatile` with **no `"memory"` clobber**,
+  and the four `qsa_*` `cp.async` helpers are the same; the ordering of the whole `cp.async` → `wait_group` →
+  `ldmatrix` chain rests on volatile asm being kept in relative order, with nothing stopping a *plain* shared
+  access from moving across it. `hc_fused.cu` was the one site where the reader was not even `volatile`, and it
+  broke. Recommended follow-up, not yet landed: add the `"memory"` clobber to those ~10 one-line helpers (a
+  semantics-preserving constraint that costs scheduling freedom, so it needs the six affected suites plus their
+  benches, and it belongs in its own commit, not in this one).
+- Still pending: the end-to-end decode A/B against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose
+  41.85 tok/s).
