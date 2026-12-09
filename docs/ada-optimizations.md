@@ -363,3 +363,25 @@ what the first MMQ launch pays inside that room - lazy modules, cuBLAS's first G
 stream-k tiles, ~162 MiB measured - was on nobody's ledger; the peer's price held nothing for its
 own lazily loaded tier kernels (91 MiB there). Fixed: the strip stops at the reserve as charged,
 the peer price holds the same 96 MiB back; verified on the native serve's default reserve.
+
+## Native `sm_89` `hc_fused` + `mid_chain` with FN `out` projection (`split1` MT=2 ring + `tile`, 2026-12-09)
+
+All 36 GDN layers of `Qwen3.8-FN-UD-Q4_K_XL`, `UD-Q5_K_XL`, and `UD-Q6_K_XL` carry `('Q8_0', 'Q8_0', 'Q8_0')`
+for `attn_qkv`/`attn_gate`/`ssm_out`. On Ada (`sm_89`, 80 SMs on 4080 SUPER), `ssm_out` (`6144 -> 2560`, 160 tiles)
+exceeds `sm_count()`, so `dense_tc` selects `DenseTcLayout::split1` (and `tile` for `IQ3_S`) — previously rejected by
+`mid_chain_out_exact`, leaving `ssm_out` unfused. Added native `sm_89` `split1` (MT=2 2-tile-parallel 8-warp compute
++ 4-slot `cp.async.cg` chunk-ring streamed by warps 8..15, `XFrag` overlapped before `cbar()`, `qkv`-first split `-4`
+overlapping `z` on 32 SMs with `rec` on 48 SMs) and `tile` support, re-landing `hc_fused` + `mid_chain`.
+
+- **Parity:** `ctest -R 'hc_fused_parity|mid_chain'` 5/5 bitwise green on RTX 4080 SUPER (`CUDA_VISIBLE_DEVICES=0`, 38.6 s).
+- **Microbench (4080 SUPER):** `hc_fused` hot T1/T4/T8 = 12.5/17.4/26.2 us vs 19.1/33.6/78.5 old (1.53–3.0x);
+  `mid_chain` cold vs 3 kernels: Q6_K T3/T5/T8 = 90.7 / 88.5 / 89.8% (T5 hot 75.0%, 655 GB/s), Q8_0 T3/T5/T8 =
+  96.3 / 95.7 / 97.3% (`nsys` actual `k_mid` kernel median 119.7 us for 64.6 MB = 540 GB/s, 87% of 625 GB/s DRAM ceiling).
+- **End-to-end A/B (`basalt-bench -t conv,struct,prose -r 2 --seed 7 --gpu 0 -- --kv int8`, clocks 2730/11251 MHz, 320 W, serve stopped):**
+
+| pack | arm | conv (tok/s) | struct (tok/s / ms/win) | prose (tok/s) | notes |
+|---|---|---|---|---|---|
+| `UD-Q4_K_XL` | OFF (`6430dfbb59`) | 70.67 ± 1.82 | 108.42 ± 0.56 / 71.28 ms | 72.00 ± 0.20 | 0 SSD spills, arena 69329 MiB, accept 71.0 / 97.8 / 64.2% |
+| `UD-Q4_K_XL` | ON (`hc_fused` + `mid_chain` w/ `out`) | **72.30 ± 0.94 (+2.3%)** | **112.44 ± 1.63 (+3.7%) / 68.59 ms (−2.69 ms)** | **74.16 ± 0.35 (+3.0%)** | 0 SSD spills, arena 69329 MiB, accept 70.9 / 97.5 / 64.3%; prose T=1 17.51 → 16.63 ms |
+| `UD-Q5_K_XL` | OFF (`6430dfbb59`) | 50.45 ± 0.22 | 78.10 ± 0.06 / 98.96 ms | 50.00 ± 1.56 | 1751 SSD spills, accept 71.9 / 97.9 / 64.0% |
+| `UD-Q5_K_XL` | ON (`hc_fused` + `mid_chain` w/ `out`) | 51.12 ± 1.63 (+1.3%) | **80.70 ± 0.22 (+3.3%) / 96.34 ms (−2.62 ms)** | 53.21 ± 1.36 (+6.4%) | 1493 SSD spills, accept 68.8 / 98.2 / 66.8%; struct −0.51 ms vs prior `out=false` ON (96.85 ms) |

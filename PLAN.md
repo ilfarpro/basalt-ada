@@ -499,19 +499,34 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    Next: the multi-chunk channel - the width-shaped cache plan first, then the GDN stripe cost,
    expert resident/streamed plan shape and attention stay candidates (chunk-boundary K/V rounding
    being by design); then item 5's cp.async mid chain design.
-5. **Fused HC read + mid chain (`hc_fused.cu` + `mid_chain.cu`):** native `sm_89` cooperative `cp.async.cg` pipelines
-   implemented on `merge-upstream-2026-12-08b` (`88f61d1f6`, `dce46d760`) for both Flash-Next (`2560/48`) and A3B
-   (`2048/32`) shapes; built and parity-green on the RTX 4080 SUPER (see the 2026-12-08b section: one `ldmatrix`
-   `volatile` fix, one unreproducible rare `h` float). Microbenched: fused read 1.54-3.0×, mid chain at 78-82 % of
-   the three-kernel path on Q6_K and at parity on Q8_0. **Both now reverted on the branch (HEAD `6430dfbb5`):** the
-   controlled pair on one checkout — pipelines on vs off — is worth conv +3.8 %, struct +2.6 %, prose +0.5 %, all of
-   it the hc fused read and none of it the mid chain. The +24 / +33 / +20 % read off the 2026-12-06 baseline (conv
-   52.36 vs 42.08, struct 80.15 vs 60.05, prose 50.27 vs 41.85) was the upstream sync and box state, not these two
-   commits. Owner decision 2026-12-09: **the reverts stay**, both pipelines deferred until `sm_89` takes the FN out
-   projection; `ctest -R 'hc_fused_parity|mid_chain'` on this tree is 5 Skipped (77) — no coverage of the two
-   families until they are re-landed; detail in the 2026-12-08b section.
-   Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
-   `prefill_width_test` are green; diminishing returns vs decode speedups).
+5. **Fused HC read + mid chain (`hc_fused.cu` + `mid_chain.cu`) — landed with native `sm_89` FN `out` projection (2026-12-09):**
+   Root cause of the prior Q8_0 parity gap: Flash-Next `ssm_out` (`6144 -> 2560`, 160 tiles) exceeds any Ada SM count
+   (80 SMs on 4080 SUPER, 128 on 4090), so `dense_tc_layout` selects `split1` (`Q8_0`/`Q6_K`/`Q5_K`/`Q4_K`/`IQ4_XS`)
+   or `tile` (`IQ3_S`), while `mid_chain_out_exact` accepted only `one`/`split2` — leaving `a.out = false` on Ada.
+   Re-landed both `sm_89` `cp.async.cg` pipelines (with the `ldsm_x4` volatile+memory fix intact) and added native
+   `sm_89` `out`-phase support for `split1` (MT=2 2-tile-parallel 8-warp compute + 4-slot `cp.async.cg` chunk-ring
+   streamed by warps 8..15, `XFrag` overlapped before `cbar()`, `qkv`-first split `-4` on `G >= R_HV + 16` so `z` on
+   32 SMs overlaps `rec` on 48 SMs) and `tile` (`8`-warp reduction), keeping `dense_tc.cu` untouched and bitwise-exact.
+   - **Parity (4080 SUPER, `CUDA_VISIBLE_DEVICES=0`):** `ctest -R 'hc_fused_parity|mid_chain'` **5/5 Passed (38.6 s)**,
+     bitwise across all Flash-Next and A3B grids/types (`output projection in the chain` verified on both).
+   - **Microbench (4080 SUPER):** `hc_fused` hot T1/T4/T8 = 12.5/17.4/26.2 µs vs 19.1/33.6/78.5 old (1.53–3.0×;
+     read+router T8 43.3 vs 91.1 µs); `mid_chain` vs 3 kernels (cold, incl. read L2-miss): Q6_K T3/T5/T8 =
+     90.7 / 88.5 / 89.8 % (T5 hot 75.0 %, 655 GB/s), Q8_0 (all 36 GDN layers of UD-Q4/5/6_K_XL) T3/T5/T8 =
+     96.3 / 95.7 / 97.3 % (`nsys` actual `k_mid` kernel median **119.7 µs** for 64.6 MB = **540 GB/s**, 87 % of the
+     card's 625 GB/s DRAM limit, vs ~118.2 µs sum of 3 kernels + launch gaps; `Q8_0` `mid_chain_parity` delta is
+     partially masked by L2 eviction of the two surrounding `hc_fused` reads).
+   - **End-to-end A/B (4080 SUPER, `basalt-bench -t conv,struct,prose -r 2 --seed 7 --gpu 0 -- --kv int8`, clocks
+     flat 2730/11251 MHz, separate `--logs` dirs):**
+     - **UD-Q4_K_XL (0 SSD spills both arms, clean back-to-back pair, matching acceptance):**
+       OFF (`6430dfbb59`) `70.67 / 108.42 / 72.00` tok/s (`struct` 71.28 ms/win) →
+       ON **`72.30 / 112.44 / 74.16` tok/s** (**+2.3 / +3.7 / +3.0 %**, `struct` 68.59 ms/win = **−2.69 ms**,
+       `prose` T=1 17.51 → 16.63 ms).
+     - **UD-Q5_K_XL (vs 11:05 `6430dfbb59` OFF):**
+       OFF `50.45 / 78.10 / 50.00` tok/s (`struct` 98.96 ms/win, 1751 SSD spills) →
+       ON **`51.12 / 80.70 / 53.21` tok/s** (**+1.3 / +3.3 / +6.4 %**, `struct` 96.34 ms/win = **−2.62 ms** vs OFF
+       and −0.51 ms vs prior `out=false` ON's 96.85 ms; caveat: `conv` accept 68.8 vs 71.9 %, `prose` accept 66.8 vs
+       64.0 % and 1493 vs 1751 SSD spills — judge clean kernel delta on `struct` and the 0-spill Q4 pair).
+   Item 4's remaining multi-chunk cache-plan width alignment stays deferred.
 
 ### Host health
 
