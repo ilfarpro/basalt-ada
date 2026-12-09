@@ -507,7 +507,9 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    controlled pair on one checkout — pipelines on vs off — is worth conv +3.8 %, struct +2.6 %, prose +0.5 %, all of
    it the hc fused read and none of it the mid chain. The +24 / +33 / +20 % read off the 2026-12-06 baseline (conv
    52.36 vs 42.08, struct 80.15 vs 60.05, prose 50.27 vs 41.85) was the upstream sync and box state, not these two
-   commits. Keep-or-drop is the owner's open call; see the 2026-12-08b section.
+   commits. Owner decision 2026-12-09: **the reverts stay**, both pipelines deferred until `sm_89` takes the FN out
+   projection; `ctest -R 'hc_fused_parity|mid_chain'` on this tree is 5 Skipped (77) — no coverage of the two
+   families until they are re-landed; detail in the 2026-12-08b section.
    Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
    `prefill_width_test` are green; diminishing returns vs decode speedups).
 
@@ -629,7 +631,9 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
 - **Was pending on the RTX 4080 SUPER box (authored on macOS, not compiled/tested); all three done 2026-12-09,
   results in the bullets below:**
   1. Build `-DCMAKE_CUDA_ARCHITECTURES=89` (`Release`, `BUILD_TESTING=ON`).
-  2. Run `ctest -R 'hc_fused_parity|mid_chain'` (all 5 should now run and pass instead of skipping with 77).
+  2. Run `ctest -R 'hc_fused_parity|mid_chain'` (all 5 should now run and pass instead of skipping with 77 —
+     they did on the pipelines-ON build; at HEAD, with the two reverts in, they skip with 77 again, see
+     "State, decision and cost" at the end of this section).
   3. Microbench (`hc_fused_parity ITERS`, `mid_chain_parity ITERS`, `mid_chain_parity --a3b-bench` — neither binary
      takes a `--bench` flag) and end-to-end decode A/B on
      `Qwen3.8-FN-UD-Q5_K_XL.basalt` against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose 41.85 tok/s).
@@ -720,14 +724,20 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   window: parity, the known gap that `sm_89` `mid_chain` does not take the FN out projection. hc and mid are a few
   percent of a Flash-Next decode window (MoE expert compute and attention are the rest), so end to end is bounded
   by that however good the isolated kernels get.
-- **State and cost.** Keep-or-drop of `88f61d1f6` + `dce46d760` is the owner's open call: +0.5-3.8 % decode and 3×
-  on the hc read, against 141 lines of `sm_89`-only path and one unreproducible one-float `h` diff in
-  `mid_chain_parity`; that diff lives in the mid chain's rec phase, so dropping mid chain takes it off the table
-  too. They are not separable by revert though: `mid_chain_init` refuses on `hc_fused_supported()`, so re-landing
-  `88f61d1f6` alone also switches the *unpipelined* `mid_chain.cu` shell on for `sm_89` — Ada would run it for the
-  first time and its parity suite would stop skipping, so it needs its own verdict rather than a reuse of
-  `88f61d1f6`'s green run. Either land both or give `mid_chain` its own device gate.
-  `a30243bc0` is now **vacuous**, its `ldsm_x4` sites were inside the reverted pipeline, and the hazard itself
-  stays recorded above. Two harness lessons: give each side of a pair its own `--logs` directory (reusing
-  `/tmp/ab-2026-12-09` overwrote the on-side `engine.log`, only its JSON survives) and read the commit stamp out of
-  the log instead of assuming which build answered.
+- **State, decision and cost.** Owner decision 2026-12-09: **the reverts stay** — `88f61d1f6` + `dce46d760` are off
+  the branch, deferred until `sm_89` takes the FN out projection, which is why the mid chain sits at parity and why
+  0.5-3.8 % is all the hc read could carry alone. The cost of the decision is coverage: on the reverted tree
+  `ctest -R 'hc_fused_parity|mid_chain'` is **5 Skipped (77) in 0.66 s**, where the same five ran green in 38 s on
+  the pipelines-ON build. The `ab-revert` worktree is removed. And they are not separable by revert:
+  `mid_chain_init` refuses on `hc_fused_supported()`, so re-landing `88f61d1f6` alone also switches the
+  *unpipelined* `mid_chain.cu` shell on for `sm_89` — Ada would run it for the first time and its parity suite
+  would stop skipping, so it needs its own verdict rather than a reuse of `88f61d1f6`'s green run. Either land both
+  or give `mid_chain` its own device gate.
+  `a30243bc0` is now **vacuous**: its `ldsm_x4` sites were inside the reverted pipeline, and the hazard itself
+  stays recorded above. Three harness lessons: give each side of a pair its own `--logs` directory (reusing
+  `/tmp/ab-2026-12-09` overwrote the on-side `engine.log`, only its JSON survives); read the commit stamp out of the
+  log instead of assuming which build answered; and an engine build does not imply the parity binaries were
+  relinked — `hc_fused_parity` / `mid_chain_parity` / `mid_chain_hold` compile their own copies of `hc_fused.cu`
+  and `mid_chain.cu`, so a stale binary reports the previous tree's verdict (here a false 5/5 pass at 08:24
+  against a tree reverted at 10:33). Rebuild them with `cmake --build build-sync-89 -j 8 --target hc_fused_parity
+  mid_chain_parity mid_chain_hold` before trusting a skip or a pass.
