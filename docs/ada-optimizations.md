@@ -492,3 +492,54 @@ After rebooting `10.128.1.23` with `kho=off` (`CmaTotal=0`, `CmaFree=0`, `/proc/
 \* **Interpretation & flagged oddities:**
 - **`pp16384` gained +148.6 tok/s (+3.55%, −136 ms)** to **4341 tok/s** (highest recorded on this box): 16K prefill sweeps the full 70 GiB expert arena across both the CPU pool and PCIe DMA, so eliminating the remaining ~14.3 GiB of 4 KB pages cuts TLB misses and DMA scatter-gather overhead directly.
 - **Why decode moved slightly / shifted trajectories (`conv` `1018 → 988` tok, `struct` `acc 98.2% → 97.6%`, `66.51 → 67.21 ms/w`):** First, the before-reboot B runs (serve stopped, ample free RAM) *already* had ~80% of RAM experts (`55.9 / 70.26 GiB`) in 2 MiB huge pages, so this comparison is **80% → 100% huge pages** (not the 0% `MADV_NOHUGEPAGE` fallback that `KHO` triggered under a live serve). Second, post-reboot initial VRAM free shifted by ~20 MiB (`FileExpertSource 70.25 → 70.27 GiB`, initial `3146` slots), altering adaptive-swap trajectory (`struct` `acc 98.2% → 97.6%`, `conv` `dl 2.19 → 1.75`). `prose` still improved `28.59 → 28.41 ms/w` (`76.6 → 77.0 tok/s`).
+
+## Headless VRAM maximization + peer OOM fix (`vram-maximize`, `b8cc333c3`, 2026-12-09)
+
+Branch `vram-maximize` (`b8cc333c3` over `main` `c6491d0ea`) reclaims wasted VRAM headroom on both primary and peer GPUs without sacrificing stability:
+
+1. **NVML headless auto-reserve (`gpu_mem_info.hpp`, `state.hpp`, `helpers.hpp`, `qfn_run.cpp`):** Added `device_is_headless(int dev)` (`!gpu_memory_pages()`, discrete GPU, `displayActive == 0`, `displayMode == 0`, `graphicsRunningProcesses == 0`; conservatively `false` on error). On headless non-paged Linux GPUs, unset `--vram-reserve-mib` defaults to `vram_floor_mib()` (`64 MiB`, down from `700 MiB`) and unset `--peer-reserve-mib` defaults to `peer_floor_mib()` (`64 MiB`, down from `600 MiB`); desktop and paged Windows/WSL2 GPUs keep the original `700 / 600 MiB` defaults. (Note: NVML hardware/GSP firmware reserves `380 MiB` on the 4080 SUPER and `401 MiB` on the 5060 Ti as unallocatable, so `nvidia-smi` `used` tops out around `15934 / 16376 MiB` and `15842 / 16311 MiB`.)
+2. **Removed dead duplicate graph & idle elastic overhead (`verify.cpp`, `cache_size.cpp`, `sessions.cpp`, `kv.cpp`, `qfn_engine.hpp`, `qfn_solo.cpp`, `batch.cpp`):**
+   - Eliminated the dead ~74 MiB duplicate solo CUDA graph set in pooled serve mode (`ver.warm_graphs()` skipped when `bslot_ss` is non-empty; slot 0's `warm_solo_graphs()` already captures the live set).
+   - Unmapped slot 0's initial 4096-cell KV (~70 MiB) to 0 cells before `cache_size()` in pooled elastic mode (matching slots `1..N-1`).
+   - Moved `sampler_wide_bytes` (~45 MiB, only needed for `top_k == 0 || top_k > 64`) out of upfront `first_b` into on-demand `ensure_wide_sampler()` via `graph_room()`.
+   - Fixed stale `elastic_floor_mib()` (removed obsolete `+96 MiB` / `+24 MiB` raises) and `pool_headroom()` (`0` on 1-slot configs, saving `112 MiB`; unspent delta only on `o.batch >= 2`).
+3. **Fixed peer VRAM ledger & `Q5`/`Q6` GPU 1 OOM (`verify.hpp`, `expert_resources.cpp`, `resident_plan.cpp`, `cache_size.cpp`, `cache_fill.cpp`):**
+   - Under `--peer-excl` (default on 2-GPU peer), `open_peer()` ran before `resident_load()`, so `src->pin_pending()` was `0` and host pin-mapping cost (`2.00 MiB/GiB`, measured directly on both GPUs) plus `Verifier::dm_peer_bytes()` (~64 MiB, mostly `warm_router` 48 MiB) and peer prompt runtime (`24 MiB`) were uncharged on GPU 1. On `Q5_K_XL` and `Q6_K_XL` 2-GPU, GPU 1 dropped to `2–9 MiB` free and crashed with `mmq: out of memory (device 1, 2 MiB free)` on the first prompt (`Q6_K_XL` also spilled 108 experts / 0.4 GiB to SSD). Now all three terms are priced accurately against `peer_floor_mib()` (`64 MiB`): **0 OOMs, 0 SSD spills**, and GPU 1 settles at `69–85 MiB` free even under a 2525-token peer prompt + `top_k=0` wide sampler.
+
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `620.73.04`, CUDA `13.5`):**
+  - `tools/check_stderr_logging.sh`: ok.
+  - Full `-L gpu` suite (`CUDA_VISIBLE_DEVICES=0`): **165/165 green** (149 passed, 16 designed skips; 1 transient `dec_commit_finisher` DRAM bit-flip passed on immediate rerun in 24.1 s).
+  - Peer / 2-GPU suite (`peer|expert_tier|window_gemm_two_gpu`): **6/6 green** (5 passed, `window_gemm_two_gpu` skipped by design on mixed CC).
+  - Greedy 128-token decode (`Q4_K_XL`, `ctx 8192`, `kv int8`, `--expert-cache 2000`): **100% bitwise identical** tokens vs `main` (`c6491d0ea`).
+  - Live serve VRAM stress (all 0 errors/OOMs, tested with short + ~2300–6662 tok prompts + `top_k=0` wide sampler):
+    - `Q4_K_XL 1GPU` (untouched config → auto `64 MiB`): GPU 0 `813 → 63 MiB` free, `2780 → 3056` slots (**+276 slots / +810 MiB**).
+    - `Q4_K_XL 2GPU-1SLOT` (`64/64`): GPU 0 `65 MiB` free (`3059 → 3050` slots), GPU 1 `85 MiB` free (`5101` slots).
+    - `Q4_K_XL 2GPU-2SLOT` (`64/64`, 2 concurrent requests + `top_k=0`): GPU 0 `83 MiB` free (`3049 → 2921` under 2 active slots + 7 batch graphs + wide sampler), GPU 1 `85 MiB` free (`5100` slots).
+    - `Q5_K_XL 2GPU-1SLOT` (`64/64`, previously OOM-crashed on GPU 1): GPU 0 `65 MiB` free (`2383 → 2376` slots, **+87 slots**), GPU 1 `89 MiB` free (`3988` slots).
+    - `Q6_K_XL 2GPU-1SLOT` (auto `64/64`, previously OOM-crashed on GPU 1 + 108 SSD spills): GPU 0 `63 MiB` free (`2137 → 2130` slots, **+137 slots**), GPU 1 `69 MiB` free after 2525-tok peak peer chunk (`3591` experts, `14.88 GiB`), **0 SSD spills**.
+
+### End-to-end ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-09, `c6491d0ea9` vs `b8cc333c3d`)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, 2 repetitions per arm = **4×A vs 4×B**, serve stopped, 100% 2 MiB huge pages, `0 SSD spill`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, driver `620.73.04`, CUDA `13.5`).
+
+#### 1-GPU (RTX 4080 SUPER 320 W, `--gpu 0`)
+
+- **Placement:** A = `2803` initial (`2701–2702` post-pp) slots (`8353 MiB` / `8.2 GiB`, `11%`, `790–792 MiB` free) → B = `3063` initial (`2976` post-pp) slots (`9128 MiB` / `8.9 GiB`, `12%`, **`86 MiB` free**; **+260 init / +275 post-pp slots, +775 MiB VRAM**).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | **75.40 tok/s** (`77.33, 74.87; 72.45, 76.94`) · `30.84 ms/w` · `32.49 p/s` | **79.82 tok/s** (`80.31, 79.60; 80.83, 78.57`) · `31.95 ms/w`\* · `31.34 p/s`\* | **+5.87% tok/s** (`+3.59% ms/w`\*) | \*`mean_t` shifted `2.850 → 3.141` (`dl 1.850 → 2.141`) from +260 GPU experts; per-`T` `verify_ms_by_t` is **−4.3% to −11.2% faster** for every `T ≥ 3` (`T=3/4/5/6/7/8`: `−4.3 / −6.2 / −5.7 / −11.2 / −9.0 / −9.9%`) |
+| `tg struct` | **115.08 tok/s** (`115.67, 115.22; 114.18, 115.25`) · `67.28 ms/w` · `14.86 p/s` | **120.38 tok/s** (`120.10, 120.65; 119.77, 121.00`) · **`64.41 ms/w`** · **`15.53 p/s`** | **+4.60% tok/s · −4.27% ms/w · +4.46% p/s** | `7230` tokens identical all 8 runs (`mean_t 7.901 vs 7.905`, `acc 97.76 → 97.84%`, `T=8`: `65.01 → 61.76 ms`, −5.00%) |
+| `tg prose` | **75.12 tok/s** (`74.86, 74.09; 76.55, 74.97`) · `28.75 ms/w` · `34.80 p/s` | **80.15 tok/s** (`79.97, 80.31; 80.02, 80.30`) · **`27.54 ms/w`** · **`36.32 p/s`** | **+6.70% tok/s · −4.20% ms/w · +4.36% p/s** | `mean_t` matched (`2.840 vs 2.833`); `T=1..6` all −3.3% to −12.0%, plus `acc 63.14 → 66.26%` |
+| `pp16384` | **4816.7 tok/s** (`4698.8, 4893.2; 4767.3, 4907.6`) · `3463.2 ms` | **4898.7 tok/s** (`4830.8, 4954.2; 4840.6, 4969.0`) · **`3404.8 ms`** | **+1.70% tok/s · −1.69% ms (−58.5 ms)** | wall `4740.0 → 4813.6 tok/s` |
+
+#### 2-GPU Peer (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, `--gpu 0,1 --gpu-mode peer`)
+
+- **Placement:** A = `7767` initial GPU slots (`2803` primary `8.2 GiB` + `4964` peer `14.5 GiB` = `22.7 GiB` / `31%`, GPU 0 `788 MiB` free) → B = `8170` initial GPU slots (`3063` primary `8.9 GiB` + `5107` peer `14.9 GiB` = `23.8 GiB` / `33%`, GPU 0 **`84 MiB` free**; **+403 init / +418 post-pp GPU slots: +260/+275 primary, +143 peer, +1.2 GiB total**).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | **112.29 tok/s** (`114.70, 112.94; 113.38, 108.14`) · `21.56 ms/w` · `46.61 p/s` | **113.72 tok/s** (`114.40, 111.44; 114.38, 114.66`) · **`19.96 ms/w`** · **`50.14 p/s`** | **+1.27% tok/s · −7.40% ms/w · +7.58% p/s** | `mean_t` shifted down `3.068 → 2.899` (`acc 69.09 → 67.37%`), masking part of the raw per-`T` speedup (`T=1/2/3/4/6/8`: `−6.3 / −5.8 / −6.0 / −7.5 / −9.8 / −16.8%`) |
+| `tg struct` | **229.20 tok/s** (`228.35, 228.47; 230.04, 229.94`) · `33.79 ms/w` · `29.59 p/s` | **238.43 tok/s** (`235.71, 239.37; 237.85, 240.78`) · **`32.59 ms/w`** · **`30.69 p/s`** | **+4.02% tok/s · −3.55% ms/w · +3.69% p/s** | `7230` tokens identical all 8 runs (`mean_t 7.926 vs 7.932`, `acc 97.46 → 97.72%`, `T=8`: `30.01 → 29.07 ms`, −3.15%; all 4 B runs cleanly above all 4 A runs) |
+| `tg prose` | **109.47 tok/s** (`109.10, 109.88; 107.80, 111.12`) · `19.70 ms/w` · `50.77 p/s` | **115.20 tok/s** (`111.16, 120.89; 113.56, 115.17`) · **`19.31 ms/w`** · **`51.81 p/s`** | **+5.23% tok/s · −1.99% ms/w · +2.06% p/s** | `T=2..7` all −2.1% to −3.9%, plus `acc 62.42 → 64.41%` |
+| `pp16384` | **4457.9 tok/s** (`4423.3, 4513.1; 4396.5, 4498.5`) · `3741.2 ms` | **4525.6 tok/s** (`4472.0, 4562.5; 4482.8, 4585.1`) · **`3685.2 ms`** | **+1.52% tok/s · −1.50% ms (−56.0 ms)** | wall `4422.7 → 4488.8 tok/s`; 2-GPU `pp16384` sits ~7% below 1-GPU due to PCIe 4.0 x4 peer overhead on routed chunks |
