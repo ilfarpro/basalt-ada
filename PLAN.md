@@ -503,9 +503,11 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    implemented on `merge-upstream-2026-12-08b` (`88f61d1f6`, `dce46d760`) for both Flash-Next (`2560/48`) and A3B
    (`2048/32`) shapes; built and parity-green on the RTX 4080 SUPER (see the 2026-12-08b section: one `ldmatrix`
    `volatile` fix, one unreproducible rare `h` float). Microbenched: fused read 1.54-3.0×, mid chain at 78-82 % of
-   the three-kernel path on Q6_K and at parity on Q8_0. Decode against the 2026-12-06 baseline: conv 52.36 vs
-   42.08, struct 80.15 vs 60.05, prose 50.27 vs 41.85 tok/s (+24 / +33 / +20 %) — see the 2026-12-08b section for
-   why that row is a no-regression + win signal rather than a kernel-only delta.
+   the three-kernel path on Q6_K and at parity on Q8_0. **Both now reverted on the branch (HEAD `6430dfbb5`):** the
+   controlled pair on one checkout — pipelines on vs off — is worth conv +3.8 %, struct +2.6 %, prose +0.5 %, all of
+   it the hc fused read and none of it the mid chain. The +24 / +33 / +20 % read off the 2026-12-06 baseline (conv
+   52.36 vs 42.08, struct 80.15 vs 60.05, prose 50.27 vs 41.85) was the upstream sync and box state, not these two
+   commits. Keep-or-drop is the owner's open call; see the 2026-12-08b section.
    Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
    `prefill_width_test` are green; diminishing returns vs decode speedups).
 
@@ -673,11 +675,13 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   broke. Recommended follow-up, not yet landed: add the `"memory"` clobber to those ~10 one-line helpers (a
   semantics-preserving constraint that costs scheduling freedom, so it needs the six affected suites plus their
   benches, and it belongs in its own commit, not in this one). Owner decision 2026-12-09: record only, do not land.
-- **End-to-end decode A/B against the 2026-12-06 baseline — done, the change is a large win.** Same harness, model
-  and card as the baseline row (`-t conv,struct,prose -r 2 --seed 7 --gpu 0 -o json -- --kv int8` from the repo
-  root, serve stopped, stamp `b8a3bb94ef`, Release / CUDA 13.5.37 / driver 620.73.04, 320 W limit, logs
-  `/tmp/ab-2026-12-09`): conv **52.36 ±2.79** tok/s vs 42.08 (+24.4 %), struct **80.15 ±0.58** vs 60.05 (+33.5 %),
-  prose **50.27 ±0.12** vs 41.85 (+20.1 %). Clocks are not the cause — `sm_mhz_after` 2730 and `mem_mhz_after`
+- **End-to-end decode A/B against the 2026-12-06 baseline — done, and read wrong the first time.** The row below is
+  the pipelines-**on** side of the pair; the controlled comparison two bullets down says what the two commits are
+  actually worth (0.5-3.8 %, not 20-33 %). Same harness, model and card as the baseline row
+  (`-t conv,struct,prose -r 2 --seed 7 --gpu 0 -o json -- --kv int8` from the repo root, serve stopped, stamp
+  `b8a3bb94ef`, Release / CUDA 13.5.37 / driver 620.73.04, 320 W limit, logs `/tmp/ab-2026-12-09`): conv
+  **52.36 ±2.79** tok/s vs 42.08 (+24.4 %), struct **80.15 ±0.58** vs 60.05 (+33.5 %), prose **50.27 ±0.12** vs
+  41.85 (+20.1 %). Clocks are not the cause — `sm_mhz_after` 2730 and `mem_mhz_after`
   11251 match the baseline's exactly. The inside-window numbers point at the pipeline: struct spends 91.0-91.9 ms
   of a 96.3-97.4 ms window in `mix_verify` with 93.6-94.6 % of its windows at T=8, conv's `verify_ms_by_t` runs
   21.6 ms at T1 up to 93.8 ms at T8.
@@ -689,5 +693,36 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   not walk identical token sequences, and the baseline came from another checkout (`d8a76fb780-dirty`) in
   different memory state (here `context 8306`, `arena_mib 78243`, `vram_free_mib` 806 against 286,
   `expert_cache_mib` 8557, 1917 experts spilled to the SSD, peer tier 0.0 GiB, RAM 83 %), with engine ready in 36 s
-  against 20 s and prose rep 2 ending on `finish: length` at 1200 tokens where rep 1 stopped. A controlled pair
-  needs this same checkout rebuilt with `88f61d1f6` + `dce46d760` reverted — open, not scheduled.
+  against 20 s and prose rep 2 ending on `finish: length` at 1200 tokens where rep 1 stopped. The pair that
+  settles it is the next bullet.
+- **Controlled pair, one checkout, the two commits reverted (2026-12-09).** `db92a43c5` + `6430dfbb5` revert
+  `88f61d1f6` + `dce46d760` and are HEAD of `merge-upstream-2026-12-08b` (the same pair also sits in the
+  `/home/ilfarpro/Code/ab-revert` worktree). With them out, `dev_info().ok` asks `major == 12` again, so
+  `hc_fused_supported()` is false on the 4080 SUPER and the engine says so twice at startup, `mid_chain: not
+  covered (the fused read is not supported here; 80 SMs need 16, 101376 B optin smem need 101376): the unfused
+  kernels run`, while the pre-existing staged hc path still prints its own line from `fused_gr_body.inc:889`, which
+  is **not** evidence of these pipelines. Rebuilt (`cmake --build build-sync-89 -j 8`), same card / harness / seed /
+  flags, serve off GPU0, stamp `6430dfbb59`: conv **50.45 ±0.22**, struct **78.10 ±0.06**, prose **50.00 ±1.56**
+  tok/s. So the two pipelines are worth **conv +3.8 %, struct +2.6 %, prose +0.5 %**, and pipelines-off is by
+  itself +19.9 / +30.1 / +19.5 % over 2026-12-06: most of that baseline gap is the 57-commit upstream sync and box
+  state, still unexplained and worth its own look. Acceptance matches across this pair (conv 71.94 vs 72.66, struct
+  97.86 vs 98.04, prose 64.03 vs 63.60 %), unlike the baseline row, so this pair is the credible kernel delta; the
+  off side also ran under *less* memory pressure (1751 experts on SSD, 84.13 GiB pinnable, `vram_free_mib` 650,
+  against 1917, 82.54 GiB and 806), so the small win is not a memory artifact. struct is the clean row: 93 % of its
+  windows at T=8, tokens/window 7.73-7.80 either way, `ms_per_window` 98.85 / 99.07 off against 96.30 / 97.39 on.
+  conv's window mixes differ (2.07-2.39 tokens/window off, 2.47-2.49 on), so only its T=1 `verify_ms_by_t` is
+  comparable, 21.99 / 22.38 off against 21.56 on; at T=8 conv reads 92.8 off / 93.8 on, inside noise.
+- **Where the 2 ms are: all hc read, none mid chain.** Microbench times 48 layers: at T=8 the fused hc read saves
+  49.8 µs a layer = **2.39 ms** of a ~97 ms struct window, against the 1.55-2.8 ms of `mix_verify_ms` observed; at
+  T=1 it saves 6.7 µs a layer = 0.32 ms of a ~22 ms conv window, against 0.4-0.8 ms observed. The mid chain on the
+  triples this model carries (Q8_0, 61.3 MB) is 146.5 µs off against 145.6 µs on, 0.9 µs a layer and 0.04 ms a
+  window: parity, the known gap that `sm_89` `mid_chain` does not take the FN out projection. hc and mid are a few
+  percent of a Flash-Next decode window (MoE expert compute and attention are the rest), so end to end is bounded
+  by that however good the isolated kernels get.
+- **State and cost.** Keep-or-drop of `88f61d1f6` + `dce46d760` is the owner's open call: +0.5-3.8 % decode and 3×
+  on the hc read, against 141 lines of `sm_89`-only path and one unreproducible one-float `h` diff in
+  `mid_chain_parity`; that diff lives in the mid chain's rec phase, so dropping mid chain takes it off the table
+  too. `a30243bc0` is now **vacuous**, its `ldsm_x4` sites were inside the reverted pipeline, and the hazard itself
+  stays recorded above. Two harness lessons: give each side of a pair its own `--logs` directory (reusing
+  `/tmp/ab-2026-12-09` overwrote the on-side `engine.log`, only its JSON survives) and read the commit stamp out of
+  the log instead of assuming which build answered.
