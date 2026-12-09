@@ -473,3 +473,22 @@ Baseline **A** = `215e62d28` (`main`), Candidate **B** = `63fa8882e` (`q4k-glue-
 | **Delta B vs A** | **+4.2% tok/s**\* | **+2.6% tok/s / −2.85% ms/w** | **+2.2% tok/s / −3.9% ms/w** | **+0.34%** (flat) |
 
 \* **Slot-count / trajectory note:** Freeing 34 MiB on captured CUDA graphs (`76 → 110 MiB` free) allowed elastic KV to retain **+11 VRAM expert slots** (`3130 → 2893` in B vs `3130 → 2882` in A). Both new kernels are 100% bitwise identical to baseline, and runs are deterministic within each arm (`A1==A2`, `B1==B2`), but moving 11 experts from CPU to GPU shifts float accumulation order at `~1e-4` and changes open-ended sampling trajectories (`conv` `dl 1.57 → 2.19`, `794 → 1018` tok; `prose` `1072 → 1189` tok). `struct` kept the exact same `7230` tokens (`dl 6.93 vs 6.91`), giving a clean **+2.6% tok/s (−2.85% ms/w)** measure of the pure kernel win.
+
+### Huge-pages follow-up (`kho=off` + `defrag=defer`, 2026-12-09, same binary `63fa8882e1`, single RTX 4080 SUPER)
+
+After rebooting `10.128.1.23` with `kho=off` (`CmaTotal=0`, `CmaFree=0`, `/proc/zoneinfo` `cma=0` in every zone) and `transparent_hugepage/defrag=[defer]` (`enabled=[madvise]`, `RAM read 79.7 GB/s` unchanged):
+
+- **Verified 100.0% 2 MiB huge pages:** All CMA/KHO and THP warnings disappeared. Live `/proc/meminfo` sampling during `ec=0` (`63.29 GiB` RAM experts) measured **`AnonHugePages = 66,367,488 kB` (`63.293 GiB` = 100.0%)**.
+- **Load & registration:** `FileExpertSource` allocated and pinned `70.27 GiB` in **14 s** (`registration 0.7 s`, `engine ready 16 s`, down from `15 s` / `17 s`).
+- **End-to-end (`basalt-bench -p 16384 -t conv,struct,prose -r 1 --seed 7 --gpu 0 -- --kv int8 --expert-cache 2600`, 2 runs `H1`/`H2`, identical token counts & accept rates between H1/H2):**
+
+| run / condition | `conv` (tok/s / ms/w) | `struct` (tok/s / ms/w) | `prose` (tok/s / ms/w) | `pp16384` (tok/s / ms) |
+|---|---|---|---|---|
+| Before (`KHO` on, `defrag=madvise`, ~80% HP, mean of 4 B runs) | 75.93 (`33.69 ms/w`, `dl 2.19`) | 117.28 (`66.51 ms/w`, `acc 98.2%`) | 76.60 (`28.59 ms/w`) | 4192.1 (`3978 ms`) |
+| After `H1` (`kho=off`, `defrag=defer`, 100% HP) | 72.5 (`30.43 ms/w`, `dl 1.75`) | 115.5 (`67.39 ms/w`, `acc 97.6%`) | 76.9 (`28.42 ms/w`) | **4345.0 (`3838 ms`)** |
+| After `H2` (`kho=off`, `defrag=defer`, 100% HP) | 72.6 (`30.39 ms/w`, `dl 1.75`) | 116.1 (`67.03 ms/w`, `acc 97.6%`) | 77.0 (`28.40 ms/w`) | **4336.4 (`3846 ms`)** |
+| **Mean H (100% HP) vs Mean B (~80% HP)** | `72.55` (`30.41 ms/w`)\* | `115.80` (`67.21 ms/w`)\* | **`76.95` (`28.41 ms/w`, −0.6%)** | **`4340.7` (`3842 ms`, +3.55% / −136 ms)** |
+
+\* **Interpretation & flagged oddities:**
+- **`pp16384` gained +148.6 tok/s (+3.55%, −136 ms)** to **4341 tok/s** (highest recorded on this box): 16K prefill sweeps the full 70 GiB expert arena across both the CPU pool and PCIe DMA, so eliminating the remaining ~14.3 GiB of 4 KB pages cuts TLB misses and DMA scatter-gather overhead directly.
+- **Why decode moved slightly / shifted trajectories (`conv` `1018 → 988` tok, `struct` `acc 98.2% → 97.6%`, `66.51 → 67.21 ms/w`):** First, the before-reboot B runs (serve stopped, ample free RAM) *already* had ~80% of RAM experts (`55.9 / 70.26 GiB`) in 2 MiB huge pages, so this comparison is **80% → 100% huge pages** (not the 0% `MADV_NOHUGEPAGE` fallback that `KHO` triggered under a live serve). Second, post-reboot initial VRAM free shifted by ~20 MiB (`FileExpertSource 70.25 → 70.27 GiB`, initial `3146` slots), altering adaptive-swap trajectory (`struct` `acc 98.2% → 97.6%`, `conv` `dl 2.19 → 1.75`). `prose` still improved `28.59 → 28.41 ms/w` (`76.6 → 77.0 tok/s`).
