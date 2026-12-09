@@ -437,3 +437,39 @@ Baseline **A** = `08869f32d` (before `i8_gemm` + `dense_tc_wide`), Candidate **B
 - **8-slot continuous batching ABBA (`--serve --max-running 8 --prompt-cache 0 --kv int8 --gpu 0 --max-context 4096 --expert-cache 1800`; 2299 VRAM slots / 91% RAM / 0 SSD spill; batch windows up to `T = 25`; 2048 generated tokens per workload):**
   - **8-slot mixed (`conv/struct/prose`):** A1 `71.81` / B1 `72.79` / B2 `72.88` / A2 `72.00` → mean `71.91 → 72.83 tok/s` (**+1.29%**, `28.48 → 28.12 s`; `A1==B1==B2` bitwise identical, `A2` had 1 host-RAM/swap divergence).
   - **8-slot `struct`:** A1 `92.75` / B1 `94.61` / B2 `94.47` / A2 `91.59` → mean `92.17 → 94.54 tok/s` (**+2.57%**, `22.22 → 21.66 s`; `A1==B1==B2==A2` 100% bitwise identical). Captured batch CUDA graphs also shrank by ~2 MiB (`16 → 14 MiB` at 16 rows, `14 → 12 MiB` at 24–25 rows).
+
+## `Q4_K` `dec_moe_glue` + bit-exact CPU AVX-VNNI + huge-page diagnostics (`q4k-glue-kq-vnni`, 2026-12-09)
+
+Branch `q4k-glue-kq-vnni` (`63fa8882e`, 4 commits over `main` `215e62d28`):
+
+1. **`Q4_K` (`type 12`) in `dec_moe_glue` (`d43467283`):** Wired `dm_glue_gu1_kernel<12>` into `src/models/qwen4exp/kernels/dec_moe_host.cuh`, eliminating the `fallback: glue off for the layer's experts (types 12 / 7)` and `(12 / 8)` warnings on `Qwen3.8-FN-UD-Q4_K_XL` and freeing **34 MiB** of captured CUDA-graph VRAM (`76 → 110 MiB` free).
+2. **Bit-exact AVX-VNNI CPU expert rows (`be47f5e54`):** Added `src/kernels/cpu/kq_avx2_rows.inc` + `kq_avx2_vnni.cpp` (`-mavx2 -mfma -mf16c -mavxvnni`), using `vpdpwssd` for `Q2_K..Q6_K` and `vpdpbusd` for `Q5_0`/`Q5_1`/`Q8_0`, and routing `nt == 1` to `kq256_rows` on AVX2+AVX-VNNI CPUs (`i7-14700KF`).
+3. **Huge-page diagnostics (`73eed350e`, `63fa8882e`):** Added `basalt::log::warn` when CMA / Linux 7.0 Kexec HandOver (`KHO`, `CmaTotal=0` with `MIGRATE_CMA` pageblocks in `/proc/zoneinfo`) forces `MADV_NOHUGEPAGE`, and when `transparent_hugepage` policy (`enabled=never` or stalling `defrag=madvise`/`always`/`defer+madvise`) clips 2 MiB huge pages on RAM experts.
+
+- **Parity (RTX 4080 SUPER 320 W, `CUDA_VISIBLE_DEVICES=0`, i7-14700KF):**
+  - `file_expert_source_test`, `platform_memory_test`, `hc_fused_parity` (`0` diffs), `kq_cpu_rows_test` (`0 failures`, 100% bitwise exact vs `ggml-cpu` for `_base` and `_vnni` across all 8 formats), `dec_moe_parity --kq` (`all bitwise equal`, T=1/3/8), `native_grouped_parity --glue` (`0 failures`, bitwise equal incl. `12/7` & `12/8`).
+  - Direct `basalt --spec 8 --prefill 256 --max-new 8 --gpu 0 --kv int8` (`--expert-cache 0` and `2900`): **100% bitwise identical tokens** between `base` and `cand`; CPU `pool multi` **`70.3 → 72.8 GB/s`** (`ec=0`, `pool 18.371 → 17.896 ms/round`, decode `35.86 → 36.47 tok/s`) and **`70.5 → 72.3 GB/s`** (`ec=2900`, `34.25 → 34.81 tok/s`).
+- **Microbenches:**
+  - `kq_cpu_rows_test --bench` (`1024×5120`, 1 thread, median of 5, `_vnni` vs `_base` / vs `ggml`):
+    - `q4_K`: `nt=1/2/3/4/6/8` **`1.05× / 1.12× / 1.21× / 1.31× / 1.29× / 1.21×`** vs `_base` (`278.4 → 212.3 µs` at `nt=4`, `1.86×` vs `ggml`)
+    - `q5_K`: up to **`1.28×`** (`nt=4`, `2.25×` vs `ggml`); `q6_K`: up to **`1.19×`** (`nt=6`, `2.20×` vs `ggml`); `q2_K`: up to **`1.25×`**; `q3_K`: up to **`1.17×`**
+    - `q8_0`: **`1.00–1.12×`** (`1.56×` vs `ggml` at `nt=8`); `q5_0`: **`1.05–1.09×`** (`2.13×` vs `ggml`); `q5_1`: **`1.00–1.01×`** (fp32 `scale/min` bound; `1.79×` vs `ggml`)
+  - `dec_moe_parity --kq --bench`: Layer 0 (`Q4_K/Q5_1`) `T=1/3/8` `27.22→27.20` (landed `25.69`) / `49.34→46.03` (`1268 GB/s`) / `154.87→147.97 µs` (`747 GB/s`); Layer 1 (`Q4_K/Q8_0`) `T=1/3` `36.40→35.06` (`818 GB/s`) / `107.00→101.60 µs` (`776 GB/s`). `native_grouped_parity --glue` (`ff=640`): `12/7` `75.57 µs` (`610 GB/s`), `12/8` `89.53 µs` (`600 GB/s`).
+
+### End-to-end ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-09, single RTX 4080 SUPER 320 W, no peer GPU)
+
+Baseline **A** = `215e62d28` (`main`), Candidate **B** = `63fa8882e` (`q4k-glue-kq-vnni`). Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 1 --seed 7 --gpu 0 -- --kv int8`, two full ABBA cycles (**4×A vs 4×B**, serve stopped, `stages cuda0, ram`, `peer GPU 0.0 GiB`, `0 SSD spill`).
+
+**Host huge-page state during this baseline (for upcoming huge-pages A/B comparison):** Linux `7.0.0-44-generic` with `KHO` active (`7.27 GiB` `MIGRATE_CMA` in `/proc/zoneinfo`, `CmaTotal=0`), `transparent_hugepage/enabled=[madvise]`, `defrag=[madvise]`. With the serve stopped and ample free RAM, `pin_reaches_cma` stayed `false`, so RAM experts (`70.25 GiB`, page-locked) received **2 MiB huge pages for ~55.9–56.0 GiB of 70.26 GiB (~80%)**, with the remaining ~14.3 GiB clipped to 4 KB pages by `defrag=madvise` (live warning fired accurately).
+
+| run | `conv` (tok/s / ms/w) | `struct` (tok/s / ms/w) | `prose` (tok/s / ms/w) | `pp16384` (tok/s / ms) |
+|---|---|---|---|---|
+| ABBA #1 `A1` / `A2` | 72.7 (29.21) / 72.9 (29.12) | 114.1 (68.60) / 114.4 (68.42) | 74.5 (29.92) / 75.1 (29.68) | 4180.3 (3989) / 4184.1 (3986) |
+| ABBA #1 `B1` / `B2` | 75.7 (33.80) / 76.2 (33.57) | 117.1 (66.60) / 117.0 (66.67) | 76.5 (28.64) / 76.7 (28.55) | 4190.1 (3980) / 4204.6 (3966) |
+| ABBA #2 `A1` / `A2` | 73.1 (29.04) / 72.7 (29.21) | 114.4 (68.38) / 114.3 (68.43) | 75.1 (29.68) / 75.0 (29.73) | 4176.0 (3993) / 4172.0 (3997) |
+| ABBA #2 `B1` / `B2` | 76.1 (33.60) / 75.7 (33.77) | 117.5 (66.38) / 117.5 (66.37) | 76.4 (28.66) / 76.8 (28.50) | 4192.9 (3977) / 4180.9 (3989) |
+| **Mean A (4 runs)** | **72.85** (`29.15 ms/w`) | **114.30** (`68.46 ms/w`) | **74.93** (`29.75 ms/w`) | **4178.1** (`3991 ms`) |
+| **Mean B (4 runs)** | **75.93** (`33.69 ms/w`)\* | **117.28** (`66.51 ms/w`) | **76.60** (`28.59 ms/w`) | **4192.1** (`3978 ms`) |
+| **Delta B vs A** | **+4.2% tok/s**\* | **+2.6% tok/s / −2.85% ms/w** | **+2.2% tok/s / −3.9% ms/w** | **+0.34%** (flat) |
+
+\* **Slot-count / trajectory note:** Freeing 34 MiB on captured CUDA graphs (`76 → 110 MiB` free) allowed elastic KV to retain **+11 VRAM expert slots** (`3130 → 2893` in B vs `3130 → 2882` in A). Both new kernels are 100% bitwise identical to baseline, and runs are deterministic within each arm (`A1==A2`, `B1==B2`), but moving 11 experts from CPU to GPU shifts float accumulation order at `~1e-4` and changes open-ended sampling trajectories (`conv` `dl 1.57 → 2.19`, `794 → 1018` tok; `prose` `1072 → 1189` tok). `struct` kept the exact same `7230` tokens (`dl 6.93 vs 6.91`), giving a clean **+2.6% tok/s (−2.85% ms/w)** measure of the pure kernel win.

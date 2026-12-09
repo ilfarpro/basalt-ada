@@ -18,14 +18,22 @@ This file holds the current plan of scheduled work for `basalt-ada`. Read it bef
 
 ## Open adaptation work
 
-1. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
+1. **Linux 7.0 huge-pages validation (`defrag=defer` + `kho=off`):**
+   - On `10.128.1.23` (`7.0.0-44-generic`), `KHO` carves `7.27 GiB` `MIGRATE_CMA` (`CmaTotal=0`) and `transparent_hugepage/defrag=madvise` clips RAM experts to `~56 / 70.26 GiB` huge pages (or 0% under warm page cache / live serve when `pin_reaches_cma` trips).
+   - **Next:** Measure `defrag=defer` (100% huge pages) and `kho=off` against the `q4k-glue-kq-vnni` single-4080 baseline (`conv 75.93`, `struct 117.28 / 66.51 ms/w`, `prose 76.60 / 28.59 ms/w`, `pp16384 4192.1`).
+2. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
    - Both units are `#if BASALT_CUDA_CC >= 120`; Ada falls back to native `hc8` int8 copies (and refuses FP8 HC packs at load).
    - **Next:** Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` design (only affects 2048-wide `A3B` packs; Flash Next uses `hc8`).
-2. **Deferred / low priority:**
+3. **Deferred / low priority:**
    - **Multi-chunk cache-plan width alignment** (remainder of `hc_down` width-invariance work): `hc_down` `320 × 10240` thin kernel is landed and tuned (`1aee92ad7`, 34.7 µs at T=512; `prefill_width_test` green; pre-existing T=300 59.2 µs narrow-bucket oddity noted). Remaining multi-chunk cache-plan alignment is deferred (diminishing returns vs decode speedups).
    - **Baseline RAM jump resolved (2026-12-09):** `basalt-bench --hardware` on `10.128.1.23` now measures **79.7 GB/s** RAM read (vs **56.8 GB/s** on 2026-11-26 DDR5-4000, +40%), explaining the 57/90/61 → 73/115/75 tok/s jump.
 
 ## Recently completed
+
+- **`Q4_K` `dec_moe_glue` + bit-exact CPU AVX-VNNI + huge-page diagnostics (`q4k-glue-kq-vnni`, `63fa8882e`, 2026-12-09):**
+  - Enabled `dm_glue_gu1_kernel<12>` (`Q4_K`) in `dec_moe_host.cuh` (eliminating `glue off (12/7, 12/8)` warnings and saving **34 MiB** graph VRAM), added bit-exact AVX-VNNI `kq_avx2` (`Q2_K..Q6_K` `vpdpwssd`, `Q5_0`/`Q5_1`/`Q8_0` `vpdpbusd`, `nt==1` dispatch; up to **1.31×** vs base AVX2 on `Q4_K`), and added `basalt::log::warn` diagnostics for CMA/`KHO` fallback and `transparent_hugepage` policy shortfalls.
+  - All parity & unit tests 100% bitwise green (`kq_cpu_rows_test`, `dec_moe_parity --kq`, `native_grouped_parity --glue`, `hc_fused_parity`, `file_expert_source_test`, `platform_memory_test`). Direct `basalt` CPU `pool multi`: `70.3 → 72.8 GB/s` (100% bitwise identical tokens).
+  - **End-to-end ABBA on `UD-Q4_K_XL` (single RTX 4080 SUPER 320 W, no peer, 4×A vs 4×B, ~80% huge pages under `defrag=madvise`):** `struct` `114.30 → 117.28 tok/s` (**+2.6%**, `68.46 → 66.51 ms/w`, −2.85%), `prose` `74.93 → 76.60 tok/s` (**+2.2%**, `29.75 → 28.59 ms/w`, −3.9%), `conv` `72.85 → 75.93 tok/s` (+4.2%, +11 VRAM slots from freed graph VRAM shifted `dl 1.57→2.19`), `pp16384` `4178.1 → 4192.1 tok/s` (+0.34%). Full tables in [docs/ada-optimizations.md](docs/ada-optimizations.md).
 
 - **Native `sm_89` wide verify windows (`dense_tc_wide.cu` + `dense_sk.cu` Ada routing, 2026-12-09):**
   - Tuned `dense_sk.cu` `dense_sk_mma_kernel` tile selection for Ada's 80 SMs (`out I8ROW` `4096×2048`: `T=16/32/128/224` `25.9/41.8/35.9/51.6` → **`15.8/15.8/28.0/39.9 µs`**, beating `native_mmvq` everywhere; `q I8ROW` `T=224` `78.3 µs` vs `86.8 µs` `native_mmvq`).
