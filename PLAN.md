@@ -18,21 +18,20 @@ This file holds the current plan of scheduled work for `basalt-ada`. Read it bef
 
 ## Open adaptation work
 
-1. **W8A8 prefill products past 8 tokens (`i8_gemm.cu`):**
-   - Currently `gemv_kernel` (`T <= 8`) is live on Ada; `gemm_kernel` (TMA ring) refuses below `sm_90`.
-   - **Next:** Design a native Ada `cp.async` ring matching exact `int32` bits, then microbench against Blackwell and the card's GB/s limit.
-2. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
+1. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
    - Both units are `#if BASALT_CUDA_CC >= 120`; Ada falls back to native `hc8` int8 copies (and refuses FP8 HC packs at load).
    - **Next:** Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` design.
-3. **Wide verify windows (`dense_tc.cu`, `T > 8`):**
+2. **Wide verify windows (`dense_tc.cu`, `T > 8`):**
    - Single-matrix `I8ROW` Ada arms landed (`72e1fcae4`, bitwise exact, 1.2–3.3× over `dense_sk` chunking), but are not yet at the fork bar: activations `x` are re-read from L2 via 4-byte `__ldg` per 16-row tile (`q I8ROW` T=224: 205 µs vs 87 µs `native_mmvq`), `nslot = 1` prevents intra-CTA staging overlap, and narrow `n_out` (`kv I8ROW`, 32 tiles on 80 SMs) under-utilizes the GPU.
    - **Next:** Stage/vectorize `x` and widen output-row span per `x` pass; add split-K for narrow `n_out`; implement Ada wide arms for S-quant types and `dense_tc_pair` (currently still chunking at `<= 8` columns).
-4. **Deferred / low priority:**
+3. **Deferred / low priority:**
    - **Multi-chunk cache-plan width alignment** (remainder of `hc_down` width-invariance work): `hc_down` `320 × 10240` thin kernel is landed and tuned (`1aee92ad7`, 34.7 µs at T=512; `prefill_width_test` green; pre-existing T=300 59.2 µs narrow-bucket oddity noted). Remaining multi-chunk cache-plan alignment is deferred (diminishing returns vs decode speedups).
    - **Unexplained +20–30 % baseline jump (2026-12-06 → 2026-12-09)** on `UD-Q5_K_XL` with pipelines off (`42.08/60.05/41.85` → `50.45/78.10/50.00` tok/s): likely upstream sync + box state; worth investigating only if doing baseline archaeology.
 
 ## Recently completed
 
+- **Native `sm_89` W8A8 `cp.async.cg` ring (`i8_gemm.cu`, 2026-12-09):**
+  Replaced the `sm_89` refusal past `T = 8` with a native cooperative `cp.async.cg` + bank-conflict-free swizzled SMEM + software-pipelined `ldmatrix`/`mma.sync.aligned.m16n8k32.s8` kernel (`Big 128×256×128 ST=2`, `Mid 128×128×128 ST=3`, `Small 64×128×64 ST=4 2 CTAs/SM`, `Tiny 32×128×64 ST=3 3 CTAs/SM`; 0 spills across all configs; ~4.7 s `nvcc` TU compile). Re-enabled the full `i8_gemm_epilogue_test` suite on `sm_89` (100% bitwise exact vs CPU reference across all routes, epilogues, split-K, stream-K, persistent, and `--stress 100` concurrent copy traffic; `sm_120` compile verified). Verified on RTX 4080 SUPER (320 W): `142.3 ms` for 16K read shapes (`GDN in-proj` 2375 µs = 355 TOP/s vs cuBLASLt 2421 µs; K-sweep 1.75–1.82 µs/stage = 369–383 TOP/s, 95% of cuBLASLt's 399 TOP/s peak; `Head` T=16/32/64 687/682/671 GB/s, 93% of 736 GB/s GDDR6X peak, beating cuBLASLt). Full numbers in [docs/ada-optimizations.md](docs/ada-optimizations.md).
 - **Fused HC read + `mid_chain` with native `sm_89` FN `out` projection (`08869f32d`, 2026-12-09):**
   Re-landed both `sm_89` `cp.async.cg` pipelines and added `DenseTcLayout::split1` (MT=2 2-tile-parallel 8-warp compute + 4-slot `cp.async.cg` chunk-ring, `qkv`-first split `-4` on `G >= R_HV + 16`) and `tile` support in `mid_chain.cu` (`dense_tc.cu` untouched, 5/5 bitwise green). Verified on 4080 SUPER: `k_mid` Q8_0 T=8 cold 119.7 µs (540 GB/s, 87 % of DRAM limit); end-to-end A/B on `UD-Q4_K_XL` (0 SSD spills) **+2.3 / +3.7 / +3.0 %** (`struct` −2.69 ms/window), `UD-Q5_K_XL` `struct` **+3.3 %** (−2.62 ms/window). Full tables in [docs/ada-optimizations.md](docs/ada-optimizations.md).
 

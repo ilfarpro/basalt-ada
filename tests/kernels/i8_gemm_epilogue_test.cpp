@@ -266,18 +266,9 @@ int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64
 // three or four (the copy at the third stage), partial token and row tiles, the few-token tiles, 128 x 128 tiles, the
 // workspace's K split and stream-K (their token counts found for this card), and outputs the 16-byte stores do not fit
 // (a row stride or a first row off 16 bytes), which keep the pair stores, and which a K split's finishing pass stores.
-// An sm_89 build has no TMA ring: it checks the read shapes at the GEMV's token count and none of the tile paths.
 int cpu_parity_all() {
     std::mt19937 rng(23);
     int bad = 0;
-#if BASALT_CUDA_CC < 90
-    //  Past the GEMV's tokens the unit refuses the product and i8_gemm.cu's launch exits, so the read shapes are put
-    //  through the CPU parity on the GEMV route - the card's own route - and the tile routes below (the persistent,
-    //  tiny, small and mid tiles, the K split, stream-K) are Blackwell's ring and are not asked of this build.
-    for (const Shape& sh : read_shapes())
-        bad += cpu_parity(sh.name, i8::kGemvMaxT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
-    return bad;
-#else
     for (const Shape& sh : read_shapes()) bad += cpu_parity(sh.name, kT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
     void* ws = nullptr;
     const size_t ws_bytes = 64ull << 20;
@@ -331,7 +322,6 @@ int cpu_parity_all() {
         bad += cpu_parity(c.name, c.T, c.K, c.rows, c.pad, c.base, c.ws ? ws : nullptr, c.ws ? ws_bytes : 0, c.want, rng);
     CK(cudaFree(ws));
     return bad;
-#endif
 }
 
 int per_cta(const std::vector<int64_t>& rows) {
@@ -428,12 +418,6 @@ int main(int argc, char** argv) {
     }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device\n"); return 77; }
-#if BASALT_CUDA_CC < 90
-    std::printf("i8_gemm_epilogue_test: an sm_%d build has no TMA ring (the tiles past the GEMV are Blackwell's\n"
-                "    fast path, the unit refuses them): the epilogues are checked on the GEMV route alone, the\n"
-                "    card's own route for products up to %d tokens\n",
-                BASALT_CUDA_CC, basalt::prefill::i8::kGemvMaxT);
-#endif
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
     int bad = 0;
@@ -454,9 +438,6 @@ int main(int argc, char** argv) {
         const size_t ws_bytes = 64ull << 20;
         CK(cudaMalloc(&ws, ws_bytes));
         for (const int64_t T : {1, 5, 8, 24, 100, 300, 1000, 4700, 5000}) {
-#if BASALT_CUDA_CC < 90   // past the GEMV the ring is the only route: skip those sizes, as the note says
-            if (T > i8::kGemvMaxT) continue;
-#endif
             std::vector<float> xh((size_t) T * K);
             for (auto& v : xh) v = nd(rng);
             CK(cudaMalloc(&xf, xh.size() * 4));
@@ -540,13 +521,8 @@ int main(int argc, char** argv) {
         for (auto& v : h) v = nd(rng);
         CK(cudaMemcpy(f, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaDeviceSynchronize());
-        // no workspace: Tiny (up to 32 tokens), Small (under 128), then the tile the planner's waves pick (Mid, Big);
-        // on an 89 build the GEMV is the only route (up to kGemvMaxT tokens), so the repeat covers its lengths
-#if BASALT_CUDA_CC < 90
-        const int64_t lens[] = {1, 5, (int64_t) i8::kGemvMaxT};
-#else
+        // no workspace: Tiny (up to 32 tokens), Small (under 128), then the tile the planner's waves pick (Mid, Big)
         const int64_t lens[] = {24, 100, 600, TMAX};
-#endif
         for (const int64_t T : lens) {
             i8::quantize(f, i8::In::F32, T, K, K, act, nullptr);
             CK(cudaDeviceSynchronize());
@@ -587,14 +563,7 @@ int main(int argc, char** argv) {
         CK(cudaFree(d1)); CK(cudaFree(d2)); CK(cudaFreeHost(host));
         CK(cudaStreamDestroy(s1)); CK(cudaStreamDestroy(s2));
     }
-    if (bench) {
-#if BASALT_CUDA_CC < 90
-        // the bench's products (T 16739) run the tile ring, Blackwell's fast path: an sm_89 build has no TMA ring
-        std::printf("skip: the bench reads\n");
-#else
-        run_bench();
-#endif
-    }
+    if (bench) run_bench();
     std::printf(bad ? "FAILED\n" : "all passed\n");
     return bad ? 1 : 0;
 }

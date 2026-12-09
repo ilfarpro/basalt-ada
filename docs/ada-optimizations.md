@@ -385,3 +385,23 @@ overlapping `z` on 32 SMs with `rec` on 48 SMs) and `tile` support, re-landing `
 | `UD-Q4_K_XL` | ON (`hc_fused` + `mid_chain` w/ `out`) | **72.30 ± 0.94 (+2.3%)** | **112.44 ± 1.63 (+3.7%) / 68.59 ms (−2.69 ms)** | **74.16 ± 0.35 (+3.0%)** | 0 SSD spills, arena 69329 MiB, accept 70.9 / 97.5 / 64.3%; prose T=1 17.51 → 16.63 ms |
 | `UD-Q5_K_XL` | OFF (`6430dfbb59`) | 50.45 ± 0.22 | 78.10 ± 0.06 / 98.96 ms | 50.00 ± 1.56 | 1751 SSD spills, accept 71.9 / 97.9 / 64.0% |
 | `UD-Q5_K_XL` | ON (`hc_fused` + `mid_chain` w/ `out`) | 51.12 ± 1.63 (+1.3%) | **80.70 ± 0.22 (+3.3%) / 96.34 ms (−2.62 ms)** | 53.21 ± 1.36 (+6.4%) | 1493 SSD spills, accept 68.8 / 98.2 / 66.8%; struct −0.51 ms vs prior `out=false` ON (96.85 ms) |
+
+
+## Native `sm_89` W8A8 `cp.async.cg` ring (`i8_gemm.cu`, 2026-12-09)
+
+Replaced the `BASALT_CUDA_CC < 90` refusal in `src/prefill/i8_gemm.cu` with a cooperative `cp.async.cg` + bank-conflict-free swizzled SMEM + software-pipelined `ldmatrix`/`mma.sync.aligned.m16n8k32.s8` kernel (all warps participate in staging and compute, single base pointer + bitmask, precomputed SMEM bases folding per-tile displacements into `LDSM`/`LDGSTS` immediates, token/row scales riding in `cp.async` group 0; 0 spills across all 4 configs: `Big 128×256×128 ST=2` 234 regs, `Mid 128×128×128 ST=3` 151 regs, `Small 64×128×64 ST=4 2 CTAs/SM` 96 regs, `Tiny 32×128×64 ST=3 3 CTAs/SM` 100 regs; `nvcc --time` ~4.7 s).
+
+- **Parity & stress (RTX 4080 SUPER, 320 W, `CUDA_VISIBLE_DEVICES=0`):** Full `i8_gemm_epilogue_test` (all `#if BASALT_CUDA_CC < 90` skips removed) green: 0 diffs across all `Store`/`StoreBF16`/`Add` epilogues, all 7 16K shapes vs CPU `int32` reference, persistent 1–4 stages, `tiny`/`small`/`mid`/`split`/`stream-K`, misaligned strides/bases, and `--stress 100` concurrent 64 MiB H2D+D2D copy traffic (`ctest -R i8_gemm_epilogue_test` 10.0 s). `sm_120` compilation verified unbroken.
+- **Microbench vs cuBLASLt INT8 (`CUBLAS_COMPUTE_32I`) on RTX 4080 SUPER (320 W, 736 GB/s GDDR6X theoretical, ~418–458 TOP/s INT8 dense):**
+
+| shape | cuBLASLt INT8 | `i8_gemm` `sm_89` | achieved vs HW / cuBLASLt |
+|---|---|---|---|
+| `GDN in-proj qkv+z` (`16739×12288×2048`, BF16) | 2421.1 µs (348.0 TOP/s) | **2374.9 µs (354.8 TOP/s)** (warm 2488.5 µs) | 97–102% of cuBLASLt |
+| `QSA q/k/v` (`16739×9216×2048`, BF16) | 1825.4 µs (346.2 TOP/s) | **1881.5–1914.7 µs (330–336 TOP/s)** | 95–97% of cuBLASLt |
+| `GDN ssm_out` (`16739×2048×4096`, BF16) | 776.7 µs (361.6 TOP/s) | **843.8–865.7 µs (324–333 TOP/s)** | 90–92% of cuBLASLt (6.4% 13.1→14 wave quant) |
+| K-sweep `16739×12288` (`s` per 128-K stage) | 399.3 TOP/s (`K=4096`) | **1.751 µs FP32 (383.3 TOP/s) / 1.820 µs BF16 (368.7 TOP/s)** | 92–96% of cuBLASLt |
+| 16K read total (7 shapes, 170 launches) | — | **142.28 ms** (warm 144.40 ms) | down from 166.6 ms v1 |
+| `Tiny T=24 N=2048 K=4096` (no ws / ws) | 15.1 µs (26.7 TOP/s) | **13.0 µs (669 GB/s) / 7.2 µs (ws, L2)** | 116% / 210% of cuBLASLt |
+| `Small T=100 N=2048 K=4096` (ws) | 15.2 µs (110.7 TOP/s) | **14.1 µs (118.7 TOP/s, 681 GB/s)** | 108% of cuBLASLt |
+| `Mid T=256 N=2048 K=4096` (no ws / ws) | 17.6 µs (243.9 TOP/s) | **30.3 µs / 24.7 µs (173.9 TOP/s)** | 71% of cuBLASLt |
+| `Head T=16/32/64 N=152064 K=4096` (623 MB DRAM) | 950.7 µs @ T=32 (655 GB/s) | **920.4 / 941.5 / 987.4 µs (687 / 682 / 671 GB/s)** | **91–93% of 736 GB/s GDDR6X peak (beats cuBLASLt)** |
