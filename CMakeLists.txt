@@ -939,6 +939,7 @@ endif()
 if(PEER_ADA)
   set_source_files_properties(
     src/models/qwen4exp/kernels/dense_tc.cu
+    src/models/qwen4exp/kernels/dense_tc_wide.cu
     src/models/qwen4exp/kernels/qsa_mid.cu
     src/models/qwen4exp/kernels/verify_kernels.cu
     PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")

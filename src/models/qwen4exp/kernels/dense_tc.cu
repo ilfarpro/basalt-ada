@@ -11,6 +11,9 @@
 // Persistent: block b takes tiles b, b + G, ...; their chunks stream through one ring of S slots (16-byte cp.async
 // per thread, issued S - 1 chunks ahead across tile boundaries, the first ones before the grid dependency wait:
 // weights are constant).  The q8_1 columns are read through L1.
+#ifndef FZ_DEV_ONLY
+#include "dense_tc_wide.hpp"
+#endif
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
@@ -1630,6 +1633,7 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     else launch_s<TYPE, 3, 1, 1>(w, x, y, n_in, n_out, ncols, s);
 }
 
+#if BASALT_CUDA_CC >= 90
 // the wide int8-row launch (dense_tc_wide_nb_kernel) of one matrix (m1.n_out 0) or a pair; the tree as the shape takes
 // it alone
 template<int Q, int TREE, int NW>
@@ -1702,6 +1706,7 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
     if (n_in % 1024 == 0 && few) return launch_wide<2, kWideS2, 16>(m0, m1, x, n_in, ncols, s);
     launch_wide<1, kWideS1, 16>(m0, m1, x, n_in, ncols, s);
 }
+#endif
 
 #endif
 }  // namespace
@@ -1770,9 +1775,29 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
-    // the wide kernels: cp.async.bulk staging on sm_90+, dtc_stage_rows' cp.async arm below it (the wide kernels'
-    // note).  The tree follows the narrow window's route: launch_wide_one mirrors the layout, and on Ada it takes
-    // dense_sk's tree on the dense_sk shapes.
+#if BASALT_CUDA_CC < 90
+    if (ncols > kMaxCols && dense_tc_wide_ada_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
+        DenseTcLayout lay = DenseTcLayout::none;
+        switch (type) {
+            case 12: lay = layout_of<12>(w, n_in, n_out); break;
+            case 13: lay = layout_of<13>(w, n_in, n_out); break;
+            case 14: lay = layout_of<14>(w, n_in, n_out); break;
+            case 21: lay = layout_of<21>(w, n_in, n_out); break;
+            case 11: lay = layout_of<11>(w, n_in, n_out); break;
+            case 42: lay = layout_of<42>(w, n_in, n_out); break;
+            case 8: lay = layout_of<8>(w, n_in, n_out); break;
+            case kNativeI8Row: lay = layout_of<kNativeI8Row>(w, n_in, n_out); break;
+            default: lay = layout_of<23>(w, n_in, n_out); break;
+        }
+        const int tree = lay == DenseTcLayout::one ? kDtcWideOne
+                       : lay == DenseTcLayout::tile ? kDtcWideTile
+                       : lay == DenseTcLayout::split2 ? kDtcWideS2
+                       : kDtcWideS1;
+        dense_tc_wide_ada(type, tree, w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
+        return;
+    }
+#else
+    // the wide kernels: cp.async.bulk staging on sm_90+.
     if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
@@ -1782,6 +1807,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         }
         return;
     }
+#endif
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
@@ -1870,14 +1896,16 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         return;
     }
 #endif
-#if BASALT_CUDA_CC < 90   // dense_tc's wide int8-row note above: a pair window runs through dense_sk's two-matrix
-                            // call, which holds the pinned tree for both matrices, for the same reason
-    if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row &&
-        dense_sk_supported(n_in, kMaxCols, n_out0, n_out1, w0, w1, x_q8_1)) {
-        const size_t xrow = (size_t) (n_in / 32) * 36;
-        for (int c0 = 0; c0 < ncols; c0 += kMaxCols)
-            dense_sk(w0, y0 + (size_t) c0 * n_out0, n_out0, w1, y1 + (size_t) c0 * n_out1, n_out1,
-                     (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, n_in, std::min(kMaxCols, ncols - c0), stream);
+#if BASALT_CUDA_CC < 90
+    if (ncols > kMaxCols && dense_tc_wide_ada_ok(t0, w0, x_q8_1, n_in) && dense_tc_wide_ada_ok(t1, w1, x_q8_1, n_in) &&
+        dense_tc_pair_supported(t0, t1, n_in)) {
+        const auto s = (cudaStream_t) stream;
+        if (t0 == t1) {
+            dense_tc_wide_ada_pair(t0, kDtcWideTile, w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, s);
+        } else {
+            dense_tc_wide_ada(t0, kDtcWideTile, w0, x_q8_1, y0, n_in, n_out0, ncols, s);
+            dense_tc_wide_ada(t1, kDtcWideTile, w1, x_q8_1, y1, n_in, n_out1, ncols, s);
+        }
         return;
     }
 #endif

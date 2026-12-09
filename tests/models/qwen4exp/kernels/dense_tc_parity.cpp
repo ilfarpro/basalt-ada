@@ -719,6 +719,18 @@ int main(int argc, char** argv) {
             }
             ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
             ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
+            const Case* gq8 = nullptr; const Case* gz8 = nullptr; const Case* gq6 = nullptr; const Case* gz3 = nullptr;
+            for (const Case& c : CASES) {
+                if (std::strcmp(c.name, "qkv Q8_0") == 0) { gq8 = &c; ok = i8_wide_identity(c, nullptr, s) && ok; }
+                if (std::strcmp(c.name, "out Q8_0") == 0) ok = i8_wide_identity(c, nullptr, s) && ok;
+                if (std::strcmp(c.name, "kv Q8_0") == 0) ok = i8_wide_identity(c, nullptr, s) && ok;
+                if (std::strcmp(c.name, "z Q8_0") == 0) gz8 = &c;
+                if (std::strcmp(c.name, "qkv Q6_K") == 0) { gq6 = &c; ok = i8_wide_identity(c, nullptr, s) && ok; }
+                if (std::strcmp(c.name, "qkv Q4_K") == 0) ok = i8_wide_identity(c, nullptr, s) && ok;
+                if (std::strcmp(c.name, "z IQ3_S") == 0) { gz3 = &c; ok = i8_wide_identity(c, nullptr, s) && ok; }
+            }
+            if (gq8 && gz8) ok = i8_wide_identity(*gq8, gz8, s) && ok;
+            if (gq6 && gz3) ok = i8_wide_identity(*gq6, gz3, s) && ok;
         }
     }
     if (run_bench) {

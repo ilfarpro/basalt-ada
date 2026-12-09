@@ -405,3 +405,24 @@ Replaced the `BASALT_CUDA_CC < 90` refusal in `src/prefill/i8_gemm.cu` with a co
 | `Small T=100 N=2048 K=4096` (ws) | 15.2 µs (110.7 TOP/s) | **14.1 µs (118.7 TOP/s, 681 GB/s)** | 108% of cuBLASLt |
 | `Mid T=256 N=2048 K=4096` (no ws / ws) | 17.6 µs (243.9 TOP/s) | **30.3 µs / 24.7 µs (173.9 TOP/s)** | 71% of cuBLASLt |
 | `Head T=16/32/64 N=152064 K=4096` (623 MB DRAM) | 950.7 µs @ T=32 (655 GB/s) | **920.4 / 941.5 / 987.4 µs (687 / 682 / 671 GB/s)** | **91–93% of 736 GB/s GDDR6X peak (beats cuBLASLt)** |
+
+
+## Native `sm_89` wide verify windows (`dense_tc_wide.cu` + `dense_sk.cu`, 2026-12-09)
+
+1. **`dense_sk.cu` Ada 80-SM routing (`I8ROW`, `n_in = 2048/4096`, single + pair):** Kept `rows >= 2048` on `dense_sk_mma_kernel` past `T = 8` (`32×32` up to `T=64`, `64×64` at `T=65..128`, `128×64` past `T=128`), fixing the `out I8ROW` (`4096×2048`) regression where `T=16/32` fell back to scalar `dp4a` and `T=128/224` re-read weights in narrow `BN=32` tiles.
+2. **`dense_tc_wide.cu` (all 8 GGUF quant types + `I8ROW` + `dense_tc_pair`, `T > 8`):** Dedicated TU (`nvcc --time` ~9.2 s, 0 stack growth, `sm_120` compile verified) staging both 512-value weight chunks and padded (`592 B`/col, 0 bank conflicts, hardware zero-filled tail columns) `q8_1` activation chunks through a double-buffered `cp.async.cg` ring. Each weight block is unpacked once and reused across `NCG` column groups, replaying all 4 exact reduction trees (`tile`, `one`, `split1`, `split2`). Dispatch tuned for Ada (`MT=1, BN=16/32` for `n_out <= 1024`; `MT=2, BN=16/32` at `T <= 32`; `MT=4/3, BN=32` at `T <= 64` for 16/12 warps/SM; `MT=2, BN=48` at `T > 64` for weight-heavy `Q8_0`/`Q6_K`/`I8ROW`, `MT=4, BN=32` for compute/unpack-heavy `Q4_K`/`Q5_K`/`Q3_K`/`Q2_0`/`IQ4_XS`/`IQ3_S`).
+
+- **Parity (RTX 4080 SUPER, 320 W, `CUDA_VISIBLE_DEVICES=0`):** `ctest -R '^(dense_tc_parity|mid_chain|qsa_mid_parity|hc_fused_parity)'` **7/7 passed** (46.1 s); `dense_tc_parity` 0 diffs across all 49 shapes (`T=1..40`), all 15 pairs (`T=1..40`), `swiglu_down`, and `T=41..256` bitwise identity on `I8ROW` + GGUF single/pair shapes (`qkv/out/kv Q8_0`, `qkv Q6_K`, `qkv Q4_K`, `z IQ3_S`, `qkv+z Q8_0`, `qkv Q6_K + z IQ3_S`).
+- **Microbench (`dense_tc_parity --bench-only`, L2-cold graph replays, RTX 4080 SUPER, 320 W):**
+
+| shape | T | `native_mmvq` (µs) | old 8-col `dtc` (µs) | **new `dtc` (µs / GB/s)** | speedup vs old / vs `native` |
+|---|---|---|---|---|---|
+| `qkv Q8_0` (`2560×10240`, 27.9 MB) | 16 / 32 / 64 / 128 / 224 | 53.4 / 116.9 / 214.5 / 409.1 / 704.7 | 65.2 / 107.3 / 191.3 / 360.2 / 616.0 | **42.8 (651) / 47.0 (593) / 76.8 (363) / 131.1 (213) / 210.3 (132)** | **1.5–2.9× / 1.3–3.4×** |
+| `out Q8_0` (`6144×2560`, 16.7 MB) | 16 / 32 / 64 / 128 / 224 | 36.9 / 67.9 / 121.1 / 227.2 / 384.4 | 41.4 / 71.3 / 131.0 / 250.8 / 430.2 | **26.3 (637) / 28.2 (593) / 48.5 (345) / 73.5 (227) / 118.3 (141)** | **1.6–3.6× / 1.4–3.3×** |
+| `q Q8_0` (`2560×12288`, 33.4 MB) | 16 / 32 / 64 / 128 / 224 | 64.0 / 141.7 / 256.9 / 491.7 / 848.7 | 78.6 / 130.7 / 234.2 / 442.0 / 753.3 | **50.1 (668) / 54.6 (612) / 91.1 (367) / 153.6 (218) / 251.0 (133)** | **1.6–3.0× / 1.3–3.4×** |
+| `qkv Q6_K` (`2560×10240`, 21.5 MB) | 16 / 32 / 64 / 128 / 224 | 64.0 / 116.5 / 222.0 / 444.5 / 775.5 | 56.2 / 97.4 / 180.8 / 354.8 / 616.9 | **34.5 (624) / 43.0 (501) / 73.8 (291) / 137.9 (156) / 220.6 (97)** | **1.6–2.8× / 1.9–3.5×** |
+| `out Q6_K` (`6144×2560`, 12.9 MB) | 16 / 32 / 64 / 128 / 224 | 37.4 / 67.6 / 125.1 / 246.0 / 422.1 | 35.9 / 65.7 / 128.5 / 244.3 / 424.1 | **20.8 (620) / 23.4 (552) / 34.6 (373) / 71.5 (180) / 119.0 (108)** | **1.7–3.7× / 1.8–3.6×** |
+| `qkv Q4_K` (`2560×10240`, 14.7 MB) | 16 / 32 / 64 / 128 / 224 | 49.3 / 119.8 / 228.6 / 443.7 / 772.5 | 43.9 / 81.7 / 154.8 / 303.2 / 525.4 | **26.0 (567) / 44.4 (332) / 73.2 (202) / 138.8 (106) / 234.4 (63)** | **1.7–2.2× / 1.9–3.3×** |
+| `z IQ3_S` (`2560×6144`, 6.8 MB) | 16 / 32 / 64 / 128 / 224 | 51.0 / 104.1 / 211.9 / 446.3 / 782.9 | 30.5 / 55.7 / 105.1 / 204.3 / 353.0 | **17.1 (395) / 29.9 (226) / 51.7 (131) / 85.9 (79) / 141.4 (48)** | **1.8–2.5× / 3.0–5.5×** |
+| `out I8ROW` (`4096×2048`, 8.4 MB) | 16 / 32 / 64 / 128 / 224 | 17.8 / 19.0 / 22.0 / 27.4 / 40.1 | 25.9 / 41.8 / 18.6 / 35.9 / 51.6 (prev) | **15.8 (532) / 15.8 (532) / 18.7 (449) / 28.0 (300) / 39.9 (210)** | **1.0–2.6× vs prev / 1.0–1.2× vs `native`** |
+| `q I8ROW` (`2048×8192`, 16.8 MB) | 16 / 32 / 64 / 128 / 224 | 38.3 / 29.2 / 30.6 / 46.4 / 86.8 | 46.8 / 85.4 / 163.0 / 320.3 / 554.3 | **26.4 (637) / 26.5 (634) / 26.9 (625) / 44.0 (382) / 78.3 (215)** | **1.8–7.1× vs 8-col / 1.05–1.45× vs `native`** |
