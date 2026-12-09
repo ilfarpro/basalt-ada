@@ -38,6 +38,21 @@ bool Verifier::tile_layer(int64_t l) const {
     return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
            L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
 }
+
+uint64_t Verifier::dm_peer_bytes(const ModelGeometry& g) {
+    if (g.dense()) return 0;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const int64_t ff = (lay.native && !lay.fmt.empty()) ? lay.fmt[0].n_ff : g.n_ff;
+    const uint64_t le = (uint64_t) g.n_layers * (uint64_t) g.n_expert;
+    const uint64_t ptab = le * 8u;
+    const uint64_t layout_b = (uint64_t) g.n_layers * sizeof(basalt::kernels::NativeExpertLayout);
+    const uint64_t pscr = basalt::kernels::dec_moe_peer_scratch_bytes((int) g.n_embd, (int) ff);
+    // warm_router copies quantized router codes (1 B/elem) and per-row float scales for every layer onto the peer
+    const uint64_t router_b = le * (uint64_t) g.n_embd + le * 4u;
+    // persistent peer kernel module, lookup tables, stream and allocator rounding
+    constexpr uint64_t kPeerModuleBytes = 16ull << 20;
+    return ptab + layout_b + pscr + router_b + kPeerModuleBytes;
+}
 using namespace verify_detail;
 
 // The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)

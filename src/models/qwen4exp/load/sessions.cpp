@@ -453,7 +453,10 @@ int sessions(Context& context) {
                 if (basalt::core::KvArena* a = mtp.store_arena(b)) bslot_ss[0][(size_t) b]->kv_extra.push_back(a);
             if (basalt::core::KvArena* a = mtp.store_arena(mtp.main_store())) {
                 ss.kv_extra.push_back(a);
-                if (!a->map(std::min<int64_t>(kv_floor, ss.max_cells), err)) { basalt::log::error("basalt generate", "%s", err.c_str()); return 1; }
+                if (!slot0_is_solo && !a->map(std::min<int64_t>(kv_floor, ss.max_cells), err)) {
+                    basalt::log::error("basalt generate", "%s", err.c_str());
+                    return 1;
+                }
             }
         }
     }
@@ -467,6 +470,12 @@ int sessions(Context& context) {
     }
     const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole
+    // In pooled elastic mode, slot 0 starts unbacked like the other slots so its idle KV cells go to the expert cache
+    // until a request backs them (warm_prompt_path and idle kv_release unmap slot 0 to 0 cells anyway).
+    if (kv_floor > 0 && o.batch > 0 && slot0_is_solo && !basalt::core::session_kv_unmap(ss, 0, err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
     const bool mtp_on = !o.mtp.empty();
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so

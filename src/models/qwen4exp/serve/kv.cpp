@@ -14,6 +14,7 @@ int64_t QfnEngine::tracked_kv_vram() const {
         for (const auto& slot : bslot_ss[0])
             if (slot.get() != &ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
+    if (wide_sampler_ready_) bytes += basalt::kernels::sampler_wide_bytes((int) n_vocab);
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
         const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -54,15 +55,21 @@ int64_t QfnEngine::cache_floor_slots() {
     return std::min<int64_t>(f, xcache.full_slots());
 }
 
-// The reserve as actually charged: the loader raises a small asked reserve to hold the room the first prompt still
-// loads into it, and that room is the MMQ's - the KV strip stops here, not at the asked figure.  The batch windows
-// follow the loader's raise; the runtime does not know which slot is solo, and staying above them is the safe side.
+// The reserve as actually charged: cache_size counts what loads after the cache beside o.vram_reserve_mib,
+// so the elastic KV stops at the configured reserve (never below the driver's floor).
 int64_t QfnEngine::elastic_floor_mib() const {
-    int64_t owed = kLazyKernelsMib + basalt::program::serve::vram_floor_mib();
-    // a start holds one set of window-graph room back, whatever the slots (the loader's `late_room`);
-    // the runtime does not know which slot is solo, and staying above them is the safe side
-    if (o.batch >= 2) owed += kSlotWindowsMib;
-    return std::max<int64_t>(o.vram_reserve_mib, owed);
+    return std::max<int64_t>(o.vram_reserve_mib, (int64_t) basalt::program::serve::vram_floor_mib());
+}
+
+bool QfnEngine::ensure_wide_sampler(std::string& e) {
+    if (wide_sampler_ready_) return true;
+    if (kv_floor > 0 && stages.empty()) {
+        const uint64_t need = basalt::kernels::sampler_wide_bytes((int) n_vocab);
+        if (need > 0 && !graph_room(need, e, "wide sampler")) return false;
+    }
+    if (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))) return false;
+    wide_sampler_ready_ = true;
+    return true;
 }
 
 // The elastic KV's ceiling: the cells all sessions can back together before the expert cache would go below its

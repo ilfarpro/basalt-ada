@@ -80,10 +80,11 @@ int cache_size(Context& context) {
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
-        const int64_t peer_room = (int64_t) f1 - (((int64_t) std::max(o.peer_reserve_mib, 128) << 20) +
-                                                  ((int64_t) kLazyKernelsMib << 20) +   // the tier's kernels load on its first rows
+        const uint64_t peer_pf = peer_prompt_bytes();
+        const int64_t peer_room = (int64_t) f1 - (((int64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20) +
+                                                  (int64_t) basalt::core::Verifier::dm_peer_bytes(g) +
                                                   (int64_t) basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + hs +
-                                                  (int64_t) peer_prompt_bytes());
+                                                  (int64_t) peer_pf + (peer_pf > 0 ? (int64_t) serve::kPeerPromptRuntimeBytes : 0));
         // CUDA0's cache: its free memory less the reserve and what loads after the cache
         const int64_t cache0 = std::max<int64_t>(0, (int64_t) f0 - (((int64_t) o.vram_reserve_mib + 1024) << 20));
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
@@ -96,7 +97,9 @@ int cache_size(Context& context) {
     uint64_t kv_unbacked = 0;
     if (kv_floor > 0) {
         auto add = [&](const basalt::core::SessionState& s) {
-            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            const uint64_t full = basalt::core::session_kv_bytes_for(s, s.max_cells);
+            const uint64_t mapped = basalt::core::session_kv_mapped_bytes(s);
+            if (full > mapped) kv_unbacked += full - mapped;
         };
         add(ss);
         if (!bslot_ss.empty())
@@ -152,12 +155,12 @@ int cache_size(Context& context) {
         if (o.serve) {
             late_b += (int64_t) serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) first_b += (int64_t) serve::kPromptLateBytes;
-            if (stages.empty()) {   // one card: it holds the head, and its start captures the solo windows' graphs
+            if (stages.empty()) {   // one card: it holds the head, and its start captures one solo window graph set
                 late_b += (int64_t) (serve::kHistSlots * sizeof(int32_t));   // the penalty history (QfnEngine::init_verify)
-                // the home session's set (Verifier::warm_graphs) and the first slot's (QfnEngine::warm_solo_graphs)
-                late_b += (int64_t) serve::kSoloGraphBytes * (slot0_is_solo ? 2 : 1);
-                // the sampler's sorted rows, which the first request with a long list takes
-                first_b += (int64_t) basalt::kernels::sampler_wide_bytes((int) n_vocab);
+                // pooled mode captures slot 0's solo set (QfnEngine::warm_solo_graphs); non-pooled captures home_ss_ (Verifier::warm_graphs)
+                late_b += (int64_t) serve::kSoloGraphBytes;
+                // the sampler's sorted rows: reserved upfront only on a cache that cannot shrink (elastic KV yields via graph_room)
+                if (kv_floor <= 0) first_b += (int64_t) basalt::kernels::sampler_wide_bytes((int) n_vocab);
             }
             if (*context.mtp_on) late_b += (int64_t) serve::kDraftGraphBytes;   // MtpDrafter::prewarm
         }
@@ -386,7 +389,7 @@ int cache_size(Context& context) {
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
     // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
     if (kv_floor > 0) {
-        const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        const bool windows = o.batch >= 2 && !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
             (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
             (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
@@ -483,7 +486,7 @@ int cache_size(Context& context) {
     if (kv_tail_slots > 0)
         basalt::log::info("basalt generate", "elastic KV: %lld cells backed per session, the other %.2f GiB of KV are "
                              "the expert cache's last %lld slots until a request needs them",
-                     (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
+                     (long long) basalt::core::session_kv_cells(ss), (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
     if (o.expert_cache > 0) {
         basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
                      (long long) xcache.slots(), xcache.gib());

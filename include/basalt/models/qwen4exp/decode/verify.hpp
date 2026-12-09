@@ -290,6 +290,9 @@ public:
     /// The peer bytes the head split by vocabulary loads after the peer's expert tier is filled, for a head of
     /// `row_bytes` per row and native `type`, windows of up to max_t tokens; 0 when the split is not taken.
     static int64_t hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1);
+    /// The peer bytes `Verifier::dm_init` allocates on a peer card after its expert tier is filled (pointer table,
+    /// layout, scratch, router warm-up copy, and persistent kernel module overhead).
+    static uint64_t dm_peer_bytes(const ModelGeometry& g);
     /// The head is split for its two-stage screen (a Q8_0 head, a peer slower than CUDA0): the peer's bytes are taken
     /// before its expert tier is filled.
     static bool hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1);

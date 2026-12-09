@@ -55,8 +55,10 @@ int cache_fill(Context& context) {
     auto card_room = [&](int dev, int cur) -> uint64_t {
         size_t pfree = 0, ptotal = 0;
         if (cudaSetDevice(dev) != cudaSuccess || basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) return 0;
-        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
-                                 (dev == o.peer_device ? peer_prompt_bytes() : 0) +
+        const uint64_t pf_b = dev == o.peer_device ? peer_prompt_bytes() : 0;
+        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20) +
+                                 pf_b + (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0) +
+                                 basalt::core::Verifier::dm_peer_bytes(g) +
                                  basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
                                  (dev == o.peer_device ? (uint64_t) peer_split_bytes(cur) : 0);
         return (uint64_t) pfree > reserve ? (uint64_t) pfree - reserve : 0;

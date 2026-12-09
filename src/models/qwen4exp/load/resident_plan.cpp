@@ -109,13 +109,25 @@ int resident_plan(Context& context) {
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
+    uint64_t planned_peer_excl_pin = 0;   // estimated pinned RAM bytes when open_peer runs before resident_load
     auto open_peer = [&]() -> int {
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
-        // the RAM copy, when it is registered after the start's pass, maps itself on each card then
-        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
-        const uint64_t first_keep = (uint64_t) peer_split_bytes(d0) + peer_prompt_bytes();
+        // the RAM copy, when it is registered after the start's pass, maps itself on each card then; with
+        // --peer-exclusive open_peer runs before resident_load, so fall back to the planned RAM copy bytes
+        uint64_t pin_bytes = context.src->pin_pending();
+        if (pin_bytes == 0 && o.resident_cpu_experts && o.resident_pin) pin_bytes = planned_peer_excl_pin;
+        if (o.serve && o.prompt_cache > 0) {
+            const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
+            const uint64_t cp_each = basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
+            pin_bytes += checkpoint_topup(0, cp_each, limit, o.prompt_cache, o.batch);
+        }
+        const uint64_t pin_map = basalt::core::pin_mapping_bytes(pin_bytes);
+        const uint64_t pf_b = peer_prompt_bytes();
+        const uint64_t dm_b = o.serve ? basalt::core::Verifier::dm_peer_bytes(g) : 0;
+        const uint64_t first_keep = (uint64_t) peer_split_bytes(d0) + pf_b +
+                                    (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0);
         TierPeers::Open in;
         in.profile = &profile;
         in.main = &xcache;
@@ -126,9 +138,9 @@ int resident_plan(Context& context) {
         in.n_expert = g.n_expert;
         in.n_embd = g.n_embd;
         in.n_ff = g.n_ff;
-        in.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) << 20;
-        in.keep = [pin_map, first_keep](size_t card) -> uint64_t {
-            return ((card == 1 ? first_keep : 0) + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
+        in.reserve = (uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20;
+        in.keep = [pin_map, first_keep, dm_b](size_t card) -> uint64_t {
+            return ((card == 1 ? first_keep : 0) + dm_b + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
         };
         // the prompt stages, when the split is still wanted with its stages laid out (prompt_split cuts their layers)
         in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
@@ -270,6 +282,12 @@ int resident_plan(Context& context) {
         const bp::AutoPlan plan = bp::choose_auto(in);
         auto_resident_bytes = plan.resident_bytes;
         if (plan.peer_exclusive_src == bp::AutoSource::Auto) o.peer_exclusive = plan.peer_exclusive;
+        {
+            const uint64_t room = in.ram_available > in.floor_bytes ? in.ram_available - in.floor_bytes : 0;
+            const uint64_t want = in.complement_peer_excl + in.extra_peer_excl;
+            const uint64_t cap = o.resident_budget > 0 ? o.resident_budget : room;
+            planned_peer_excl_pin = std::min(want, cap);
+        }
         const cpu::PoolAffinity affinity = plan.pool_affinity == bp::AutoAffinity::All    ? cpu::PoolAffinity::All
                                            : plan.pool_affinity == bp::AutoAffinity::PCores ? cpu::PoolAffinity::PCores
                                                                                             : cpu::PoolAffinity::Auto;

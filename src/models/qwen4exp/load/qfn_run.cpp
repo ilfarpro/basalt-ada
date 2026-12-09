@@ -5,6 +5,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -220,11 +221,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
     const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
-    {   // the unset value is the option's default spare
+    {   // the unset value is the option's default spare (a dedicated headless compute card needs only its floor)
+        const int default_vram_mib = !o.vram_reserve_given && basalt::core::device_is_headless(-1)
+            ? vram_floor_mib() : o.vram_reserve_mib;
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
-                                                                                         o.vram_reserve_mib, vram_floor_mib());
+                                                                                         default_vram_mib, vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
+    }
+    if (!o.peer_devices.empty()) {
+        bool all_headless = !o.peer_reserve_given;
+        for (const int d : o.peer_devices) all_headless = all_headless && basalt::core::device_is_headless(d);
+        if (all_headless) o.peer_reserve_mib = peer_floor_mib();
+        else if (o.peer_reserve_mib < peer_floor_mib()) o.peer_reserve_mib = peer_floor_mib();
     }
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;

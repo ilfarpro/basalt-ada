@@ -547,7 +547,14 @@ private:
     uint64_t row_hash(int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (qfn_solo.cpp)
-    int64_t pool_headroom() const { return bslot_ss.empty() || turns ? 0 : (int64_t) kGraphHeadroom; }   ///< device memory a pool keeps free for window graphs
+    int64_t pool_headroom() const {
+        if (o.batch <= 1 || bslot_ss.empty() || turns || batch_graphs_warm) return 0;
+        const uint64_t cap = std::min<uint64_t>(kGraphHeadroom, (uint64_t) std::max(ver.max_t(), 0) * basalt::core::Verifier::kBatchGraphBytes);
+        const uint64_t charged = ver.batch_graph_charge();
+        return charged >= cap ? 0 : (int64_t) (cap - charged);
+    }   ///< device memory a multi-slot pool keeps free for uncaptured batch window graphs
+    bool wide_sampler_ready_ = false;
+    bool ensure_wide_sampler(std::string& e);
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }

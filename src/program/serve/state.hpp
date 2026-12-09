@@ -83,8 +83,11 @@ struct SlotWin;
 // fails such an allocation instead needs room only for what is allocated after loading (lazily loaded kernels, graphs,
 // a streaming state's residency map).
 inline constexpr int kVramStallMib = 256;
-inline constexpr int kVramFloorMib = 128;
+inline constexpr int kVramFloorMib = 64;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
+inline constexpr int kPeerStallMib = 128;
+inline constexpr int kPeerFloorMib = 64;
+inline int peer_floor_mib() { return basalt::platform::gpu_memory_pages() ? kPeerStallMib : kPeerFloorMib; }
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {

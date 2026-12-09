@@ -48,6 +48,43 @@ inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
     return true;
 }
 
+/// True when `dev` (-1: current device) is a dedicated headless discrete GPU on a non-paged driver: NVML reports no
+/// active display, display mode off, and zero running graphics processes. Conservative false whenever NVML cannot tell.
+inline bool device_is_headless(int dev = -1) {
+    if (basalt::platform::gpu_memory_pages()) return false;
+    int d = dev;
+    if (d < 0 && cudaGetDevice(&d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, d) != cudaSuccess || integrated != 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
+    static const auto init = lib.sym<int (*)()>("nvmlInit_v2");
+    static const bool ready = init != nullptr && init() == 0;
+    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto disp_active = lib.sym<int (*)(void*, unsigned int*)>("nvmlDeviceGetDisplayActive");
+    const auto disp_mode = lib.sym<int (*)(void*, unsigned int*)>("nvmlDeviceGetDisplayMode");
+    auto gfx_procs = lib.sym<int (*)(void*, unsigned int*, void*)>("nvmlDeviceGetGraphicsRunningProcesses_v3");
+    if (!gfx_procs) gfx_procs = lib.sym<int (*)(void*, unsigned int*, void*)>("nvmlDeviceGetGraphicsRunningProcesses_v2");
+    char bus[32] = {};
+    void* h = nullptr;
+    if (!ready || !by_bus || !disp_active || !disp_mode || cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    unsigned int active = 1, mode = 1;
+    if (by_bus(bus, &h) != 0 || disp_active(h, &active) != 0 || disp_mode(h, &mode) != 0) return false;
+    if (active != 0 || mode != 0) return false;
+    if (gfx_procs) {
+        unsigned int count = 0;
+        const int rc = gfx_procs(h, &count, nullptr);
+        // NVML_SUCCESS (0) with count==0 means no graphics clients; NVML_ERROR_INSUFFICIENT_SIZE (7) means >=1 client.
+        if (rc != 0 || count != 0) return false;
+    }
+    return true;
+}
+
 /// An integrated GPU's free memory: the RAM this process can get (`host_available`, platform::available_memory), at
 /// most the total; the runtime's own reading where the host gives none (0).
 ///

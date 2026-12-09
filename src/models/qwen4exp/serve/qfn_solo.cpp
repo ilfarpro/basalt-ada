@@ -129,7 +129,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
-        (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
+        !ensure_wide_sampler(e))
         return {Status::Error, e};
     // the penalty histories: one row of hist_n per window row, -1 in front
     const int hn = r.history != nullptr ? r.history_len : 0;
