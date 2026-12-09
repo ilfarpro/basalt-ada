@@ -103,24 +103,30 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
     int failures = 0;
     constexpr float kSentinel = -9876.5f;
     const int nts[] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13};
-    for (int nt : nts) {
-        std::vector<float> got((size_t) kMaxNt * rows, kSentinel);
-        float* op[kMaxNt];
-        for (int t = 0; t < kMaxNt; ++t) op[t] = got.data() + (size_t) t * rows;
-        const int r0 = rows > 10 ? 3 : 0;
-        const int r1 = rows > 10 ? rows - 4 : rows;
-        kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
-        size_t diff = 0;
-        for (int t = 0; t < kMaxNt; ++t) {
-            for (int r = 0; r < rows; ++r) {
-                const size_t idx = (size_t) t * rows + r;
-                const float want = (t < nt && r >= r0 && r < r1) ? ref[idx] : kSentinel;
-                if (std::memcmp(&got[idx], &want, sizeof(float)) != 0) ++diff;
+    const bool has_vnni = cpu_avxvnni_ok();
+    for (int mode = 0; mode < (has_vnni ? 2 : 1); ++mode) {
+        const char* tag = mode == 0 ? "base" : "vnni";
+        auto fn = mode == 0 ? kq256_rows_base : kq256_rows_vnni;
+        for (int nt : nts) {
+            std::vector<float> got((size_t) kMaxNt * rows, kSentinel);
+            float* op[kMaxNt];
+            for (int t = 0; t < kMaxNt; ++t) op[t] = got.data() + (size_t) t * rows;
+            const int r0 = rows > 10 ? 3 : 0;
+            const int r1 = rows > 10 ? rows - 4 : rows;
+            fn((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
+            size_t diff = 0;
+            for (int t = 0; t < kMaxNt; ++t) {
+                for (int r = 0; r < rows; ++r) {
+                    const size_t idx = (size_t) t * rows + r;
+                    const float want = (t < nt && r >= r0 && r < r1) ? ref[idx] : kSentinel;
+                    if (std::memcmp(&got[idx], &want, sizeof(float)) != 0) ++diff;
+                }
             }
-        }
-        if (diff != 0) {
-            std::printf("FAIL %s rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), rows, cols, nt, diff);
-            ++failures;
+            if (diff != 0) {
+                std::printf("FAIL %s (%s) rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), tag, rows, cols,
+                            nt, diff);
+                ++failures;
+            }
         }
     }
 
@@ -322,9 +328,14 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
 void run_bench() {
     const int rows = 1024;
     const int cols = 5120;
-    std::printf("\n=== AVX2 Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
-                rows, cols);
-    std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "kq256_us", "kq_GB/s", "speedup");
+    const bool has_vnni = cpu_avxvnni_ok();
+    std::printf("\n=== AVX2%s Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
+                has_vnni ? " + AVX-VNNI" : "", rows, cols);
+    if (has_vnni)
+        std::printf("%-8s %4s %10s %10s %10s %10s %8s %8s\n", "Format", "nt", "ggml_us", "base_us", "vnni_us",
+                    "vnni_GB/s", "vs_ggml", "vs_base");
+    else
+        std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "kq256_us", "kq_GB/s", "speedup");
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                                GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
     for (ggml_type type : types) {
@@ -341,8 +352,9 @@ void run_bench() {
 
         for (int nt : {1, 2, 3, 4, 6, 8}) {
             const int reps = nt <= 2 ? 8 : 4;
-            kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
-            std::vector<double> g_ms, k_ms;
+            kq256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            if (has_vnni) kq256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            std::vector<double> g_ms, b_ms, v_ms;
             for (int trial = 0; trial < 5; ++trial) {
                 auto t0 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it) {
@@ -353,18 +365,33 @@ void run_bench() {
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it) {
-                    kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    kq256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
                 }
                 auto t2 = std::chrono::steady_clock::now();
+                if (has_vnni) {
+                    for (int it = 0; it < reps; ++it) {
+                        kq256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    }
+                }
+                auto t3 = std::chrono::steady_clock::now();
                 g_ms.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
-                k_ms.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+                b_ms.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+                if (has_vnni) v_ms.push_back(std::chrono::duration<double, std::micro>(t3 - t2).count() / reps);
             }
             std::sort(g_ms.begin(), g_ms.end());
-            std::sort(k_ms.begin(), k_ms.end());
-            const double us_g = g_ms[2], us_k = k_ms[2];
-            const double gbs = weight_bytes / (us_k * 1e3);
-            std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, us_g, us_k, gbs,
-                        us_g / us_k);
+            std::sort(b_ms.begin(), b_ms.end());
+            const double us_g = g_ms[2], us_b = b_ms[2];
+            if (has_vnni) {
+                std::sort(v_ms.begin(), v_ms.end());
+                const double us_v = v_ms[2];
+                const double gbs = weight_bytes / (us_v * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.1f %10.2f %7.2fx %7.2fx\n", ggml_type_name(type), nt, us_g,
+                            us_b, us_v, gbs, us_g / us_v, us_b / us_v);
+            } else {
+                const double gbs = weight_bytes / (us_b * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, us_g, us_b, gbs,
+                            us_g / us_b);
+            }
         }
     }
 }
