@@ -501,8 +501,9 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    being by design); then item 5's cp.async mid chain design.
 5. **Fused HC read + mid chain (`hc_fused.cu` + `mid_chain.cu`):** native `sm_89` cooperative `cp.async.cg` pipelines
    implemented on `merge-upstream-2026-12-08b` (`88f61d1f6`, `dce46d760`) for both Flash-Next (`2560/48`) and A3B
-   (`2048/32`) shapes; awaiting sm_89 build, parity (`hc_fused_parity`, all four `mid_chain*` tests), and decode
-   benchmark on the RTX 4080 SUPER. Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
+   (`2048/32`) shapes; built and parity-green on the RTX 4080 SUPER (see the 2026-12-08b section: one `ldmatrix`
+   `volatile` fix, one unreproducible rare `h` float). Decode benchmark against the 2026-12-06 baseline still open.
+   Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
    `prefill_width_test` are green; diminishing returns vs decode speedups).
 
 ### Host health
@@ -625,3 +626,23 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   2. Run `ctest -R 'hc_fused_parity|mid_chain'` (all 5 should now run and pass instead of skipping with 77).
   3. Microbench (`hc_fused_parity --bench`, `mid_chain_parity --bench`) and end-to-end decode A/B on
      `Qwen3.8-FN-UD-Q5_K_XL.basalt` against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose 41.85 tok/s).
+- **Built and parity-green on the 4080 SUPER (2026-12-09):** `ctest -R 'hc_fused_parity|mid_chain'` 5/5 on a full
+  rebuild. The two pipeline commits were not correct as authored; one root cause, fixed in `a30243bc0`: `ldmatrix`
+  was a bare `asm("ldmatrix…")` — non-`volatile`, no `"memory"` clobber — so the shared read was invisible to the
+  scheduler, which hoisted it above `cp.async.wait_group 0` + `__syncwarp()` and fed the tensor cores stale smem.
+  `hc_fused_parity` red and `mid_chain_parity` off by 1.07e9 bytes (`mid_chain.cu` includes `hc_fused.cu`, so the
+  mid chain's hc phases carried the same defect). Fix: an `ldsm_x4()` helper (`volatile` + `"memory"`) at both the
+  `I8` and the f16 site. Swept `src/`+`include/` for the class — only register-only ALU/mma asm stays
+  non-`volatile`; the four `qsa_*` `cp.async` helpers have `volatile` but no `"memory"` clobber and need the same
+  verdict. Hot T=1 fused read 13.4 µs vs 21.4 µs on the old path (523 GB/s), read+router 19.5 vs 27.6 µs.
+- **`mid_chain_parity` rare-diff triage — closed unreproducible.** After the fix one case (`grid 0`, T1-T8, ×20)
+  showed 4 differing bytes — one float in `h`, abort word clear — out of ~160 launches of that case. ~500k further
+  launches (2 magnitude runs, 4 plain reps, one 100-iter run, eight 40-iter hammers, 4 amplifier runs) returned
+  bitwise. Both amplifiers negative: forcing `__ldg` on the three `a.qkv` reads really changed codegen (+378
+  `LDG.E.CONSTANT`) and produced no new events, so a non-coherent read of the peer-written `qkv` is not the
+  mechanism; and a position probe found no duplicate or overlapping `h` writer (S=128 ⇒ one `ltid` spans exactly
+  one head, `write_qk = rank == 0 && head < a.h_k`) while the compare's `snap` sits behind a stream sync. No audited
+  path carries a wrong *value* to `h` alone — every `yv`/`yq`/`yk` feeds both `h` and the smem staging — so the two
+  survivors (lost store, misaddressed store) would be invisible or move two elements. Left as a ~1-in->30k-launch
+  event, sm_89-vs-upstream still undecided (GPU1 is sm_120 and busy). Next lever if it recurs: the
+  never-exercised `MCP_RECFLAGS` per-tile flag wait (`mid_chain.cu:309`). Item 3 (microbench + decode A/B) pending.
