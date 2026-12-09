@@ -503,7 +503,9 @@ FP8 mma, cluster-scope fences. Gated the way the fork gates every Blackwell-only
    implemented on `merge-upstream-2026-12-08b` (`88f61d1f6`, `dce46d760`) for both Flash-Next (`2560/48`) and A3B
    (`2048/32`) shapes; built and parity-green on the RTX 4080 SUPER (see the 2026-12-08b section: one `ldmatrix`
    `volatile` fix, one unreproducible rare `h` float). Microbenched: fused read 1.54-3.0×, mid chain at 78-82 % of
-   the three-kernel path on Q6_K and at parity on Q8_0. Decode benchmark against the 2026-12-06 baseline still open.
+   the three-kernel path on Q6_K and at parity on Q8_0. Decode against the 2026-12-06 baseline: conv 52.36 vs
+   42.08, struct 80.15 vs 60.05, prose 50.27 vs 41.85 tok/s (+24 / +33 / +20 %) — see the 2026-12-08b section for
+   why that row is a no-regression + win signal rather than a kernel-only delta.
    Item 4's remaining multi-chunk cache-plan width alignment is deferred (kernels and
    `prefill_width_test` are green; diminishing returns vs decode speedups).
 
@@ -622,7 +624,8 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   `effa27c79`. Conflicts resolved in `cache_size.cpp` and `qfn_solo.cpp`; CUDA diff audited clean for `sm_89`.
 - Landed native `sm_89` cooperative `cp.async.cg` pipelines for `hc_fused.cu` (`88f61d1f6`) and `mid_chain.cu`
   (`dce46d760`) covering both Flash-Next (`N=2560, HV=48`) and A3B (`N=2048, HV=32`).
-- **Pending on the RTX 4080 SUPER box (authored on macOS, not yet compiled/tested):**
+- **Was pending on the RTX 4080 SUPER box (authored on macOS, not compiled/tested); all three done 2026-12-09,
+  results in the bullets below:**
   1. Build `-DCMAKE_CUDA_ARCHITECTURES=89` (`Release`, `BUILD_TESTING=ON`).
   2. Run `ctest -R 'hc_fused_parity|mid_chain'` (all 5 should now run and pass instead of skipping with 77).
   3. Microbench (`hc_fused_parity ITERS`, `mid_chain_parity ITERS`, `mid_chain_parity --a3b-bench` — neither binary
@@ -636,7 +639,8 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   mid chain's hc phases carried the same defect). Fix: an `ldsm_x4()` helper (`volatile` + `"memory"`) at both the
   `I8` and the f16 site. Swept `src/`+`include/` for the class — only register-only ALU/mma asm stays
   non-`volatile`; the four `qsa_*` `cp.async` helpers have `volatile` but no `"memory"` clobber and need the same
-  verdict. Hot T=1 fused read 13.4 µs vs 21.4 µs on the old path (523 GB/s), read+router 19.5 vs 27.6 µs.
+  verdict. Hot T=1 fused read 13.4 µs vs 21.4 µs on the old path (523 GB/s), read+router 19.5 vs 27.6 µs (the
+  microbench bullet below is the row taken on the final committed codegen).
 - **`mid_chain_parity` rare-diff triage — closed unreproducible.** After the fix one case (`grid 0`, T1-T8, ×20)
   showed 4 differing bytes — one float in `h`, abort word clear — out of ~160 launches of that case. ~500k further
   launches (2 magnitude runs, 4 plain reps, one 100-iter run, eight 40-iter hammers, 4 amplifier runs) returned
@@ -669,5 +673,21 @@ replays the main card's kernels on CUDA1, the split of one capability, and CUDA1
   broke. Recommended follow-up, not yet landed: add the `"memory"` clobber to those ~10 one-line helpers (a
   semantics-preserving constraint that costs scheduling freedom, so it needs the six affected suites plus their
   benches, and it belongs in its own commit, not in this one). Owner decision 2026-12-09: record only, do not land.
-- Still pending: the end-to-end decode A/B against the 2026-12-06 baseline (conv 42.08, struct 60.05, prose
-  41.85 tok/s).
+- **End-to-end decode A/B against the 2026-12-06 baseline — done, the change is a large win.** Same harness, model
+  and card as the baseline row (`-t conv,struct,prose -r 2 --seed 7 --gpu 0 -o json -- --kv int8` from the repo
+  root, serve stopped, stamp `b8a3bb94ef`, Release / CUDA 13.5.37 / driver 620.73.04, 320 W limit, logs
+  `/tmp/ab-2026-12-09`): conv **52.36 ±2.79** tok/s vs 42.08 (+24.4 %), struct **80.15 ±0.58** vs 60.05 (+33.5 %),
+  prose **50.27 ±0.12** vs 41.85 (+20.1 %). Clocks are not the cause — `sm_mhz_after` 2730 and `mem_mhz_after`
+  11251 match the baseline's exactly. The inside-window numbers point at the pipeline: struct spends 91.0-91.9 ms
+  of a 96.3-97.4 ms window in `mix_verify` with 93.6-94.6 % of its windows at T=8, conv's `verify_ms_by_t` runs
+  21.6 ms at T1 up to 93.8 ms at T8.
+- **Odd about that row, so read it as a no-regression + win signal, not as a controlled kernel-only delta:** the
+  draft behaviour differs — conv accepts 72.66 % at draft_len 2.02 against the baseline's 63.5 % at 2.65, prose
+  63.60 % at 1.77 against 53.6 % at 2.48 (struct unchanged: 98.04 % / 6.90 against 97.5 % / 6.95). The accepted
+  tokens per pass are if anything *fewer* here (conv 2.47-2.49 against ~2.68 and prose 2.12-2.14 against ~2.33,
+  struct the same, by `1 + accept · draft_len`), so the gain is not longer accepted runs; still the two runs do
+  not walk identical token sequences, and the baseline came from another checkout (`d8a76fb780-dirty`) in
+  different memory state (here `context 8306`, `arena_mib 78243`, `vram_free_mib` 806 against 286,
+  `expert_cache_mib` 8557, 1917 experts spilled to the SSD, peer tier 0.0 GiB, RAM 83 %), with engine ready in 36 s
+  against 20 s and prose rep 2 ending on `finish: length` at 1200 tokens where rep 1 stopped. A controlled pair
+  needs this same checkout rebuilt with `88f61d1f6` + `dce46d760` reverted — open, not scheduled.
