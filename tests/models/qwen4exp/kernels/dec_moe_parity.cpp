@@ -234,6 +234,335 @@ void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vecto
     if (!ok) ++g_fail;
 }
 
+// Dedicated K-quant peer kernel parity (vs monolithic dm_peer_kernel, native_expert_grouped, CPU double reference,
+// warm-up on/off, and width/position invariance across T = 1, 3, 8, kVerifyDmMaxT) plus optional cold-L2 microbench.
+void check_kq_peer_kernel(int d, int l, const K::NativeExpertLayout& L, const std::vector<uint8_t>& blobs,
+                          const uint8_t* d_blobs, int nx, const std::vector<float>& x_base, bool do_bench,
+                          cudaStream_t s, std::mt19937& rng) {
+    ck(cudaSetDevice(d), "kq dev");
+    const int b_mono = K::dec_moe_peer_blocks(false, false);
+    const int b_kq = K::dec_moe_peer_blocks(false, true);
+    if (b_mono <= 0 || b_kq <= 0) {
+        std::printf("  peer kq (device %d) layer %2d: FAIL (blocks mono=%d kq=%d)\n", d, l, b_mono, b_kq);
+        ++g_fail;
+        return;
+    }
+    constexpr int TMAX = K::kVerifyDmMaxT;
+    constexpr int NR = 5;   // ring 0: n_peer=0; rings 1..4: T=1, 3, 8, TMAX
+    const int Ts[NR] = {3, 1, 3, 8, TMAX};
+    const int pos_t0[NR] = {-1, 0, 1, 5, 9};
+    const size_t row_q8 = (size_t) (H / 32) * 36;
+    const size_t xq_stride = (size_t) TMAX * row_q8;
+
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x12((size_t) TMAX * H);
+    const size_t copy_n = std::min(x12.size(), x_base.size());
+    std::memcpy(x12.data(), x_base.data(), copy_n * sizeof(float));
+    for (size_t i = copy_n; i < x12.size(); ++i) x12[i] = nd(rng);
+    float* d_x12 = dmal<float>(x12.size());
+    ck(cudaMemcpy(d_x12, x12.data(), x12.size() * 4, cudaMemcpyHostToDevice), "kq x12");
+    uint8_t* d_xq12 = dmal<uint8_t>(xq_stride);
+    K::quantize_q8_1_rows(d_x12, TMAX, H, d_xq12, s);
+    ck(cudaStreamSynchronize(s), "kq q8");
+    const std::vector<uint8_t> xq12_h = down(d_xq12, xq_stride);
+
+    std::vector<unsigned long long> ptab((size_t) (NR + 1) * NE, 0ull);
+    for (int ly = 0; ly <= NR; ++ly)
+        for (int e = 0; e < NE; ++e)
+            ptab[(size_t) ly * NE + e] = (unsigned long long) (d_blobs + (size_t) (e % nx) * L.bytes);
+    unsigned long long* d_ptab = dmal<unsigned long long>(ptab.size());
+    ck(cudaMemcpy(d_ptab, ptab.data(), ptab.size() * 8, cudaMemcpyHostToDevice), "kq ptab");
+    std::vector<K::NativeExpertLayout> lays((size_t) (NR + 1), L);
+    K::NativeExpertLayout* d_lay = dmal<K::NativeExpertLayout>(NR + 1);
+    ck(cudaMemcpy(d_lay, lays.data(), lays.size() * sizeof(K::NativeExpertLayout), cudaMemcpyHostToDevice), "kq lay");
+    void* pscr = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes((int) H, (int) FF));
+    ck(cudaMemset(pscr, 0, K::dec_moe_peer_scratch_bytes((int) H, (int) FF)), "kq scr");
+    unsigned int* parr = dmal<unsigned int>(16);
+
+    std::vector<int8_t> rqh((size_t) (NR + 1) * NE * H);
+    std::vector<float> rsh((size_t) (NR + 1) * NE * (H / 32));
+    for (auto& v : rqh) v = (int8_t) ((int) (rng() % 255) - 127);
+    for (auto& v : rsh) v = 1e-3f * (float) (1 + rng() % 100);
+    int8_t* d_rq = dmal<int8_t>(rqh.size());
+    float* d_rs = dmal<float>(rsh.size());
+    ck(cudaMemcpy(d_rq, rqh.data(), rqh.size(), cudaMemcpyHostToDevice), "kq rq");
+    ck(cudaMemcpy(d_rs, rsh.data(), rsh.size() * 4, cudaMemcpyHostToDevice), "kq rs");
+
+    K::DmRing* h_rings = hmap<K::DmRing>(NR);
+    uint8_t* h_xq = hmap<uint8_t>((size_t) NR * xq_stride);
+    uint32_t* h_words = hmap<uint32_t>(64);
+    float* h_rows = hmap<float>((size_t) K::kDmCap * H);
+    uint32_t* h_diag = hmap<uint32_t>(K::kDmDiagWords);
+    unsigned long long* h_st = hmap<unsigned long long>((size_t) NR * 8);
+
+    std::vector<std::vector<int>> ring_peer_rows(NR);
+    for (int r = 0; r < NR; ++r) {
+        h_rings[r] = K::DmRing{};
+        h_rings[r].n_tok = Ts[r];
+        h_rings[r].layer = r;
+        uint8_t* xr = h_xq + (size_t) r * xq_stride;
+        for (int t = 0; t < Ts[r]; ++t) {
+            const int src_t = (t == pos_t0[r]) ? 0 : (t == 0 && pos_t0[r] > 0) ? pos_t0[r] : t;
+            std::memcpy(xr + (size_t) t * row_q8, xq12_h.data() + (size_t) src_t * row_q8, row_q8);
+        }
+        if (r == 0) {
+            h_rings[r].n_peer = 0;
+            continue;
+        }
+        int n_peer = 0, other = 0;
+        for (int t = 0; t < Ts[r]; ++t) {
+            const bool is_ref = t == pos_t0[r];
+            for (int j = 0; j < KK; ++j) {
+                const int idx = t * (int) KK + j;
+                int eid = 0, kd = 2;
+                if (is_ref) {
+                    eid = j;
+                    kd = 2;
+                } else if (j == KK - 1) {
+                    eid = (int) KK - 1;   // shared across all Ts[r] tokens (tests group size up to TMAX)
+                    kd = 2;
+                } else if (other < j) {
+                    eid = j;              // tests group sizes 1, 2, ..., KK-1
+                    kd = 2;
+                } else {
+                    eid = (int) KK + other * (int) KK + j;
+                    kd = (j % 3 == 0) ? 0 : (j % 3 == 1 ? -1 : 2);
+                }
+                h_rings[r].ids[idx] = eid;
+                h_rings[r].kind[idx] = kd;
+                if (kd == 2) {
+                    ++n_peer;
+                    ring_peer_rows[r].push_back(idx);
+                }
+            }
+            if (!is_ref) ++other;
+        }
+        h_rings[r].n_peer = n_peer;
+    }
+
+    auto run_rings = [&](bool use_kq, bool warm) {
+        std::vector<std::vector<float>> out_per_ring(NR);
+        std::memset(h_words, 0, 256);
+        std::memset(h_diag, 0, K::kDmDiagWords * 4);
+        std::memset(h_st, 0, (size_t) NR * 8 * sizeof(unsigned long long));
+        ck(cudaMemsetAsync(parr, 0, 64, s), "kq arr");
+        K::DmPeerArgs pa;
+        pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride;
+        pa.seq_m = h_words + 16; pa.done_m = h_words + 32; pa.rows_m = h_rows;
+        pa.ptr = d_ptab; pa.lay = d_lay; pa.n_expert = (int) NE; pa.k = (int) KK;
+        pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = NR;
+        pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag; pa.stamps_m = h_st;
+        if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
+        if (!K::dec_moe_peer_launch(pa, use_kq ? b_kq : b_mono, s, false, use_kq)) {
+            std::printf("  peer kq (device %d) layer %2d: launch FAIL (kq=%d warm=%d)\n", d, l, (int) use_kq, (int) warm);
+            ++g_fail;
+            return out_per_ring;
+        }
+        for (int r = 0; r < NR; ++r) {
+            std::memset(h_rows, 0xff, (size_t) K::kDmCap * H * sizeof(float));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            const uint32_t flags = (h_rings[r].n_peer > 0 ? 1u << 28 : 0u) | (warm ? 1u << 29 : 0u);
+            *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1u) | ((uint32_t) Ts[r] << 16) | flags;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (h_rings[r].n_peer > 0) {
+                while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1u) {
+                    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 5.0) {
+                        *(volatile uint32_t*) (h_words + 16) = UINT32_MAX;
+                        std::printf("  peer kq (device %d) layer %2d: HANG ring %d (%s)\n",
+                                    d, l, r, K::dec_moe_peer_diag(h_diag).c_str());
+                        ++g_fail;
+                        break;
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                out_per_ring[r].assign(h_rows, h_rows + (size_t) K::kDmCap * H);
+            } else {
+                while (*(volatile unsigned long long*) (h_st + r * 8 + 1) == 0ull) {
+                    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 5.0) {
+                        *(volatile uint32_t*) (h_words + 16) = UINT32_MAX;
+                        std::printf("  peer kq (device %d) layer %2d: HANG empty ring %d (%s)\n",
+                                    d, l, r, K::dec_moe_peer_diag(h_diag).c_str());
+                        ++g_fail;
+                        break;
+                    }
+                }
+            }
+        }
+        ck(cudaStreamSynchronize(s), "kq sync");
+        const std::string dg = K::dec_moe_peer_diag(h_diag);
+        if (!dg.empty()) {
+            std::printf("  peer kq (device %d) layer %2d: abort %s\n", d, l, dg.c_str());
+            ++g_fail;
+        }
+        return out_per_ring;
+    };
+
+    const auto out_kq = run_rings(true, false);
+    const auto out_kq_warm = run_rings(true, true);
+    const auto out_mono = run_rings(false, false);
+
+    size_t diff_mono = 0, diff_warm = 0, total_vals = 0;
+    for (int r = 1; r < NR; ++r) {
+        if (out_kq[r].empty() || out_mono[r].empty() || out_kq_warm[r].empty()) { ++g_fail; continue; }
+        diff_mono += ndiff_rows(out_kq[r], out_mono[r], ring_peer_rows[r]);
+        diff_warm += ndiff_rows(out_kq[r], out_kq_warm[r], ring_peer_rows[r]);
+        total_vals += ring_peer_rows[r].size() * (size_t) H;
+    }
+    report(d ? "peer kq vs mono (device 1)" : "peer kq vs mono (device 0)", l, diff_mono, total_vals);
+    report(d ? "peer kq warm-up (device 1)" : "peer kq warm-up (device 0)", l, diff_warm, total_vals);
+
+    // Width & position invariance: token pos_t0[r]'s KK expert rows must match Ring 1 (T=1, pos 0) bit for bit.
+    size_t diff_inv = 0, inv_vals = 0;
+    for (int r = 2; r < NR; ++r) {
+        if (out_kq[1].empty() || out_kq[r].empty()) { ++g_fail; continue; }
+        for (int j = 0; j < KK; ++j) {
+            const size_t r1 = (size_t) (pos_t0[1] * KK + j) * H;
+            const size_t rr = (size_t) (pos_t0[r] * KK + j) * H;
+            for (int64_t c = 0; c < H; ++c)
+                diff_inv += std::memcmp(&out_kq[1][r1 + c], &out_kq[r][rr + c], 4) != 0;
+            inv_vals += (size_t) H;
+        }
+    }
+    report(d ? "peer kq width/pos invariance (device 1)" : "peer kq width/pos invariance (device 0)", l, diff_inv, inv_vals);
+
+    // Build Groups for a ring to check native_expert_grouped (Ring 4, T=TMAX) and CPU double ref (Ring 3, T=8).
+    auto build_groups = [&](int r) {
+        Groups G;
+        const int n = Ts[r] * (int) KK;
+        int e = 0;
+        for (int i = 0; i < n; ++i) {
+            if (h_rings[r].kind[i] != 2) continue;
+            bool first = true;
+            for (int j = 0; j < i; ++j) first &= !(h_rings[r].kind[j] == 2 && h_rings[r].ids[j] == h_rings[r].ids[i]);
+            if (!first) continue;
+            G.ptr.push_back(ptab[(size_t) r * NE + h_rings[r].ids[i]]);
+            G.start.push_back(e);
+            for (int j = i; j < n; ++j)
+                if (h_rings[r].kind[j] == 2 && h_rings[r].ids[j] == h_rings[r].ids[i]) {
+                    G.tok.push_back(j / (int) KK);
+                    G.dst.push_back(j);
+                    ++e;
+                }
+        }
+        G.start.push_back(e);
+        return G;
+    };
+    {
+        Groups G4 = build_groups(4);
+        G4.upload();
+        uint8_t* d_xq_r4 = dmal<uint8_t>(xq_stride);
+        ck(cudaMemcpy(d_xq_r4, h_xq + (size_t) 4 * xq_stride, xq_stride, cudaMemcpyHostToDevice), "kq xq4");
+        void* d_gscr = dmal<uint8_t>(K::native_expert_scratch_bytes(K::kDmCap, FF));
+        float* d_gout = dmal<float>((size_t) K::kDmCap * H);
+        ck(cudaMemsetAsync(d_gout, 0xff, (size_t) K::kDmCap * H * 4, s), "kq gout");
+        K::native_expert_grouped(L, G4.d_ptr, G4.d_start, G4.d_n, G4.d_dst, G4.d_tok, K::kDmCap, K::kDmCap,
+                                 d_xq_r4, d_gscr, d_gout, s);
+        ck(cudaStreamSynchronize(s), "kq grouped");
+        const auto ref4 = down(d_gout, (size_t) K::kDmCap * H);
+        report(d ? "peer kq vs grouped T=12 (device 1)" : "peer kq vs grouped T=12 (device 0)", l,
+               ndiff_rows(out_kq[4], ref4, ring_peer_rows[4]), ring_peer_rows[4].size() * (size_t) H);
+        cudaFree(d_xq_r4);
+        cudaFree(d_gscr);
+        cudaFree(d_gout);
+        for (void* p : {(void*) G4.d_ptr, (void*) G4.d_start, (void*) G4.d_n, (void*) G4.d_dst, (void*) G4.d_tok})
+            cudaFree(p);
+    }
+    if (d == 0 && !out_kq[3].empty()) {
+        Groups G3 = build_groups(3);
+        const std::vector<uint8_t> xq_r3(h_xq + (size_t) 3 * xq_stride, h_xq + (size_t) 4 * xq_stride);
+        check_iq_q5_reference(L, blobs, xq_r3, G3, out_kq[3], l, d_blobs);
+    }
+
+    if (do_bench) {
+        constexpr int NPOOL = 64, NB = 16, NG_B = 24;
+        uint8_t* pool = dmal<uint8_t>((size_t) NPOOL * L.bytes);
+        for (int c = 0; c < NPOOL; ++c)
+            ck(cudaMemcpy(pool + (size_t) c * L.bytes, blobs.data() + (size_t) (c % nx) * L.bytes, L.bytes,
+                          cudaMemcpyHostToDevice), "kq bench pool");
+        std::vector<unsigned long long> btab((size_t) NB * NE, 0ull);
+        for (int r = 0; r < NB; ++r)
+            for (int e = 0; e < NPOOL; ++e)
+                btab[(size_t) r * NE + e] = (unsigned long long) (pool + (size_t) e * L.bytes);
+        unsigned long long* d_btab = dmal<unsigned long long>(btab.size());
+        ck(cudaMemcpy(d_btab, btab.data(), btab.size() * 8, cudaMemcpyHostToDevice), "kq btab");
+        std::vector<K::NativeExpertLayout> blays(NB, L);
+        K::NativeExpertLayout* d_blay = dmal<K::NativeExpertLayout>(NB);
+        ck(cudaMemcpy(d_blay, blays.data(), blays.size() * sizeof(K::NativeExpertLayout), cudaMemcpyHostToDevice), "kq blay");
+        K::DmRing* br = hmap<K::DmRing>(NB);
+        uint8_t* bxq = hmap<uint8_t>((size_t) NB * xq_stride);
+        unsigned long long* bst = hmap<unsigned long long>((size_t) NB * 8);
+        auto run_bench_shape = [&](int bt, int ng_b, int entries_per_ring) {
+            for (int r = 0; r < NB; ++r) {
+                br[r] = K::DmRing{};
+                br[r].n_tok = bt;
+                br[r].layer = r;
+                br[r].n_peer = entries_per_ring;
+                std::memcpy(bxq + (size_t) r * xq_stride, xq12_h.data(), (size_t) bt * row_q8);
+                const int base_e = (r * ng_b) % NPOOL;
+                for (int idx = 0; idx < bt * (int) KK; ++idx) {
+                    if (idx < entries_per_ring) {
+                        br[r].ids[idx] = (base_e + idx % ng_b) % NPOOL;
+                        br[r].kind[idx] = 2;
+                    } else {
+                        br[r].ids[idx] = 0;
+                        br[r].kind[idx] = 0;
+                    }
+                }
+            }
+            auto bench_one = [&](bool use_kq, double& exp_us, double& rt_us) {
+                exp_us = 1e30; rt_us = 1e30;
+                for (int rep = 0; rep < 4; ++rep) {
+                    std::memset(h_words, 0, 256);
+                    std::memset(h_diag, 0, K::kDmDiagWords * 4);
+                    ck(cudaMemsetAsync(parr, 0, 64, s), "kq barr");
+                    K::DmPeerArgs pa;
+                    pa.rings_m = br; pa.xq_m = bxq; pa.xq_stride = xq_stride;
+                    pa.seq_m = h_words + 16; pa.done_m = h_words + 32; pa.rows_m = h_rows;
+                    pa.ptr = d_btab; pa.lay = d_blay; pa.n_expert = (int) NE; pa.k = (int) KK;
+                    pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = NB;
+                    pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag; pa.stamps_m = bst;
+                    if (!K::dec_moe_peer_launch(pa, use_kq ? b_kq : b_mono, s, false, use_kq)) std::exit(2);
+                    std::vector<double> rts, exps;
+                    for (int r = 0; r < NB; ++r) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1u) | ((uint32_t) bt << 16) | (1u << 28);
+                        while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1u) {}
+                        const double dt_rt = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                        if (r >= 2) {
+                            rts.push_back(dt_rt);
+                            exps.push_back((double) (bst[r * 8 + 3] - bst[r * 8 + 2]) * 1e-3);
+                        }
+                    }
+                    ck(cudaStreamSynchronize(s), "kq bsync");
+                    std::sort(rts.begin(), rts.end());
+                    std::sort(exps.begin(), exps.end());
+                    if (rep >= 1) {
+                        exp_us = std::min(exp_us, exps[exps.size() / 2]);
+                        rt_us = std::min(rt_us, rts[rts.size() / 2]);
+                    }
+                }
+            };
+            double mono_exp = 0, mono_rt = 0, kq_exp = 0, kq_rt = 0;
+            bench_one(false, mono_exp, mono_rt);
+            bench_one(true, kq_exp, kq_rt);
+            const double bytes_mb = (double) ng_b * (double) L.bytes / 1e6;
+            std::printf("  bench: peer dev %d (T=%d, %d groups, %d ent, %.1f MB/ring): mono (%d blk) %.1f us (%.1f GB/s, rt %.1f us) | "
+                        "kq (%d blk) %.1f us (%.1f GB/s, rt %.1f us)\n",
+                        d, bt, ng_b, entries_per_ring, bytes_mb, b_mono, mono_exp, bytes_mb / (mono_exp * 1e-3), mono_rt,
+                        b_kq, kq_exp, bytes_mb / (kq_exp * 1e-3), kq_rt);
+        };
+        run_bench_shape(3, NG_B, NG_B);             // 24 groups, 1 entry/group (streaming bandwidth ceiling)
+        run_bench_shape(8, NG_B, 8 * (int) KK);     // 24 groups, 8*K entries (3-4 entries/group)
+        for (void* p : {(void*) pool, (void*) d_btab, (void*) d_blay}) cudaFree(p);
+        for (void* h : {(void*) br, (void*) bxq, (void*) bst}) cudaFreeHost(h);
+    }
+
+    for (void* p : {(void*) d_x12, (void*) d_xq12, (void*) d_ptab, (void*) d_lay, pscr, (void*) parr, (void*) d_rq, (void*) d_rs})
+        cudaFree(p);
+    for (void* h : {(void*) h_rings, (void*) h_xq, (void*) h_words, (void*) h_rows, (void*) h_diag, (void*) h_st})
+        cudaFreeHost(h);
+}
+
 double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
@@ -327,7 +656,8 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
     float* ref1 = dmal<float>((size_t) K::kDmCap * H);
     Groups G;
     G.upload();
-    const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42);
+    const bool peer_kq = K::dec_moe_peer_kq_layer_ok(L.gu_type, L.d_type, L.up_type);
+    const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42, peer_kq);
     ck(cudaSetDevice(0), "dev0");
     ck(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking), "stream");
     uint8_t* blob0 = dmal<uint8_t>((size_t) NX0 * L.bytes);
@@ -363,7 +693,7 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
         pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = steps;
         pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag;
         if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
-        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42, peer_kq)) std::exit(2);
         ck(cudaSetDevice(0), "dev0");
     };
     auto stream_wait = [&](int dev, cudaStream_t s, double sec) {
@@ -779,6 +1109,8 @@ int main(int argc, char** argv) {
                     report("peer math (other row)", l, differ, (size_t) e * H);
                 }
             }
+            if (K::dec_moe_peer_kq_layer_ok(gt, dt))
+                check_kq_peer_kernel(d, l, L, blobs, dv[d].blob, NX, x, bench, s, rng);
         }
         ck(cudaSetDevice(0), "dev0");
 
@@ -1558,7 +1890,8 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(d_lay, lays.data(), 64 * sizeof(K::NativeExpertLayout), cudaMemcpyHostToDevice), "lay");
             void* pscr = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes((int) H, (int) FF));
             unsigned int* parr = dmal<unsigned int>(4);
-            const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42);
+            const bool peer_kq = K::dec_moe_peer_kq_layer_ok(L.gu_type, L.d_type, L.up_type);
+    const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42, peer_kq);
             ck(cudaSetDevice(0), "dev0");
             const int T = 3, n = T * (int) KK;
             // one routing for every ring; peer entries guaranteed
@@ -1579,7 +1912,7 @@ int main(int argc, char** argv) {
                     pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                     pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = rings;
                     pa.scratch = pscr; pa.arrive = parr;
-                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42, peer_kq)) std::exit(2);
                     ck(cudaSetDevice(0), "dev0");
                 }
                 for (int r = 0; r < rings; ++r) {
@@ -1659,7 +1992,7 @@ int main(int argc, char** argv) {
                     pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                     pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = RINGS;
                     pa.scratch = pscr; pa.arrive = parr; pa.stamps_m = h_st;
-                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42, peer_kq)) std::exit(2);
                     ck(cudaSetDevice(0), "dev0");
                     std::vector<double> rt;
                     for (int r = 0; r < RINGS; ++r) {
@@ -1715,7 +2048,7 @@ int main(int argc, char** argv) {
                             pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                             pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF;
                             pa.steps = RINGS; pa.scratch = pscr; pa.arrive = parr;
-                            if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                            if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42, peer_kq)) std::exit(2);
                             bool active = false;
                             int quiet = 0;
                             for (int r = 0; r < RINGS; ++r) {
@@ -1831,7 +2164,7 @@ int main(int argc, char** argv) {
                         pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF;
                         pa.steps = RINGS; pa.scratch = pscr; pa.arrive = warr;
                         if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
-                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42, peer_kq)) std::exit(2);
                         ck(cudaSetDevice(0), "dev0");
                         std::vector<double> rt;
                         for (int r = 0; r < RINGS; ++r) {

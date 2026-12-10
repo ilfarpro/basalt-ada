@@ -181,9 +181,16 @@ constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
+/// Whether a layer's expert formats are covered by the dedicated K-quant peer kernel.
+inline bool dec_moe_peer_kq_layer_ok(int gu_type, int d_type, int up_type = -1) {
+    if (up_type >= 0 && up_type != gu_type) return false;
+    const bool gu = gu_type == 12 || gu_type == 13 || gu_type == 14 || gu_type == 8;
+    const bool d = d_type == 6 || d_type == 7 || d_type == 8 || d_type == 13 || d_type == 14;
+    return gu && d;
+}
 /// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
-/// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false);
+/// kernel for a model with Q2_0 gate/up layers; kq: dedicated K-quant kernel; mix: GDN mixer split item.
+int dec_moe_peer_blocks(bool q2 = false, bool kq = false, bool mix = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.
@@ -193,7 +200,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 /// without a peer. The route kernel needs whole 256-value rows.
 bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false, bool kq = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.

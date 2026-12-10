@@ -225,7 +225,8 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
     return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) +
            sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxT * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
+           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) +
+           (size_t) kDmCap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 256;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {
@@ -286,16 +287,17 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
-static const void* dm_peer_fn(bool q2, bool mix = false) {
+static const void* dm_peer_fn(bool q2, bool mix = false, bool kq = false) {
+    if (kq && !q2) return mix ? dm_peer_fn_kq_m1() : dm_peer_fn_kq_m0();
     if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
     return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
 }
 
-int dec_moe_peer_blocks(bool q2) {
+int dec_moe_peer_blocks(bool q2, bool kq, bool mix) {
     int dev = 0, sms = 0, coop = 0, per = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2), kDmThreads, 0) != cudaSuccess) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2, mix, kq), kDmThreads, 0) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
@@ -303,11 +305,11 @@ int dec_moe_peer_blocks(bool q2) {
     return sms * per;
 }
 
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2) {
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2, bool kq) {
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(q2, a.mixl != nullptr),
+    const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(q2, a.mixl != nullptr, kq),
                                                       dim3((unsigned) blocks),
                                                       dim3(kDmThreads), params, 0, (cudaStream_t) stream);
     if (e != cudaSuccess) {

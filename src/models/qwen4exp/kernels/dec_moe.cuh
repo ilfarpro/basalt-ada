@@ -545,7 +545,7 @@ __device__ __forceinline__ void dm_gu_row(const uint8_t* wr, int row, int e0, in
             float s2[2];
             row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, nb, lane, s2, s_grid);
             tail_scale<TG>(s2, sc);
-            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = lane == 0 ? s2[0] : s2[1];
         } else {
             int off[GRP_NC];
 #pragma unroll
@@ -791,7 +791,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                     float s2[2];
                     row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
                     tail_scale<TD>(s2, sc);
-                    if (lane < 2) s_out[(e - e0 + lane) * ROWS + rl] = s2[lane];
+                    if (lane < 2) s_out[(e - e0 + lane) * ROWS + rl] = lane == 0 ? s2[0] : s2[1];
                 } else {
                     int off[GRP_NC];
 #pragma unroll
@@ -824,7 +824,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 float s2[2];
                 row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
                 tail_scale<TD>(s2, sc);
-                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
+                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = t == 0 ? s2[0] : s2[1];
             } else {
                 int off[GRP_NC];
 #pragma unroll
@@ -854,7 +854,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 float s2[2];
                 row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
                 tail_scale<TD>(s2, sc);
-                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
+                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = t == 0 ? s2[0] : s2[1];
             } else {
                 int off[GRP_NC];
 #pragma unroll
@@ -884,7 +884,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 float s2[2];
                 row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
                 tail_scale<TD>(s2, sc);
-                if (lane < 2) s_out[(e - e0 + lane) * ROWS + warp] = s2[lane];
+                if (lane < 2) s_out[(e - e0 + lane) * ROWS + warp] = lane == 0 ? s2[0] : s2[1];
             } else {
                 int off[GRP_NC];
 #pragma unroll
@@ -937,8 +937,9 @@ __device__ __forceinline__ unsigned long long dm_now() {
 // 2 a group of more entries than tokens, 3 released by the host), ring, layer, tokens, block, phase (1 a down wait,
 // 2 a grid barrier), group, count / wanted, the block's groups / entries, the group's entries, a checksum of the ids
 // the block grouped and of the device header.  Thread 0 of a block calls it.
-__device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, uint32_t phase, int g, uint32_t have,
-                         uint32_t want) {
+__device__ void dm_abort_raw(const DmWatch& w, const int32_t* ids, const int32_t* kind, const int32_t* start,
+                             int32_t ng, int32_t ne, uint32_t reason, uint32_t phase, int g, uint32_t have,
+                             uint32_t want) {
     if (atomicCAS(w.abort, 0u, 1u) != 0u) return;
     __threadfence_system();
     *(volatile uint32_t*) w.done_m = 0xffffffffu;   // CUDA0's waits on this window pass
@@ -946,19 +947,25 @@ __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, 
     __threadfence_system();
     if (w.diag_m == nullptr) return;
     uint32_t h0 = 0, h1 = 0;
-    for (int i = 0; sm != nullptr && i < w.n; ++i) {
-        h0 = h0 * 16777619u ^ (uint32_t) sm->ids[i] ^ (uint32_t) sm->kind[i] << 20;
+    for (int i = 0; ids != nullptr && i < w.n; ++i) {
+        h0 = h0 * 16777619u ^ (uint32_t) ids[i] ^ (uint32_t) kind[i] << 20;
         h1 = h1 * 16777619u ^ (uint32_t) __ldcg(w.hdr_ids + i) ^ (uint32_t) __ldcg(w.hdr_ids + kDmCap + i) << 20;
     }
     volatile uint32_t* d = w.diag_m;
     d[1] = w.ring; d[2] = (uint32_t) w.layer; d[3] = (uint32_t) w.n_tok; d[4] = blockIdx.x; d[5] = phase;
     d[6] = (uint32_t) g; d[7] = have; d[8] = want;
-    d[9] = sm != nullptr ? (uint32_t) sm->ng : 0u; d[10] = sm != nullptr ? (uint32_t) sm->ne : 0u;
-    d[11] = sm != nullptr && g >= 0 && g < sm->ng ? (uint32_t) (sm->start[g + 1] - sm->start[g]) : 0u;
+    d[9] = ids != nullptr ? (uint32_t) ng : 0u; d[10] = ids != nullptr ? (uint32_t) ne : 0u;
+    d[11] = start != nullptr && g >= 0 && g < ng ? (uint32_t) (start[g + 1] - start[g]) : 0u;
     d[12] = h0; d[13] = h1;
     __threadfence_system();
     d[0] = reason;
     __threadfence_system();
+}
+
+__device__ __forceinline__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, uint32_t phase, int g,
+                                         uint32_t have, uint32_t want) {
+    if (sm != nullptr) dm_abort_raw(w, sm->ids, sm->kind, sm->start, sm->ng, sm->ne, reason, phase, g, have, want);
+    else dm_abort_raw(w, nullptr, nullptr, nullptr, 0, 0, reason, phase, g, have, want);
 }
 
 // Thread 0's spin until *word >= want (acquire): false when the window was aborted or released meanwhile (the
@@ -1210,31 +1217,33 @@ __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(
 // rows (int8 rows, a prediction only), every token's top k, the predicted experts the peer holds rank by rank (logits,
 // list: the scratch past the counters), then one plain-load pass over those blobs so the next ring's expert reads find
 // them in the L2.  Each part is skipped or cut short once the doorbell is in (kDmWarmGo).  Writes nothing the rings
-// read.  Not inlined: the rings' expert loop keeps its own register allocation.  `a` is taken by value: a reference to
-// the kernel parameter makes ptxas build a local copy that the non-inlined callee reads through an unset base.
-__device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
-                                     uint32_t next, float* logits, unsigned long long* list, unsigned int ring_arrivals) {
+// read.  Not inlined: the rings' expert loop keeps its own register allocation.
+__device__ __noinline__ void dm_warm_impl(unsigned int* arrive, const int8_t* rq_all, const float* rs_all,
+                                          const unsigned long long* ptr, const NativeExpertLayout* lay,
+                                          int n_expert, int n_embd, int k_top, void* sx_buf, int sx_bytes,
+                                          int32_t* w_first, int32_t* w_ids, unsigned long long* w_gptr,
+                                          const block_q8_1* xq, int n_tok, int layer, uint32_t next, float* logits,
+                                          unsigned long long* list, unsigned int ring_arrivals) {
     __shared__ int32_t s_last, s_go;   // block-uniform decisions (go moves while the block reads it)
     __shared__ unsigned int s_n;
-    unsigned int* go = a.arrive + kDmWarmGo;
+    unsigned int* go = arrive + kDmWarmGo;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     constexpr int WB = kDmThreads / 32;
     const int nw = (int) (gridDim.x - 1) * WB, gw = (int) (blockIdx.x - 1) * WB + warp;
-    const int ne = a.n_expert, nblk = a.n_embd / 32, l1 = layer + 1;
-    const bool on = n_tok > 0 && ne <= kDmPredExperts && a.k <= 32 && n_tok * a.k <= kDmCap;
+    const int ne = n_expert, nblk = n_embd / 32, l1 = layer + 1;
+    const bool on = n_tok > 0 && ne <= kDmPredExperts && k_top <= 32 && n_tok * k_top <= kDmCap;
     if (tid == 0) {
         if (on && ring_arrivals != 0u)   // the router pass waits until every block has left the ring
-            while (dm_ld(a.arrive) < ring_arrivals && dm_ld(go) < next && dm_ld(a.arrive + 2) == 0u) __nanosleep(100);
+            while (dm_ld(arrive) < ring_arrivals && dm_ld(go) < next && dm_ld(arrive + 2) == 0u) __nanosleep(100);
         s_go = dm_ld(go) >= next;
     }
     __syncthreads();
     // the predictor reads at most kDmWarmTok tokens' rows, staged in the block's shared memory (int8 values and the
-    // block scales) over the rings' grid, SwiGLU and output buffers
-    constexpr int kSx = (int) (sizeof(sm.grid) + sizeof(sm.hq) + sizeof(sm.out));
-    const int pt = min(min(n_tok, kDmWarmTok), kSx / (a.n_embd + nblk * 4));
+    // block scales) over the caller's scratch buffer
+    const int pt = min(min(n_tok, kDmWarmTok), sx_bytes / (n_embd + nblk * 4));
     if (on && (int) (blockIdx.x - 1) * WB < ne && !s_go) {
-        int8_t* sx = (int8_t*) sm.grid;
-        float* sd = (float*) (sx + (size_t) pt * a.n_embd);
+        int8_t* sx = (int8_t*) sx_buf;
+        float* sd = (float*) (sx + (size_t) pt * n_embd);
         for (int i = tid; i < pt * nblk; i += kDmThreads) {
             const int* xb = (const int*) (xq + i);   // tokens' rows back to back, nblk blocks each
             sd[i] = __half2float(__ushort_as_half((unsigned short) (__ldcg(xb) & 0xffff)));
@@ -1243,21 +1252,21 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
             for (int j = 0; j < 8; ++j) d[j] = __ldcg(xb + 1 + j);
         }
         __syncthreads();
-        const int8_t* rq = a.rq + (size_t) l1 * ne * a.n_embd;
-        const float* rs = a.rs + (size_t) l1 * ne * nblk;
-        const int nc = a.n_embd / 16;   // 16-value chunks a row
+        const int8_t* rq = rq_all + (size_t) l1 * ne * n_embd;
+        const float* rs = rs_all + (size_t) l1 * ne * nblk;
+        const int nc = n_embd / 16;   // 16-value chunks a row
         for (int e = gw; e < ne; e += nw) {
             float acc[kDmWarmTok];
 #pragma unroll
             for (int t = 0; t < kDmWarmTok; ++t) acc[t] = 0.0f;
-            const int4* wr = (const int4*) (rq + (size_t) e * a.n_embd);
+            const int4* wr = (const int4*) (rq + (size_t) e * n_embd);
             for (int c = lane; c < nc; c += 32) {
                 const int4 w = __ldcs(wr + c);
                 const float sw = __ldcs(rs + (size_t) e * nblk + c / 2);
 #pragma unroll
                 for (int t = 0; t < kDmWarmTok; ++t) {
                     if (t < pt) {
-                        const int4 xv = ((const int4*) (sx + (size_t) t * a.n_embd))[c];
+                        const int4 xv = ((const int4*) (sx + (size_t) t * n_embd))[c];
                         int si = __dp4a(w.x, xv.x, 0);
                         si = __dp4a(w.y, xv.y, si); si = __dp4a(w.z, xv.z, si); si = __dp4a(w.w, xv.w, si);
                         acc[t] += sw * sd[t * nblk + c / 2] * (float) si;
@@ -1276,15 +1285,14 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        s_last = atomicAdd(a.arrive + kDmWarmArr, 1u) + 1u == (next - 1u) * (gridDim.x - 1);   // once a ring
+        s_last = atomicAdd(arrive + kDmWarmArr, 1u) + 1u == (next - 1u) * (gridDim.x - 1);   // once a ring
         __threadfence();
         s_go = dm_ld(go) >= next;
     }
     __syncthreads();
     if (s_last && on && !s_go) {   // the last to arrive: the list
-        int32_t* first = (int32_t*) sm.grid;   // restaged by the next ring's experts
-        for (int i = tid; i < kDmPredExperts; i += kDmThreads) first[i] = INT32_MAX;
-        const int k = a.k, n = pt * k;
+        for (int i = tid; i < kDmPredExperts; i += kDmThreads) w_first[i] = INT32_MAX;
+        const int k = k_top, n = pt * k;
         if (warp < pt) {
             float v[kDmPredExperts / 32];
 #pragma unroll
@@ -1307,49 +1315,49 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
 #pragma unroll
                 for (int i = 0; i < kDmPredExperts / 32; ++i)
                     if (ex == lane + i * 32) v[i] = -INFINITY;
-                if (lane == 0) sm.ids[r * pt + warp] = ex;   // rank by rank across the tokens
+                if (lane == 0) w_ids[r * pt + warp] = ex;   // rank by rank across the tokens
             }
         }
         __syncthreads();
-        if (tid < n) atomicMin(first + sm.ids[tid], tid);
+        if (tid < n) atomicMin(w_first + w_ids[tid], tid);
         __syncthreads();
         if (tid < n) {
-            const int e = sm.ids[tid];
-            const unsigned long long p = first[e] == tid ? a.ptr[(size_t) l1 * ne + e] : 0ull;
-            sm.gptr[tid] = p;
+            const int e = w_ids[tid];
+            const unsigned long long p = w_first[e] == tid ? ptr[(size_t) l1 * ne + e] : 0ull;
+            w_gptr[tid] = p;
         }
         __syncthreads();
         if (warp == 0) {
             unsigned int base = 0;
             for (int c = 0; c < n; c += 32) {
                 const int i = c + lane;
-                const unsigned long long p = i < n ? sm.gptr[i] : 0ull;
+                const unsigned long long p = i < n ? w_gptr[i] : 0ull;
                 const unsigned int bal = __ballot_sync(0xffffffffu, p != 0ull);
                 if (p != 0ull) list[base + __popc(bal & ((1u << lane) - 1u))] = p;
                 base += __popc(bal);
             }
             __syncwarp();   // the lanes' list entries before the ring word
             if (lane == 0) {
-                a.arrive[kDmWarmN] = base;
+                arrive[kDmWarmN] = base;
                 __threadfence();
-                atomicMax(a.arrive + kDmWarmRing, next);
+                atomicMax(arrive + kDmWarmRing, next);
             }
         }
     }
     // the touch: wait for the list or the doorbell
     if (tid == 0) {
         unsigned int spins = 0;
-        while (dm_ld(a.arrive + kDmWarmRing) < next && dm_ld(go) < next) {
+        while (dm_ld(arrive + kDmWarmRing) < next && dm_ld(go) < next) {
             __nanosleep(64);
-            if ((++spins & 63u) == 0u && dm_ld(a.arrive + 2) != 0u) break;
+            if ((++spins & 63u) == 0u && dm_ld(arrive + 2) != 0u) break;
         }
         __threadfence();
-        s_n = dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next ? dm_ld(a.arrive + kDmWarmN) : 0u;
+        s_n = dm_ld(go) < next && dm_ld(arrive + kDmWarmRing) >= next ? dm_ld(arrive + kDmWarmN) : 0u;
     }
     __syncthreads();
     const unsigned int nh = s_n;
     if (nh == 0u) return;
-    const unsigned int per = (unsigned int) (a.lay[l1].bytes / 16);   // 16-byte units a blob
+    const unsigned int per = (unsigned int) (lay[l1].bytes / 16);   // 16-byte units a blob
     const unsigned int total = nh * per;
     unsigned int x = 0;
     for (unsigned int u = (unsigned int) gw * 32u + (unsigned int) lane; u < total; u += (unsigned int) nw * 32u) {
@@ -1358,7 +1366,14 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
         x ^= q.x ^ q.w;
         if (dm_ld(go) >= next) break;
     }
-    if (x == 0x9e3779b9u) a.arrive[kDmWarmSink] = x;
+    if (x == 0x9e3779b9u) arrive[kDmWarmSink] = x;
+}
+
+__device__ __forceinline__ void dm_warm(const DmPeerArgs& a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
+                                        uint32_t next, float* logits, unsigned long long* list, unsigned int ring_arrivals) {
+    constexpr int kSx = (int) (sizeof(sm.grid) + sizeof(sm.hq) + sizeof(sm.out));
+    dm_warm_impl(a.arrive, a.rq, a.rs, a.ptr, a.lay, a.n_expert, a.n_embd, a.k, sm.grid, kSx, (int32_t*) sm.grid,
+                 sm.ids, sm.gptr, xq, n_tok, layer, next, logits, list, ring_arrivals);
 }
 
 // The mixer item's projections: rows [0, rows) of w (rb bytes each) against the item's nt q8_1 rows (xs blocks

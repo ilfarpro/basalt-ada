@@ -176,12 +176,15 @@ bool Verifier::dm_init(std::string& err) {
         const OnDevice on(peer_->device());
         d->pdev = peer_->device();
         std::vector<NativeExpertLayout> ls((size_t) g.n_layers);
+        bool kq = g.n_layers > 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
             ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
             d->pq2 |= f.gu_type == 42;
+            kq &= dec_moe_peer_kq_layer_ok(f.gu_type, f.d_type, f.up_type);
         }
-        d->pblocks = dec_moe_peer_blocks(d->pq2);
+        d->pkq = kq;
+        d->pblocks = dec_moe_peer_blocks(d->pq2, d->pkq);
         ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
              basalt::kernels::dec_moe_table_load(d->ps) &&
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -223,7 +226,7 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->pkq) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -242,6 +245,13 @@ bool Verifier::dm_init(std::string& err) {
     if (d->pdev >= 0) {
         hs_init();
         gs_init();
+        if (gs_nk0_ > 0) {
+            const OnDevice on(d->pdev);
+            int sharing_d = 1;
+            for (const DecMoe::XPeer& x : d->xp) sharing_d += x.dev == d->pdev;
+            const int mb = dec_moe_peer_blocks(d->pq2, d->pkq, true);
+            if (mb > 0) d->pblocks = std::min(d->pblocks, std::max(1, mb / sharing_d));
+        }
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;

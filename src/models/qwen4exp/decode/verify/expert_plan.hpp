@@ -60,6 +60,7 @@ struct DecMoe {
     int8_t* rq = nullptr;   ///< the warm-up's predictor: every layer's router in int8, one scale per 32 values (rs)
     float* rs = nullptr;
     bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
+    bool pkq = false;   // every layer's formats are covered by the dedicated K-quant peer kernel
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for
     /// a further peer card: its own residency, ring, doorbell and done word ([0], [16], [32] of h_w as the first's)
     /// and its own persistent window; the FFN input's q8_1 rows and the rows it writes are the first peer's.  With
