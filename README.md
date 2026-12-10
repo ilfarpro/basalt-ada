@@ -1,8 +1,8 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-> **Basalt Ada is a fork of [Basalt](https://github.com/jesdga95/basalt) by [jesdga95](https://github.com/jesdga95). This fork extends hardware support backwards: from Blackwell to Ada Lovelace. Fork is new, only Qwen 3.8 Flash Next UD-Q4_K_XL and UD-Q5_K_XL are implemented and tested. Treat it like project in early Alpha stage. You'll probably encounter errors and problems. Please consider opening issues and PRs to contribute. They are much appreciated!**
+> Basalt Ada is a fork of [Basalt](https://github.com/jesdga95/basalt) by [jesdga95](https://github.com/jesdga95). This fork extends hardware support backwards: from Blackwell to Ada Lovelace. Fork is new, **only Qwen 3.8 Flash Next** (UD Q4, Q5, Q6) is supported right now. You'll probably encounter errors and problems. Please consider opening issues and PRs to contribute. They are much appreciated!
 
-*Original Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
+*Original Basalt is a local inference engine for large language models with MoE architecture. It runs
 only on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spark (GB10, Arm64), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).*
 
@@ -14,48 +14,21 @@ only on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DG
 |-------|-------|--------------|-------------------|-------------------------|
 | Qwen3.8 Flash Next | [UD-**Q4**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q4_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q5**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q5_K_XL.basalt) | ✅ | implemented, untested | ✅ |
+| Qwen3.8 Flash Next | [UD-**Q6**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q6_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 
 ## Performance
 
-**TL;DR: Basalt Ada offers significantly better prefill speed and exceptional decode performance.**
-
-Tested Qwen3.8 Flash Next UD-Q4_K_XL on Ubuntu 26.04.1 LTS PC with Intel Core i7 14700KF (AVX2), 96GB DDR5 @ 5600 MT/s, RTX 4080 Super PCIe 4.0 x16 and RTX 5060 Ti 16GB PCIe 4.0 x4 with 615.71.09 driver and CUDA 13.4.
-
-> *Goal was to see real world baseline performance numbers without spending few days learning and testing configuration options and their effect on performance. Basalt Ada - settings are from Quick Start section of this README. Strata settings - after thorough tunning option offered in TUI interactive setup process. Tuning took more than hour and returned that default settings were already fastest on this PC (nothing changed).*
-
-### Single GPU
-
-Decode numbers are on prose and prefill is agentic coding session with ~91k prompt that consists of lot's of reasoning traces and some code. Tested on Strata 0.2.23 build 0.1.70 and Basalt Ada 0.5.7 at November 28th, 2026.
-
-| Metric | Basalt Ada | Strata | Result |
-| ------- | ----------- | ----- | ------ |
-| Prefill | ~4000 t/s | ~950 t/s | Basalt Ada has ~4.2× higher throughput |
-| Decode | ~64.5 t/s | ~61.5 t/s | Basalt Ada is ~5.2% faster |
-
-How long it takes to prefill ~91k prompt?
-
-| Engine    | Speed  | Wait time            |
-| ---------- | --------- | ---------------- |
-| Basalt Ada | 4 000 t/s | **22,8 sec**     |
-| Strata     | 950 t/s   | **1 min 36 sec** |
-
-### Dual GPU
-
-| Metric | Basalt Ada | Strata | Result |
-| ------- | ----------- | ----- | ------ |
-| Prefill | ~4000 t/s | ~2400 t/s | Strata accelerated slowly and reached max ~2400 t/s by the end of the prefill, Basalt Ada delivered ~4000 t/s prefill instantly |
-| Decode | ~90.3 t/s | ~43.0 t/s | Basalt Ada is ~2.1× faster |
+Up to date measurements coming soon. Previous ones in git history.
 
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell (compute capability 12.0) or Ada Lovelace (8.9) GPU ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
 - CUDA 13.
 - CMake 3.24+, GCC 13+ (Linux), Python 3.10+, and enough system RAM for the experts that do not fit in VRAM.
 
 ## Quick start
 
-Prebuilt Linux (x64 and Arm64) and Windows archives are attached to each [release](https://github.com/jesdga95/basalt/releases) ([what they need](docs/platforms.md#release-archives)); otherwise build from source:
+We will start shipping prebuilts soon. Before it happens please built Basalt Ada following instruction below.
 
 ### 1. Clone repo
 ```sh
@@ -67,12 +40,12 @@ git clone https://github.com/ilfarpro/basalt-ada && cd basalt-ada
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
   ```
 
-- Ada main card with a Blackwell card beside it as the expert tier
+- **Ada main** card with a Blackwell card beside it as the expert tier
   ```sh
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_BLACKWELL=ON
   ```
 
-- Blackwell main card with an Ada (sm_89) card beside it as the expert tier
+- **Blackwell main** card with an Ada (sm_89) card beside it as the expert tier
   ```sh
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPEER_ADA=ON
   ```
