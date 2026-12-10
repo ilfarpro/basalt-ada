@@ -18,14 +18,26 @@ This file holds the current plan of scheduled work for `basalt-ada`. Read it bef
 
 ## Open adaptation work
 
-1. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
+1. **Multi-GPU peer decode & Ada (`sm_89`) decode optimizations (current 2-GPU `UD-Q4_K_XL` on 4080 SUPER 320 W + 5060 Ti 180 W after 1a: `conv` `120.0`, `struct` `246.9`, `prose` `115.2`, `pp16384` `4525`):**
+   - **1b. `dm_peer_kernel` efficiency (`dec_moe_peer.cuh`) & `L0` CPU-late spike diagnosis:** Even after 1a balanced peer entries across layers, 5060 Ti takes ~`199 µs` even at `1` peer entry and `324–434 µs` at `24–28` entries on `L0–L2`, while `L0`/`L2` `CPU-late` still peaks in `conv`/`prose`.
+     - Microbench `dm_peer_kernel` against 5060 Ti's `448 GB/s` GDDR7 ceiling (separate DRAM BW vs `dm_grid_sync`/grouping/PCIe x4 write-back) and optimize if below hardware ceiling.
+     - Diagnose `L0` `CPU-late` (pure miss volume vs CPU pool wake-up latency at window start) and fix the root cause.
+   - **1c. Ada (`sm_89`) main-GPU decode stage audit (`13–21 ms/w` CUDA0 floor):** With peer active, CUDA0 own work (`~13.0–14.5 ms` at `T≈3`, `~19.5–21.5 ms` at `T≈8`) is `60–74%` of each verify window (`~4.7 GB` dense + `hc8` + `Q8_0` LM head ≈ `7.5–8.5 ms` GDDR6X floor, plus CUDA0 experts, QSA, shared expert, combine).
+     - Capture a clean per-stage GPU breakdown on 4080 SUPER (`dense_tc` QSA, QSA attention, shared expert, `Q8_0` LM head, `combine`, `MTP` draft) against the `736 GB/s` GDDR6X limit, and optimize only stages with proven headroom (parity + ABBA gated).
+2. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
    - Both units are `#if BASALT_CUDA_CC >= 120`; Ada falls back to native `hc8` int8 copies (and refuses FP8 HC packs at load).
    - **Next:** Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` design (only affects 2048-wide `A3B` packs; Flash Next uses `hc8`).
-2. **Deferred / low priority:**
+3. **Deferred / low priority:**
    - **Multi-chunk cache-plan width alignment** (remainder of `hc_down` width-invariance work): `hc_down` `320 × 10240` thin kernel is landed and tuned (`1aee92ad7`, 34.7 µs at T=512; `prefill_width_test` green; pre-existing T=300 59.2 µs narrow-bucket oddity noted). Remaining multi-chunk cache-plan alignment is deferred (diminishing returns vs decode speedups).
    - **Baseline RAM jump resolved (2026-12-09):** `basalt-bench --hardware` on `10.128.1.23` now measures **79.7 GB/s** RAM read (vs **56.8 GB/s** on 2026-11-26 DDR5-4000, +40%), explaining the 57/90/61 → 73/115/75 tok/s jump.
 
 ## Recently completed
+
+- **Universal per-layer multi-GPU expert tier balancing (`feat/peer-tier-balance`, 2026-12-10):**
+  - Added hardware-agnostic initial tier balancing (`tier_balance.hpp`, wired in `cache_size.cpp`, `peers.cpp`, `peer_hooks.hpp`) using live per-card memory bandwidth and usable VRAM room (minimax `expected_bytes / bw` per layer, preserving exact GPU expert set and within-layer heat ordering on faster/equal main GPUs; strict no-op on 1-GPU or explicit `--gpu-share`).
+  - Enabled class-aware (`blob_bytes`) cross-layer swaps under `--peer-exclusive` + bandwidth-aware peer-lag `peer → main` promotion from non-lagging donors in `tier_rank.hpp` / `tiers.cpp`, and fixed cross-layer lent-tail `p2p` victim substitution (`s.lout`).
+  - **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W):** Unit + peer tests 15/15 green (`qwen4exp_tier_balance_test`, `qwen4exp_tier_rank_test` 1088/1088 parity + 6 new suites, `multi_gpu_test`, `peer_*`); 1-GPU greedy 128-tok 100% bitwise identical (`struct` `122.15 → 122.26 tok/s`, `3063` slots); `Q5_K_XL` / `Q6_K_XL` 2-GPU smoke green (`0` spill, `84–92 / 150–152 MiB` free). `--wait-stats` on `Q4_K_XL` `struct`: `L0–L2` `peer-late` `424/379/499 → 162/112/214 µs`, total wait `8.71 → 6.97 ms/w` (−1.74 ms/w), GPU 0 hit rate `88.1% → 89.3%`.
+  - **End-to-end 2-GPU ABBA on `UD-Q4_K_XL` (`ctx 204800`, `kv int8`, `-p 16384 -t conv,struct,prose -r 2 --seed 7`, 4×A vs 4×B, `8170` GPU slots, `84 MiB` free, `0` spill):** `conv` `112.82 → 119.95 tok/s` (**+6.32%**), `struct` `238.83 → 246.89 tok/s` (**+3.37%**, `32.51 → 31.43 ms/w` **−3.32%**, `30.76 → 31.82 p/s` **+3.42%**), `prose` `112.20 → 115.23 tok/s` (**+2.70%**, every `T≥2` faster), `pp16384` `4529.3 → 4525.2 tok/s` (−0.09%, flat). Full tables in [docs/ada-optimizations.md](docs/ada-optimizations.md).
 
 - **Headless VRAM maximization + peer OOM fix (`vram-maximize`, `b8cc333c3`, 2026-12-09):**
   - Added NVML `device_is_headless()` auto-detection (`!gpu_memory_pages()`, discrete, no active display or graphics processes) lowering default `--vram-reserve-mib` (`700 → 64 MiB`) and `--peer-reserve-mib` (`600 → 64 MiB`) on headless Linux GPUs (desktop/paged defaults unchanged); removed dead 74 MiB duplicate solo CUDA graph set in pooled serve mode; unmapped slot 0's initial 4096-cell KV (~70 MiB) in pooled elastic mode; moved `sampler_wide_bytes` (~45 MiB) to on-demand `ensure_wide_sampler()`; fixed stale `+96/+24 MiB` `elastic_floor_mib()` and `pool_headroom()` (saving 112 MiB on 1-slot configs and eliminating double-charge on 2+ slots); fixed `open_peer()` under `--peer-excl` to account for host pin-mapping (`2 MiB/GiB`), `Verifier::dm_peer_bytes()` (~64 MiB), and peer prompt runtime (`24 MiB`), resolving pre-existing GPU 1 OOM crashes on `Q5_K_XL` / `Q6_K_XL` 2-GPU and eliminating `Q6_K_XL` SSD spills (`108 → 0` experts on SSD).
