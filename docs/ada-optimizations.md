@@ -570,3 +570,33 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg struct` | **238.83 tok/s** (`237.87, 240.35; 236.73, 240.38`) · `32.51 ms/w` · `30.76 p/s` | **246.89 tok/s** (`248.97, 245.76; 246.67, 246.15`) · **`31.43 ms/w`** · **`31.82 p/s`** | **+3.37% tok/s · −3.32% ms/w · +3.42% p/s** | `7230` tokens identical all 8 runs (`mean_t 7.926 vs 7.923`, `acc 97.72 vs 97.69%`, `T=8`: `29.05 → 27.98 ms`, **−3.7%**; all 4 B runs cleanly above all 4 A runs) |
 | `tg prose` | **112.20 tok/s** (`113.00, 114.09; 111.31, 110.38`) · `19.08 ms/w` · `52.42 p/s` | **115.23 tok/s** (`118.56, 114.02; 114.45, 113.88`) · `19.23 ms/w`\* · `52.01 p/s`\* | **+2.70% tok/s** | \*`mean_t` shifted `2.822 → 2.927`; every `verify_ms_by_t` for `T ≥ 2` is faster (`T=2/3/4/5/6/7/8`: **−2.7 / −3.7 / −1.3 / −4.9 / −1.6 / −16.7 / −7.4%**) |
 | `pp16384` | **4529.3 tok/s** (`4486.4, 4576.3; 4476.8, 4577.6`) · `3682.2 ms` | **4525.2 tok/s** (`4484.0, 4560.0; 4476.8, 4580.1`) · `3685.5 ms` | **−0.09%** (flat) | wall `4482.6 → 4485.3 tok/s` (+0.06%) |
+
+---
+
+## 1b Investigation & Rejected Experiment: Peer Swap Pacing (2026-12-10)
+
+### 1b Root-cause findings (RTX 4080 SUPER + RTX 5060 Ti, `Qwen3.8-FN-UD-Q4_K_XL.basalt`)
+
+1. **`dm_peer_kernel` (`dec_moe_peer.cuh`) bandwidth gap:** Measured RTX 5060 Ti GDDR7 streaming read ceiling = `425.6 GB/s` (nominal `448 GB/s`). Monolithic `dm_peer_kernel` compiles to `228,245` SASS insns, `REG:64`, `STACK:480 B` (`936 B` on `sm_89`), `792 STL` + `1,724 LDL`, `SHARED:33,280 B` (3 blk/SM = 108 blks), achieving only **`273–292 GB/s`** (`64–69%` GDDR7). A dedicated K-quant variant (`gu ∈ {12,13,14,8}`, `d ∈ {6,7,8,13,14}`) with aliased `CompactShared` (`12.3 KB` → 4 blk/SM = 144 blks) + `dm_grid_sync` + 1× global SwiGLU microbenched at **0 spills, `385–391 GB/s` (`90.5–91.8%` GDDR7)** on RTX 5060 Ti and **`609–615 GB/s`** on RTX 4080 SUPER; PCIe 4.0 x4 write-back (`rows_m`) added `0 µs` penalty.
+2. **`L0` `CPU-late` spike (`+260 µs` over `L1` in `conv`/`prose`):** Caused by `execution.cpp` synchronously running `take_post_launch()` and `ple_early` `gather_batch()` (`228–230 µs` NVMe reads) after `cudaGraphLaunch` and before `run_serve()`.
+
+### Rejected experiment: Peer swap pacing (`feat/peer-swap-pacing`, `504afe8f0` vs `7b5b1a132`)
+
+Tested link-rate scaling of `peer_adapt_swaps` (`96 → 13` on PCIe 4.0 x4 `7.0 GB/s`) combined with `256 KiB` chunked `cudaMemcpyAsync` + `cudaLaunchHostFunc` yields on decode-concurrent peer swap copies. Unit tests (`peer_pacing_test`, `peer_reassign_test` with fast and `3.5 GB/s` multi-chunk paths) passed, but end-to-end 2-GPU ABBA regressed decode by **−15.1%**:
+
+Harness: `basalt-bench --community --submitter abba --model /mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q4_K_XL.basalt --gpu 0,1 --gpu-mode peer` (`A1, B1, B2, A2`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, PCIe 4.0 x16 `20.6 GB/s` + PCIe 4.0 x4 `7.0 GB/s`, RAM `79.5–79.7 GB/s`).
+
+| metric | Baseline `7b5b1a132` (`A1 / A2`) | Candidate `504afe8f0` (`B1 / B2`) | delta B vs A |
+|---|---:|---:|---:|
+| **decode (total)** | **193.3 / 193.2 tok/s** | **163.7 / 164.3 tok/s** | **−15.1%** |
+| `tg conv` | 115.9 / 118.2 tok/s | 105.9 / 105.0 tok/s | −9.9% |
+| `tg struct` | 242.8 / 241.0 tok/s | 199.7 / 201.0 tok/s | −17.2% |
+| `tg prose` | 115.5 / 116.6 tok/s | 103.6 / 102.7 tok/s | −11.1% |
+| `pp16384` | 4520.5 / 4508.2 tok/s | 4500.9 / 4499.7 tok/s | −0.3% |
+| `pp65536` | 4913.5 / 4909.1 tok/s | 4917.5 / 4914.9 tok/s | +0.1% |
+
+**Isolation ablations (both mechanisms hurt live decode):**
+- **`cudaLaunchHostFunc` copy chunking (−6% to −27%):** On `504afe8f0` (`tg conv`), `--peer-adapt-swaps 96` dropped to `85.8 tok/s` (−27%), default `13` was `105.5 tok/s` (−10%), and `--peer-adapt-swaps 0` (leaving only `reassign`/`copy_to` chunked) was `110.1 tok/s` (−6%). Unlike idle-CPU `dec_moe_parity`, live decode saturates CPU cores with AVX2 expert GEMVs, so hundreds of CUDA host callbacks per round contend with the worker pool and driver lock.
+- **Throttling `peer_adapt_swaps` (`96 → 13`, −12.5% on `tg struct`):** On baseline `7b5b1a132` (whole copies, no host callbacks) with `--peer-adapt-swaps 13`: `tg conv` `117.6 tok/s` (flat), `tg prose` `113.4 tok/s` (−2.3%), **`tg struct` `211.8 tok/s`** (**−12.5%** vs `241.9 tok/s`). Slowing peer adaptation 7× leaves `struct`'s shifted expert working set on the CPU instead of promoting it to the peer GPU.
+
+Branch `feat/peer-swap-pacing` was dropped without merging.
