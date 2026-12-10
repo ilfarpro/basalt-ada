@@ -600,3 +600,42 @@ Harness: `basalt-bench --community --submitter abba --model /mnt/2TB/Basalt/mode
 - **Throttling `peer_adapt_swaps` (`96 → 13`, −12.5% on `tg struct`):** On baseline `7b5b1a132` (whole copies, no host callbacks) with `--peer-adapt-swaps 13`: `tg conv` `117.6 tok/s` (flat), `tg prose` `113.4 tok/s` (−2.3%), **`tg struct` `211.8 tok/s`** (**−12.5%** vs `241.9 tok/s`). Slowing peer adaptation 7× leaves `struct`'s shifted expert working set on the CPU instead of promoting it to the peer GPU.
 
 Branch `feat/peer-swap-pacing` was dropped without merging.
+
+---
+
+## Dedicated K-quant `dm_peer_kernel` (2026-12-10)
+
+Added a dedicated K-quant persistent peer window kernel (`dec_moe_peer_kq.cuh`, compiled in two small TUs `dec_moe_peer_kq_m0.cu` / `dec_moe_peer_kq_m1.cu` and added to `BASALT_PEER_KERNEL_SOURCES`) for models whose layers are all K-quant (`gu ∈ {12, 13, 14, 8}`, `d ∈ {6, 7, 8, 13, 14}`, `up == gu`), automatically selected in `Verifier::dm_init` and `probe_peer.cpp`:
+
+1. **Compact aliased shared memory (`DmKqShared`, `11,520 B`):** Removes the unused IQ codebook grid and per-block `hq` buffer, aliases grouping scratch (`dm_group_keys`), down output staging, and L2 warm-up staging in one union (`SHARED: 11,552 B` on `sm_89` / `12,576 B` on `sm_120` vs `32,256 / 33,280 B` monolithic), raising cooperative occupancy from **3 → 4 blocks/SM** (**108 → 144 blocks** on RTX 5060 Ti, **240 → 320 blocks** on RTX 4080 SUPER).
+2. **Two `dm_grid_sync` barriers + 1× global SwiGLU:** Replaces per-item `__threadfence()` + `atomicAdd(done + g, 1u)` and redundant per-block `dm_swiglu_q8` recomputation with a single grid-strided global SwiGLU + `q8_1` pass into `a.scratch` (`+180 KiB` in `dec_moe_peer_scratch_bytes`), read from L2 by `dm_kq_down`.
+3. **Reduced stack/spills (`dec_moe.cuh`, `dec_moe_peer_kq.cuh`):** Eliminated dynamic local-array indexing (`s2[lane]`) in `dm_gu_row`/`dm_down_item`, recomputed scratch pointers and `DmWatch` on demand from constant memory, and narrowed `dm_warm_impl`'s parameter list. `dm_peer_kq_kernel<false>` compiles to `REG:64`, `STACK: 112 B` (`sm_89`) / `96 B` (`sm_120`) vs `704 B / 528 B` monolithic (`gpu stack limit` drops `1344 → 1120 B/thread`, freeing ~30 MiB VRAM / +11 GPU expert slots).
+4. **TU compile times (`nvcc --time`, `sm_89` + `sm_120`):** `dec_moe_peer_kq_m0.cu` **11.8 s**, `dec_moe_peer_kq_m1.cu` **24.5 s**.
+
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+  - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
+  - `dec_moe_parity --kq --bench` (`2560 × 640`: `12/7, 12/8, 13/8, 8/8, 14/8`) and `--a3b-kq` (`2048 × 512`: `12/13, 12/14, 13/14, 14/14, 8/8`): **100% bitwise equal** on both `dev 0` (`sm_89`) and `dev 1` (`sm_120`) against monolithic `dm_peer_kernel`, `native_expert_grouped` at `T=12`, warm-up on/off, and width/position invariance (`T = 1, 3, 8, 12`); CPU double-precision reference `worst row rel 6.7e-3 – 1.4e-2` (all ok).
+  - Peer/dec_moe `ctest` (2-GPU): **12/12 green** (8 passed, 4 designed skips). Single-GPU (`CUDA_VISIBLE_DEVICES=0`) `dec_moe|hc_fused|mid_chain|mixed_gu`: **10/10 green** (8 passed, 2 designed skips).
+  - Greedy 128-token identity (`Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens vs baseline `7b5b1a132`.
+  - **Cold-L2 kernel microbench (`dec_moe_parity --kq --bench`, 24 groups / ring, 64-blob pool):**
+    - RTX 5060 Ti (`dev 1`, `425.6 GB/s` GDDR7 ceiling, `108 → 144` blk):
+      - `Q4_K/Q5_1` (`73.7 MB`): `T=3` (24 ent) `233.7 → 181.5 µs` (`315.5 → 406.2 GB/s`, **95.4% GDDR7**, rt `250.8 → 198.0 µs`); `T=8` (80 ent) `466.5 → 355.1 µs` (**+31.4%**, rt `495.7 → 382.3 µs`).
+      - `Q4_K/Q8_0` (`86.0 MB`): `T=3` `288.1 → 217.6 µs` (`298.6 → 395.4 GB/s`, **92.9% GDDR7**); `T=8` `546.1 → 430.7 µs` (**+26.8%**).
+      - `Q5_K/Q8_0` (`95.8 MB`): `T=3` `304.7 → 242.3 µs` (`314.6 → 395.6 GB/s`, **93.0% GDDR7**); `T=8` `606.9 → 446.3 µs` (**+36.0%**).
+      - `Q6_K/Q8_0` (`106.3 MB`): `T=3` `356.4 → 272.9 µs` (`298.2 → 389.5 GB/s`, **91.5% GDDR7**); `T=8` `670.1 → 550.8 µs` (**+21.7%**).
+    - RTX 4080 SUPER (`dev 0`, `240 → 320` blk): `Q4_K/Q8_0` `T=3` `579.3 → 617.6 GB/s`, `T=8` `398.1 → 506.0 GB/s` (**+27.1%**); `Q5_K/Q8_0` `T=3` `581.4 → 615.8 GB/s`, `T=8` `433.3 → 537.9 GB/s` (**+24.1%**).
+  - **2-GPU `--wait-stats` diagnostic (`Q4_K_XL`, `tg struct`, window 200–400, `T≈8.0`, `7230` identical tokens):** peer kernel `108 → 144` blocks, `peer-late` **`5.218 → 2.743 ms/w` (−2.475 ms/w, −47.4%)**, total wait **`6.958 → 5.010 ms/w` (−1.948 ms/w, −28.0%)**, `L0..L3` peer done `367/323/436/327 → 300/270/352/261 µs`, `tg struct` (with `--wait-stats`) `232.4 → 244.8 tok/s` (+5.34%).
+  - **2-GPU `Q5_K_XL` / `Q6_K_XL` smoke (`ctx 204800`, `kv int8`, `tg prose`, `144` peer blocks):** `Q5_K_XL` `6385` GPU slots (`2387` main + `3998` peer, `150 MiB` peer free, `0` spill, **`91.6 tok/s`** vs `88.8`); `Q6_K_XL` `5739` GPU slots (`2142` main + `3597` peer, `152 MiB` peer free, `0` spill, **`81.5 tok/s`** vs `80.1`).
+
+### End-to-end 2-GPU ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-10, `7b5b1a132` vs dedicated K-quant peer)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, 2 repetitions per arm = **4×A vs 4×B**, serve stopped, `0 SSD spill`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, CUDA `13.5`).
+
+- **Placement & peer blocks:** A = `8170` GPU slots (`3052` main + `5118` peer, `108` peer blocks, `150 MiB` peer free) → B = `8181` GPU slots (`3059` main + `5122` peer, **`144` peer blocks**, `150 MiB` peer free; +11 slots from lower thread stack limit `1344 → 1120 B`).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | **118.63 tok/s** (`120.18, 118.89; 120.40, 115.07`) · `20.802 ms/w` · `48.12 p/s` | **120.35 tok/s** (`121.83, 117.95; 122.54, 119.09`) · **`20.179 ms/w`** · **`49.57 p/s`** | **+1.45% tok/s · −3.00% ms/w · +3.01% p/s** | `mean_t` matched (`3.086 vs 3.060`); `T=1..4` (~80% of windows) **−5.5 / −6.9 / −5.8 / −6.4%** |
+| `tg struct` | **247.88 tok/s** (`247.54, 247.16; 247.91, 248.89`) · `31.355 ms/w` · `31.89 p/s` | **255.93 tok/s** (`256.24, 254.47; 254.84, 258.18`) · **`30.328 ms/w`** · **`32.97 p/s`** | **+3.25% tok/s · −3.27% ms/w · +3.39% p/s** | `7230` tokens identical all 8 runs (`mean_t 7.922 vs 7.927`); median `T=8` verify `27.97 → 25.80 ms` (**−7.8% / −2.17 ms**); all 4 B runs cleanly above all 4 A runs (mean gain −1.03 ms vs median −2.17 ms because ~25% swap-burst windows remain PCIe 4.0 x4 copy-bound) |
+| `tg prose` | **114.55 tok/s** (`115.53, 113.48; 114.19, 114.98`) · `18.964 ms/w` · `52.74 p/s` | **119.10 tok/s** (`116.89, 120.31; 119.39, 119.80`) · **`18.725 ms/w`** · **`53.42 p/s`** | **+3.97% tok/s · −1.26% ms/w · +1.30% p/s** | `mean_t` matched (`2.887 vs 2.910`); all 4 B runs cleanly above all 4 A runs |
+| `pp16384` | **4515.80 tok/s** (`4437.47, 4581.32; 4474.38, 4570.02`) · `3693.5 ms` | **4529.55 tok/s** (`4482.80, 4571.27; 4482.80, 4581.32`) · `3682.0 ms` | **+0.30%** (flat) | wall `4479.2 → 4489.8 tok/s` (+0.24%) |
