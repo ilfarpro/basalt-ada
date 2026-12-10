@@ -251,5 +251,184 @@ int main() {
     }
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
+
+    // ---- Step 2 tests: class-aware cross-layer swaps and hardware-bandwidth-aware peer-lag promotion ----
+    auto check_cond = [](bool ok, const char* msg) -> bool {
+        if (!ok) std::fprintf(stderr, "tier_rank_test failed: %s\n", msg);
+        return ok;
+    };
+
+    // 1. Class-isolation + no-duplicate invariants across 64 random multi-class tables.
+    {
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        for (unsigned t = 0; t < 64; ++t) {
+            Fixture f(12, 32);
+            randomize(f, rng, t % 3, 45, true);
+            std::vector<int32_t> lcls(12, 0);
+            for (int l = 0; l < 12; ++l) lcls[(size_t) l] = (l < 3 || l >= 10) ? 1 : (l == 5 ? 2 : 0);
+            f.protected_experts.assign(f.usage.size(), 0);
+            for (size_t i = 0; i < f.usage.size(); i += 17) f.protected_experts[i] = 1;
+            SwapRankInput in = f.input();
+            in.layer_class = lcls;
+            in.peer_bw_share = (t % 3 == 0) ? 0.378f : (t % 3 == 1 ? 0.50f : 0.77f);
+            in.window_tokens = (t % 2 == 0) ? 4.0f : 1.0f;
+            (void) ranker.across(in, 16, 32, 32, out);
+            if (!check_cond(out.size() <= 32, "cap respected")) return 1;
+            std::vector<uint8_t> used_in(f.usage.size(), 0), used_out(f.usage.size(), 0);
+            for (const Swap& s : out) {
+                if (!check_cond(lcls[(size_t) s.layer] == lcls[(size_t) s.lout],
+                                "cross-layer swap stayed inside blob-size class")) return 1;
+                const size_t ii = (size_t) s.layer * (size_t) f.experts + (size_t) s.in;
+                const size_t io = (size_t) s.lout * (size_t) f.experts + (size_t) s.out;
+                if (!check_cond(!f.protected_experts[ii] && !f.protected_experts[io],
+                                "protected experts excluded")) return 1;
+                if (!check_cond(f.res[ii] < 0 && f.res[io] >= 0, "valid residency directions")) return 1;
+                if (!check_cond(!used_in[ii] && !used_out[io], "no duplicate in/out")) return 1;
+                used_in[ii] = 1;
+                used_out[io] = 1;
+            }
+        }
+    }
+
+    // 2. Lagging-layer peer -> main promotion uses ONLY non-lagging donor layers in the same blob-size class.
+    {
+        // 4 layers, 16 experts: L0 (class 1, lagging), L1 (class 1, ALSO lagging),
+        // L2 (class 0, non-lagging, WRONG class), L3 (class 1, non-lagging donor).
+        Fixture f(4, 16);
+        f.peer.assign(f.usage.size(), -1);
+        std::vector<int32_t> lcls = {1, 1, 0, 1};
+        // L0 & L1 (lagging): 2 main experts (usage 4 each = 8), 6 peer experts (usage 5 each = 30 -> 79% peer >> 38%).
+        for (int l : {0, 1}) {
+            for (int e = 0; e < 2; ++e) { f.res[(size_t) (l * 16 + e)] = l * 16 + e; f.usage[(size_t) (l * 16 + e)] = 4.0f; }
+            for (int e = 2; e < 8; ++e) { f.peer[(size_t) (l * 16 + e)] = l * 16 + e; f.usage[(size_t) (l * 16 + e)] = 5.0f; }
+        }
+        // L2 (class 0, non-lagging donor with 0-usage cold main slots - must NOT be used by class 1).
+        for (int e = 0; e < 8; ++e) { f.res[(size_t) (2 * 16 + e)] = 2 * 16 + e; f.usage[(size_t) (2 * 16 + e)] = e < 4 ? 10.0f : 0.0f; }
+        for (int e = 8; e < 12; ++e) { f.peer[(size_t) (2 * 16 + e)] = 2 * 16 + e; f.usage[(size_t) (2 * 16 + e)] = 1.0f; }
+        // L3 (class 1, non-lagging donor: 80% main, 20% peer << 38%, with cold main victims at e=4..7).
+        for (int e = 0; e < 8; ++e) { f.res[(size_t) (3 * 16 + e)] = 3 * 16 + e; f.usage[(size_t) (3 * 16 + e)] = e < 4 ? 10.0f : 0.5f; }
+        for (int e = 8; e < 12; ++e) { f.peer[(size_t) (3 * 16 + e)] = 3 * 16 + e; f.usage[(size_t) (3 * 16 + e)] = 2.0f; }
+
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        SwapRankInput in = f.input();
+        in.layer_class = lcls;
+        in.peer_bw_share = 0.378f;
+        in.window_tokens = 1.0f;
+        (void) ranker.across(in, 16, 16, 32, out);
+        if (!check_cond(!out.empty(), "lagging class-1 layers emit peer promotions")) return 1;
+        for (const Swap& s : out) {
+            if (!check_cond(s.lag_promo, "swap marked as lag_promo")) return 1;
+            if (!check_cond(s.layer == 0 || s.layer == 1, "only lagging layers promoted")) return 1;
+            if (!check_cond(s.lout == 3, "victims drawn strictly from same-class non-lagging donor L3")) return 1;
+        }
+    }
+
+    // 3. Fast-peer / non-lagging no-op: when peer holds 65% of traffic on a 77%-BW peer, zero peer promotions occur.
+    {
+        Fixture f(4, 16);
+        f.peer.assign(f.usage.size(), -1);
+        std::vector<int32_t> lcls = {0, 0, 0, 0};
+        for (int l = 0; l < 4; ++l) {
+            for (int e = 0; e < 4; ++e) { f.res[(size_t) (l * 16 + e)] = l * 16 + e; f.usage[(size_t) (l * 16 + e)] = 2.0f; }
+            for (int e = 4; e < 8; ++e) { f.peer[(size_t) (l * 16 + e)] = l * 16 + e; f.usage[(size_t) (l * 16 + e)] = 3.7f; }
+        }
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        SwapRankInput in = f.input();
+        in.layer_class = lcls;
+        in.peer_bw_share = 0.77f;   // faster peer (e.g. slow main + fast peer)
+        (void) ranker.across(in, 16, 16, 32, out);
+        if (!check_cond(out.empty(), "non-lagging faster peer produces zero promotions")) return 1;
+        (void) ranker.by_layer(in, 0.0f, 16, 32, out);
+        if (!check_cond(out.empty(), "by_layer also produces zero promotions on non-lagging faster peer")) return 1;
+    }
+
+    // 4. CPU-miss priority over lag-driven peer promotions when swap cap is tight.
+    {
+        Fixture f(2, 16);
+        f.peer.assign(f.usage.size(), -1);
+        std::vector<int32_t> lcls = {0, 0};
+        // L0 lagging (peer heavy) + 2 hot CPU misses (usage 6.0).
+        for (int e = 0; e < 2; ++e) { f.res[(size_t) e] = e; f.usage[(size_t) e] = 2.0f; }
+        for (int e = 2; e < 8; ++e) { f.peer[(size_t) e] = e; f.usage[(size_t) e] = 10.0f; }
+        f.usage[10] = 6.0f;
+        f.usage[11] = 6.0f;
+        // L1 non-lagging donor with 2 cold main victims.
+        for (int e = 0; e < 6; ++e) { f.res[(size_t) (16 + e)] = 16 + e; f.usage[(size_t) (16 + e)] = e < 4 ? 10.0f : 0.0f; }
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        SwapRankInput in = f.input();
+        in.layer_class = lcls;
+        in.peer_bw_share = 0.378f;
+        (void) ranker.across(in, 2, 2, 4, out);
+        if (!check_cond(out.size() == 2, "cap=2 filled")) return 1;
+        for (const Swap& s : out) {
+            if (!check_cond(!s.lag_promo && (s.in == 10 || s.in == 11),
+                            "CPU misses strictly beat peer promotions under tight cap")) return 1;
+        }
+    }
+
+    // 5. Multi-round convergence without oscillation / ping-ponging.
+    {
+        Fixture f(2, 24);
+        f.peer.assign(f.usage.size(), -1);
+        std::vector<int32_t> lcls = {0, 0};
+        // L0 starts starved on main (2 main, 10 peer), L1 starts heavy on main (10 main, 2 peer).
+        for (int e = 0; e < 12; ++e) {
+            f.usage[(size_t) e] = 4.0f;
+            if (e < 2) f.res[(size_t) e] = e; else f.peer[(size_t) e] = e;
+            f.usage[(size_t) (24 + e)] = (e < 6) ? 6.0f : 1.0f;
+            if (e < 10) f.res[(size_t) (24 + e)] = 24 + e; else f.peer[(size_t) (24 + e)] = 24 + e;
+        }
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        int rounds_active = 0;
+        for (int r = 0; r < 16; ++r) {
+            SwapRankInput in = f.input();
+            in.layer_class = lcls;
+            in.peer_bw_share = 0.378f;
+            in.max_lag_promos = 2;
+            (void) ranker.across(in, 8, 8, 16, out);
+            if (out.empty()) break;
+            ++rounds_active;
+            for (const Swap& s : out) {
+                const size_t ii = (size_t) s.layer * 24 + (size_t) s.in;
+                const size_t io = (size_t) s.lout * 24 + (size_t) s.out;
+                const int32_t mslot = f.res[io];
+                const int32_t pslot = f.peer[ii];
+                f.res[io] = -1; f.res[ii] = mslot;
+                f.peer[ii] = -1; f.peer[io] = pslot;
+            }
+        }
+        if (!check_cond(rounds_active > 0 && rounds_active < 10 && out.empty(),
+                        "lag feedback converges cleanly and stops without oscillating")) return 1;
+    }
+
+    // 6. Explicit measured layer_peer_lag override.
+    {
+        Fixture f(2, 16);
+        f.peer.assign(f.usage.size(), -1);
+        std::vector<int32_t> lcls = {0, 0};
+        for (int l = 0; l < 2; ++l) {
+            for (int e = 0; e < 4; ++e) { f.res[(size_t) (l * 16 + e)] = l * 16 + e; f.usage[(size_t) (l * 16 + e)] = e < 2 ? 5.0f : 0.5f; }
+            for (int e = 4; e < 8; ++e) { f.peer[(size_t) (l * 16 + e)] = l * 16 + e; f.usage[(size_t) (l * 16 + e)] = 4.0f; }
+        }
+        std::vector<float> lag = {120.0f, 0.0f};   // only L0 measured lagging
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        SwapRankInput in = f.input();
+        in.layer_class = lcls;
+        in.layer_peer_lag = lag;
+        (void) ranker.across(in, 8, 8, 16, out);
+        if (!check_cond(!out.empty(), "explicit layer_peer_lag triggers promotion")) return 1;
+        for (const Swap& s : out) {
+            if (!check_cond(s.lag_promo && s.layer == 0 && s.lout == 1,
+                            "explicit lag promotes L0 from non-lagging L1")) return 1;
+        }
+    }
+
+    std::printf("tier rank: class-aware and peer-lag feedback tests passed\n");
     return 0;
 }

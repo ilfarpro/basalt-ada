@@ -315,6 +315,9 @@ private:
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};
     bool xq_across{};
+    std::vector<int32_t> xq_layer_class_{};
+    float peer_bw_share_{};
+    float ema_window_tokens_{1.0f};
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};

@@ -210,6 +210,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
     ++bt_windows;
     bt_rows += R;
+    ema_window_tokens_ += 0.1f * ((float) R - ema_window_tokens_);
     last_window_end_ = Clock::now();
     return true;
 }

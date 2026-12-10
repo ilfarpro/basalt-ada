@@ -10,6 +10,7 @@
 #include "window_rows.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
+#include "tier_balance.hpp"
 #include <chrono>
 #include <thread>
 
@@ -111,6 +112,7 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    uint64_t est_pinned = 0;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
@@ -244,6 +246,7 @@ int cache_size(Context& context) {
                                                        limit, o.prompt_cache, o.batch);
             }
             const uint64_t pinned = pinned_after_cache(pf).total();
+            est_pinned = pinned;
             if (pinned > 0) {
                 void* probe = nullptr;
                 const size_t pb = (size_t) 1 << 30;
@@ -359,10 +362,79 @@ int cache_size(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const uint64_t main_cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        // Multi-GPU peer mode without an explicit --gpu-share: rebalance the GPU-resident experts across main and peer
+        // cards per layer by hardware memory bandwidth and usable VRAM room, preserving total GPU expert coverage.
+        if (!multi_gpu && o.peer_device >= 1 && !o.peer_devices.empty() && o.gpus.given.empty() && main_cap > 0) {
+            int d0 = 0, dev_count = 0;
+            cudaGetDevice(&d0);
+            if (cudaGetDeviceCount(&dev_count) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev_count = 0;
+            }
+            std::vector<uint64_t> card_room;
+            std::vector<double> card_bw;
+            card_room.reserve(1 + o.peer_devices.size());
+            card_bw.reserve(1 + o.peer_devices.size());
+            card_room.push_back(main_cap);
+            const double bw0 = o.gpus.cards.size() > 0 ? o.gpus.cards[0].info.mem_gbps : 0.0;
+            card_bw.push_back(engine_local::card_bandwidth_gbps(bw0, d0));
+            const uint64_t pin_map = o.serve ? basalt::core::pin_mapping_bytes(est_pinned) : 0;
+            const uint64_t dm_b = o.serve ? basalt::core::Verifier::dm_peer_bytes(g) : 0;
+            const uint64_t ovh_b = basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff);
+            const uint64_t peer_res = (uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20;
+            const uint64_t pf_b = peer_prompt_bytes();
+            const int64_t gs_b = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
+            const int64_t hs_b = (gs_b > 0 && native_head.loaded())
+                ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
+                                                        basalt::models::qwen4exp::window_rows(o), d0, o.peer_device)
+                : 0;
+            const uint64_t first_extra = (uint64_t) (gs_b + hs_b) + pf_b +
+                                         (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0);
+            for (size_t pi = 0; pi < o.peer_devices.size(); ++pi) {
+                const int pdev = o.peer_devices[pi];
+                uint64_t proom = 0;
+                if (pdev >= 0 && pdev < dev_count && cudaSetDevice(pdev) == cudaSuccess) {
+                    size_t pf = 0, pt = 0;
+                    if (basalt::core::gpu_mem_info(&pf, &pt) == cudaSuccess) {
+                        const uint64_t keep = peer_res + dm_b + ovh_b + pin_map +
+                                              (pdev == o.peer_device ? first_extra : 0);
+                        proom = (uint64_t) pf > keep ? (uint64_t) pf - keep : 0;
+                    }
+                }
+                (void) cudaGetLastError();
+                card_room.push_back(proom);
+                const double nvml_bw = (pi + 1 < o.gpus.cards.size()) ? o.gpus.cards[pi + 1].info.mem_gbps : 0.0;
+                card_bw.push_back(engine_local::card_bandwidth_gbps(nvml_bw, pdev));
+            }
+            (void) cudaSetDevice(d0);
+            (void) cudaGetLastError();
+            std::vector<uint64_t> lbytes((size_t) g.n_layers, 0);
+            for (int64_t l = 0; l < g.n_layers; ++l) lbytes[(size_t) l] = lay.blob_bytes(l);
+            engine_local::TierBalanceInput tbi;
+            tbi.n_layers = g.n_layers;
+            tbi.n_expert = g.n_expert;
+            tbi.profile = profile;
+            tbi.layer_slot_bytes = lbytes;
+            tbi.card_room = card_room;
+            tbi.card_bw = card_bw;
+            tbi.preserve_main_count = !auto_cache;
+            tbi.routed_k = (int32_t) K;
+            tbi.window_tokens = o.spec > 1 ? std::min<double>((double) o.spec, 4.0) : 1.0;
+            engine_local::TierBalanceResult bal = engine_local::balance_expert_tiers(tbi);
+            if (bal.applied && bal.balanced_cost < bal.baseline_cost) {
+                profile.swap(bal.ordered);
+                basalt::log::info("basalt generate",
+                                  "expert tiers balanced across %zu GPUs (main %lld slots / %.2f GiB, est bottleneck %.1f%%)",
+                                  card_room.size(), (long long) bal.card_count[0],
+                                  (double) bal.card_bytes[0] / 1073741824.0,
+                                  bal.baseline_cost > 0.0 ? 100.0 * (bal.balanced_cost / bal.baseline_cost - 1.0) : 0.0);
+            }
+        }
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_bytes(pr.first));
-        const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
+        const int64_t n_sized = basalt::core::blobs_within(blobs, main_cap);
         // An exact count is never trimmed to the room: it is honoured, or the start stops. (A count above the
         // profile's size is clamped to it.)
         const int64_t asked = std::min<int64_t>(o.expert_cache, (int64_t) profile.size());

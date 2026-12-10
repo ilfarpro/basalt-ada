@@ -178,8 +178,11 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
 
 bool QfnEngine::rank_swaps(bool across, size_t base, size_t cap, size_t saturation) {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
+    const std::span<const int32_t> lcls = peer.valid() ? std::span<const int32_t>(xq_layer_class_) : std::span<const int32_t>{};
     const SwapRankInput input{g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers,
-                              loan_return_.state.protected_experts};
+                              loan_return_.state.protected_experts, lcls,
+                              peer.valid() ? peer_bw_share_ : 0.0f,
+                              ema_window_tokens_, (int32_t) K};
     if (across) return swap_ranker_.across(input, base, cap, saturation, ranked_swaps_);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, ranked_swaps_);
 }
@@ -297,20 +300,24 @@ bool QfnEngine::xq_round() {
         for (const Swap& s : swaps) xq_taken_[(size_t) s.lout * g.n_expert + s.out] = 1;
     }
     auto plan = [&](Swap s) -> bool {
+        if (lay.blob_bytes(s.layer) != lay.blob_bytes(s.lout)) return true;
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
-        if (p2p && src.has_resident(s.layer, s.out)) {
-            // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
+        if (p2p && src.has_resident(s.lout, s.out)) {
+            // a lent slot's expert keeps its RAM place, which the incoming one would not have: the victim layer's
             // least-routed expert without one goes instead, if that is still a gain
-            const float* u = drive.d.usage.data() + (size_t) s.layer * g.n_expert;
+            const float u_in = drive.d.usage[(size_t) s.layer * (size_t) g.n_expert + (size_t) s.in];
+            const float* u_out = drive.d.usage.data() + (size_t) s.lout * (size_t) g.n_expert;
             int32_t best = -1;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                const size_t k = (size_t) s.layer * g.n_expert + e;
-                if (host_res[k] < 0 || src.has_resident(s.layer, e) || xq_taken_[k]) continue;
-                if (best < 0 || u[e] < u[best]) best = e;
+                const size_t k = (size_t) s.lout * (size_t) g.n_expert + (size_t) e;
+                if (host_res[k] < 0 || src.has_resident(s.lout, e) || xq_taken_[k]) continue;
+                if (best < 0 || u_out[e] < u_out[best]) best = e;
             }
-            if (best < 0 || u[s.in] - kPromoteMargin < u[best] + 1.5f) return true;
-            xq_taken_[(size_t) s.layer * g.n_expert + best] = 1;
+            const bool gain_ok = best >= 0 && (s.lag_promo ? (u_out[best] < u_in)
+                                                           : (u_in - kPromoteMargin >= u_out[best] + 1.5f));
+            if (!gain_ok) return true;
+            xq_taken_[(size_t) s.lout * (size_t) g.n_expert + (size_t) best] = 1;
             s.out = best;
         }
         const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
@@ -603,11 +610,39 @@ int QfnEngine::init_tiers() {
     fast_decay = o.adapt_decay_set ? o.adapt_decay : 0.85f;   // PROBE adapt sets it
 
     peer_excl = o.peer_exclusive && peer.valid() && src.complement_ready();
-    // the rounds rank over all layers when at most one peer tier holds experts (not exclusively) and every layer's
-    // blobs are one size (a slot then takes any layer's expert)
-    xq_across = xpeers.empty() && !peer_excl;
-    for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
-        xq_across = basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
+    // Group layers by exact blob size so cross-layer swaps never mix incompatible slot sizes.
+    xq_layer_class_.assign((size_t) g.n_layers, 0);
+    std::vector<uint64_t> uniq_blobs;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const uint64_t b = basalt::kernels::cpu::expert_layout().blob_bytes(l);
+        auto it = std::find(uniq_blobs.begin(), uniq_blobs.end(), b);
+        if (it == uniq_blobs.end()) {
+            xq_layer_class_[(size_t) l] = (int32_t) uniq_blobs.size();
+            uniq_blobs.push_back(b);
+        } else {
+            xq_layer_class_[(size_t) l] = (int32_t) (it - uniq_blobs.begin());
+        }
+    }
+    const bool uniform_blobs = uniq_blobs.size() <= 1;
+    // Target peer load share from hardware memory bandwidth (or explicit --gpu-share when given); 0 on 1-GPU.
+    peer_bw_share_ = 0.0f;
+    if (peer.valid()) {
+        if (o.gpus.given.size() >= 2 && o.gpus.given[0] + o.gpus.given[1] > 0.0) {
+            peer_bw_share_ = (float) (o.gpus.given[1] / (o.gpus.given[0] + o.gpus.given[1]));
+        } else {
+            int d0 = 0;
+            cudaGetDevice(&d0);
+            const double nvml0 = o.gpus.cards.size() > 0 ? o.gpus.cards[0].info.mem_gbps : 0.0;
+            const double nvml1 = o.gpus.cards.size() > 1 ? o.gpus.cards[1].info.mem_gbps : 0.0;
+            const double bw0 = engine_local::card_bandwidth_gbps(nvml0, d0);
+            const double bw1 = engine_local::card_bandwidth_gbps(nvml1, peer.device());
+            if (bw0 > 0.0 && bw1 > 0.0) peer_bw_share_ = (float) (bw1 / (bw0 + bw1));
+        }
+    }
+    ema_window_tokens_ = o.spec > 1 ? std::min<float>((float) o.spec, 4.0f) : 1.0f;
+    // On 1-GPU preserve the existing uniform-blob rule (strict no-op). With a single peer tier (including peer_excl
+    // and mixed blob sizes), class-aware cross-layer swaps stay strictly within equal-blob-size classes.
+    xq_across = peer.valid() ? xpeers.empty() : (xpeers.empty() && !peer_excl && uniform_blobs);
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap

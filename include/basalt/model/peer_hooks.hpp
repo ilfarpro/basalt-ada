@@ -105,6 +105,12 @@ protected:
     /// The main card's part for the start line ("dense, KV, 40 of 256 experts per layer (21.3 GiB)").
     virtual std::string peer_main() const = 0;
 
+    /// Updates a peer card's reported expert count and bytes when `peer_place` rebalances across multiple peers.
+    void peer_update_card(size_t card, int64_t held, uint64_t bytes) {
+        if (card < placed_.held.size()) placed_.held[card] = held;
+        if (card < placed_.bytes.size()) placed_.bytes[card] = bytes;
+    }
+
 private:
     PeerPlacement placed_;
     int stage_layers_ = 0;

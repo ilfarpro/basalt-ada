@@ -95,4 +95,16 @@ size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, d
     return n_moved;
 }
 
+double card_bandwidth_gbps(double nvml_gbps, int device) {
+    if (nvml_gbps > 0.0) return nvml_gbps;
+    if (device < 0) return 0.0;
+    int khz = 0, bits = 0;
+    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    return 2.0 * (double) khz * 1e3 * (double) bits / 8.0 / 1e9;
+}
+
 }  // namespace basalt::models::qwen4exp::engine_local

@@ -2,6 +2,8 @@
 #include "peers.hpp"
 
 #include "basalt/log.hpp"
+#include "engine_local.hpp"
+#include "tier_balance.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -40,13 +42,35 @@ basalt::model::PeerSpec TierPeers::peer_spec() const {
 bool TierPeers::peer_place(const basalt::model::PeerPlacement& p, std::string& err) {
     int64_t held = in_.main->slots();
     const size_t n = p.held.size();
+    std::vector<int32_t> owner(outside_.size(), -1);
+    for (size_t j = 0; j < outside_.size() && j < p.owner.size(); ++j)
+        if (p.owner[j] >= 1 && (size_t) p.owner[j] < n) owner[j] = (int32_t) (p.owner[j] - 1);
+    bool rebalanced = false;
+    if (n >= 3 && in_.gpus != nullptr && in_.gpus->given.empty() && in_.gpus->cards.size() == n) {
+        std::vector<uint64_t> lbytes((size_t) in_.n_layers, 0);
+        for (int64_t l = 0; l < in_.n_layers; ++l) lbytes[(size_t) l] = basalt::core::PeerExperts::slot_bytes(l);
+        std::vector<uint64_t> proom(n - 1, 0);
+        std::vector<double> pbw(n - 1, 0.0);
+        for (size_t card = 1; card < n; ++card) {
+            const uint64_t r = peer_room(card);
+            proom[card - 1] = r > in_.reserve ? r - in_.reserve : 0;
+            pbw[card - 1] = card_bandwidth_gbps(in_.gpus->cards[card].info.mem_gbps, in_.gpus->cards[card].device);
+        }
+        rebalanced = balance_peer_cards(in_.n_layers, in_.n_expert, outside_, lbytes, proom, pbw, owner,
+                                        in_.routed_k, in_.window_tokens);
+    }
     for (size_t card = 1; card < n; ++card) {
         std::vector<std::pair<int32_t, int32_t>> pick;
-        for (size_t j = 0; j < outside_.size() && j < p.owner.size(); ++j)
-            if (p.owner[j] == (int) card) pick.push_back(outside_[j]);
+        uint64_t bytes = 0;
+        for (size_t j = 0; j < outside_.size(); ++j)
+            if (owner[j] == (int32_t) (card - 1)) {
+                pick.push_back(outside_[j]);
+                bytes += basalt::core::PeerExperts::slot_bytes(outside_[j].first);
+            }
         basalt::core::PeerExperts& t = tier(card);
         if (!t.fill(pick, *in_.reads, err)) return false;
         in_.after->push_back([&t](std::string& e) { return t.verify_fill(e); });
+        if (rebalanced) peer_update_card(card, t.resident(), bytes);
         held += t.resident();
         basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (read in the start's pass)", t.device(),
                           (long long) t.resident(), t.gib());

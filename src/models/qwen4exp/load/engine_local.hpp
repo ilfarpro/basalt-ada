@@ -215,4 +215,7 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
 // Shares the hottest profile pairs between the main and peer expert tiers.
 size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, double f, size_t& at, size_t& fill);
 
+// Peak memory bandwidth in GB/s: NVML reading when positive, else CUDA device attributes (0 when unknown).
+double card_bandwidth_gbps(double nvml_gbps, int device);
+
 }  // namespace basalt::models::qwen4exp::engine_local

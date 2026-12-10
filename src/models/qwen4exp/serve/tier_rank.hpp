@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -12,13 +13,19 @@ namespace basalt::models::qwen4exp::serve {
 
 inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert needs before moving to the main tier
 
-struct Swap { float gain; int32_t layer, in, out, lout; };
+struct Swap { float gain; int32_t layer, in, out, lout; bool lag_promo = false; };
 
 struct SwapRankInput {
     int64_t layers, experts;
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
     std::span<const uint8_t> protected_experts;
+    std::span<const int32_t> layer_class = {};    ///< same value <=> same blob_bytes; empty => single class
+    float peer_bw_share = 0.0f;                   ///< bw_peer / (bw_main + bw_peer) in (0, 1); <= 0 => legacy margin
+    float window_tokens = 1.0f;                   ///< EMA decode window width (>= 1) for distinct-blob load estimate
+    int32_t routed_k = 10;                        ///< routed experts per token
+    std::span<const float> layer_peer_lag = {};   ///< optional measured per-layer peer lag (> 0: lagging)
+    size_t max_lag_promos = 8;                    ///< per-round cap on lag-driven peer -> main promotions
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
@@ -31,6 +38,362 @@ public:
         constexpr float once_bar = 1.0f;
         constexpr size_t once_cap = 16;
         swaps.clear();
+        if (input.layers <= 0 || input.experts <= 0 || input.usage.empty()) return 0 >= saturation;
+
+        const bool has_classes = input.layer_class.size() == (size_t) input.layers;
+        const bool has_lag_meas = !input.peer.empty() && input.layer_peer_lag.size() == (size_t) input.layers;
+        const bool has_bw_lag = !input.peer.empty() && input.peer_bw_share > 0.0f && input.peer_bw_share < 1.0f;
+        const bool peer_lag_active = has_lag_meas || has_bw_lag;
+
+        if (!has_classes && !peer_lag_active) {
+            return across_legacy(input, base, cap, saturation, swaps, once_bar, once_cap);
+        }
+
+        const size_t L = (size_t) input.layers;
+        const size_t E = (size_t) input.experts;
+        swaps.reserve(std::min(std::max(base, cap), input.usage.size() / 2));
+
+        // Map layer_class values to compact indices 0..C-1 so every swap preserves exact blob size.
+        lcls_.assign(L, 0);
+        size_t n_classes = 1;
+        if (has_classes) {
+            cls_ids_.clear();
+            for (size_t l = 0; l < L; ++l) {
+                const int32_t cid = input.layer_class[l];
+                auto it = std::find(cls_ids_.begin(), cls_ids_.end(), cid);
+                if (it == cls_ids_.end()) {
+                    lcls_[l] = (uint32_t) cls_ids_.size();
+                    cls_ids_.push_back(cid);
+                } else {
+                    lcls_[l] = (uint32_t) (it - cls_ids_.begin());
+                }
+            }
+            n_classes = cls_ids_.size();
+        }
+
+        // Compute per-layer peer lag state, promotion budget, and donor headroom.
+        compute_layer_lag(input, peer_lag_active, has_lag_meas, has_bw_lag);
+
+        // Stage 1: primary swaps within each blob-size class (CPU misses; plus standard kPromoteMargin peer promotions
+        // whenever the main GPU is at least as fast as the peer, so ultra-hot topic experts always reach the main card).
+        const bool peer_faster = has_bw_lag && input.peer_bw_share > 0.55f;
+        stage1_.clear();
+        victim_used_.assign(L * E, 0);
+        for (size_t c = 0; c < n_classes; ++c) {
+            cand_.clear();
+            vict_.clear();
+            for (size_t l = 0; l < L; ++l) {
+                if (lcls_[l] != c) continue;
+                const size_t off = l * E;
+                for (size_t e = 0; e < E; ++e) {
+                    const size_t i = off + e;
+                    if (input.reserved(i)) continue;
+                    const float u = input.usage[i];
+                    if (input.res[i] >= 0) {
+                        vict_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                    } else if (u >= 1.5f) {
+                        if (!input.on_peer(i)) {
+                            cand_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                        } else if (!peer_faster) {
+                            cand_.push_back({u - kPromoteMargin, input.profile[i], (int32_t) l, (int32_t) e});
+                        }
+                    }
+                }
+            }
+            const size_t pairs = std::min(cand_.size(), vict_.size());
+            if (pairs == 0) continue;
+            sort_prefix(cand_, pairs, better);
+            sort_prefix(vict_, pairs, worse);
+            for (size_t j = 0; j < pairs; ++j) {
+                const Entry& cd = cand_[j];
+                const Entry& vc = vict_[j];
+                if (cd.usage < vc.usage + 1.5f) break;
+                stage1_.push_back({cd.usage - vc.usage, cd.layer, cd.expert, vc.expert, vc.layer, false});
+            }
+        }
+        std::sort(stage1_.begin(), stage1_.end(), swap_better);
+        const bool saturated = stage1_.size() >= saturation;
+        const size_t take1 = std::min(stage1_.size(), cap);
+        std::vector<uint8_t> cand_used(L * E, 0);
+        for (size_t j = 0; j < take1; ++j) {
+            const Swap& s = stage1_[j];
+            swaps.push_back(s);
+            cand_used[(size_t) s.layer * E + (size_t) s.in] = 1;
+            victim_used_[(size_t) s.lout * E + (size_t) s.out] = 1;
+        }
+
+        // Stage 2: lag-driven peer -> main promotions within each blob-size class, drawing victims strictly from
+        // non-lagging donor layers with low peer load and requiring a strict usage gain (never reducing GPU 0 hits).
+        const size_t lag_room = peer_lag_active
+            ? std::min({cap > swaps.size() ? cap - swaps.size() : size_t{0}, base, input.max_lag_promos})
+            : size_t{0};
+        if (lag_room > 0) {
+            stage2_.clear();
+            for (size_t c = 0; c < n_classes; ++c) {
+                cand_.clear();
+                vict_.clear();
+                for (size_t l = 0; l < L; ++l) {
+                    if (lcls_[l] != c) continue;
+                    const size_t off = l * E;
+                    const bool is_lag = lagging_[l] != 0 && promo_budget_[l] > 0.0f;
+                    const bool is_don = donor_slack_[l] > 0.0f;
+                    if (!is_lag && !is_don) continue;
+                    for (size_t e = 0; e < E; ++e) {
+                        const size_t i = off + e;
+                        if (input.reserved(i)) continue;
+                        const float u = input.usage[i];
+                        if (input.res[i] >= 0) {
+                            if (is_don && !victim_used_[i])
+                                vict_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                        } else if (is_lag && input.on_peer(i) && !cand_used[i] && u >= 1.5f) {
+                            cand_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                        }
+                    }
+                }
+                if (cand_.empty() || vict_.empty()) continue;
+                std::sort(cand_.begin(), cand_.end(), better);
+                std::sort(vict_.begin(), vict_.end(), worse);
+                vict_picked_.assign(vict_.size(), 0);
+                size_t class_picked = 0;
+                for (const Entry& cd : cand_) {
+                    if (class_picked >= lag_room) break;
+                    if (promo_budget_[(size_t) cd.layer] <= 0.0f) continue;
+                    size_t vidx = vict_.size();
+                    for (size_t vi = 0; vi < vict_.size(); ++vi) {
+                        if (vict_picked_[vi]) continue;
+                        const Entry& vc = vict_[vi];
+                        if (cd.usage < vc.usage + 1.5f) break;   // vict_ is sorted ascending by usage
+                        if (donor_slack_[(size_t) vc.layer] >= vc.usage && donor_slack_[(size_t) vc.layer] > 0.0f) {
+                            vidx = vi;
+                            break;
+                        }
+                    }
+                    if (vidx == vict_.size()) continue;
+                    const Entry& vc = vict_[vidx];
+                    vict_picked_[vidx] = 1;
+                    promo_budget_[(size_t) cd.layer] -= cd.usage;
+                    donor_slack_[(size_t) vc.layer] -= std::max(vc.usage, 0.5f);
+                    stage2_.push_back({cd.usage - vc.usage, cd.layer, cd.expert, vc.expert, vc.layer, true});
+                    ++class_picked;
+                }
+            }
+            std::sort(stage2_.begin(), stage2_.end(), swap_better);
+            const size_t take2 = std::min(stage2_.size(), lag_room);
+            for (size_t j = 0; j < take2; ++j) {
+                const Swap& s = stage2_[j];
+                swaps.push_back(s);
+                victim_used_[(size_t) s.lout * E + (size_t) s.out] = 1;
+            }
+        }
+
+        // Stage 3: once fill within each blob-size class when base share isn't filled.
+        if (swaps.size() < base) {
+            const size_t once_room = std::min(base - swaps.size(), once_cap);
+            stage3_.clear();
+            for (size_t c = 0; c < n_classes; ++c) {
+                once_.clear();
+                vict_.clear();
+                for (size_t l = 0; l < L; ++l) {
+                    if (lcls_[l] != c) continue;
+                    const size_t off = l * E;
+                    for (size_t e = 0; e < E; ++e) {
+                        const size_t i = off + e;
+                        if (input.reserved(i)) continue;
+                        const float u = input.usage[i];
+                        if (input.res[i] >= 0) {
+                            if (!victim_used_[i] && u < 1.5f - once_bar)
+                                vict_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                        } else if (u >= once_bar && u < 1.5f && !input.on_peer(i)) {
+                            once_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                        }
+                    }
+                }
+                const size_t pairs = std::min({once_.size(), vict_.size(), once_room});
+                if (pairs == 0) continue;
+                sort_prefix(once_, pairs, better);
+                sort_prefix(vict_, pairs, worse);
+                for (size_t j = 0; j < pairs; ++j) {
+                    const Entry& cd = once_[j];
+                    const Entry& vc = vict_[j];
+                    if (cd.usage < vc.usage + once_bar) break;
+                    stage3_.push_back({cd.usage - vc.usage, cd.layer, cd.expert, vc.expert, vc.layer, false});
+                }
+            }
+            std::sort(stage3_.begin(), stage3_.end(), swap_better);
+            const size_t take3 = std::min(stage3_.size(), once_room);
+            for (size_t j = 0; j < take3; ++j) swaps.push_back(stage3_[j]);
+        }
+
+        return saturated;
+    }
+
+    bool by_layer(const SwapRankInput& input, float promote_load, size_t cap, size_t saturation,
+                  std::vector<Swap>& swaps) {
+        swaps.clear();
+        swaps.reserve(input.usage.size() / 2);
+        layer_cand_.reserve((size_t) input.experts);
+        layer_vict_.reserve((size_t) input.experts);
+        const bool has_lag_meas = !input.peer.empty() && input.layer_peer_lag.size() == (size_t) input.layers;
+        const bool has_bw_lag = !input.peer.empty() && input.peer_bw_share > 0.0f && input.peer_bw_share < 1.0f;
+        const bool peer_lag_active = has_lag_meas || has_bw_lag;
+        if (peer_lag_active) compute_layer_lag(input, true, has_lag_meas, has_bw_lag);
+
+        for (int32_t l = 0; l < input.layers; ++l) {
+            layer_cand_.clear();
+            layer_vict_.clear();
+            const size_t off = (size_t) l * (size_t) input.experts;
+            float margin = kPromoteMargin;
+            bool skip_peer = false;
+            if (peer_lag_active) {
+                if (lagging_[(size_t) l] != 0) margin = 0.0f;
+                else if (has_bw_lag && input.peer_bw_share > 0.55f) skip_peer = true;
+            } else if (promote_load > 0.0f && !input.peer.empty()) {
+                float all = 0.0f, on = 0.0f;
+                for (int32_t e = 0; e < input.experts; ++e) {
+                    const size_t i = off + (size_t) e;
+                    all += input.usage[i];
+                    if (input.res[i] < 0 && input.on_peer(i)) on += input.usage[i];
+                }
+                if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
+            }
+            for (int32_t e = 0; e < input.experts; ++e) {
+                const size_t i = off + (size_t) e;
+                if (input.reserved(i)) continue;
+                const float u = input.usage[i];
+                if (input.res[i] >= 0) layer_vict_.emplace_back(u, e);
+                else if (u >= 2.0f) {
+                    if (input.on_peer(i)) {
+                        if (!skip_peer) layer_cand_.emplace_back(u - margin, e);
+                    } else {
+                        layer_cand_.emplace_back(u, e);
+                    }
+                }
+            }
+            if (layer_cand_.empty() || layer_vict_.empty()) continue;
+            // Keep the full sort ranges and comparators: ties in the per-layer path use their sort order.
+            std::sort(layer_cand_.begin(), layer_cand_.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            const size_t pairs = std::min(layer_cand_.size(), layer_vict_.size());
+            std::partial_sort(layer_vict_.begin(), layer_vict_.begin() + (std::ptrdiff_t) pairs, layer_vict_.end(),
+                              [](auto& a, auto& b) { return a.first < b.first; });
+            for (size_t i = 0; i < pairs; ++i) {
+                const auto& c = layer_cand_[i];
+                const auto& v = layer_vict_[i];
+                if (c.first < v.first + 1.5f) break;
+                const bool lp = peer_lag_active && input.on_peer(off + (size_t) c.second);
+                swaps.push_back({c.first - v.first, l, c.second, v.second, l, lp});
+            }
+        }
+        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        const bool saturated = swaps.size() >= saturation;
+        if (swaps.size() > cap) swaps.resize(cap);
+        return saturated;
+    }
+
+private:
+    struct Entry { float usage; int32_t rank, layer, expert; };
+    std::vector<Entry> cand_, vict_, once_;
+    std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
+    std::vector<uint32_t> lcls_;
+    std::vector<int32_t> cls_ids_;
+    std::vector<uint8_t> lagging_, victim_used_, vict_picked_;
+    std::vector<float> promo_budget_, donor_slack_;
+    std::vector<Swap> stage1_, stage2_, stage3_;
+
+    static auto key(const Entry& e) { return std::tie(e.rank, e.layer, e.expert); }
+    static bool better(const Entry& a, const Entry& b) {
+        return a.usage != b.usage ? a.usage > b.usage : key(a) < key(b);
+    }
+    static bool worse(const Entry& a, const Entry& b) {
+        return a.usage != b.usage ? a.usage < b.usage : key(a) > key(b);
+    }
+    static bool swap_better(const Swap& a, const Swap& b) {
+        if (a.gain != b.gain) return a.gain > b.gain;
+        return std::tie(a.layer, a.in, a.lout, a.out) < std::tie(b.layer, b.in, b.lout, b.out);
+    }
+    template <class Compare>
+    static void sort_prefix(std::vector<Entry>& entries, size_t n, Compare compare) {
+        if (n == 0) return;
+        const auto mid = entries.begin() + (std::ptrdiff_t) n;
+        if (mid != entries.end()) std::nth_element(entries.begin(), mid, entries.end(), compare);
+        std::sort(entries.begin(), mid, compare);
+    }
+
+    void compute_layer_lag(const SwapRankInput& input, bool active, bool has_lag_meas, bool has_bw_lag) {
+        const size_t L = (size_t) input.layers;
+        const size_t E = (size_t) input.experts;
+        lagging_.assign(L, 0);
+        promo_budget_.assign(L, 0.0f);
+        donor_slack_.assign(L, 0.0f);
+        if (!active) return;
+
+        constexpr float kMinLayerUsage = 16.0f;
+        constexpr float kLagHysteresis = 0.05f;
+        const float s = has_bw_lag ? std::clamp(input.peer_bw_share, 0.01f, 0.99f) : 0.5f;
+        const float T = std::max(1.0f, input.window_tokens);
+        const float K = (float) std::max<int32_t>(1, input.routed_k);
+
+        for (size_t l = 0; l < L; ++l) {
+            const size_t off = l * E;
+            float u_all = 0.0f, u_main = 0.0f, u_peer = 0.0f;
+            for (size_t e = 0; e < E; ++e) {
+                const size_t i = off + e;
+                const float u = input.usage[i];
+                u_all += u;
+                if (input.res[i] >= 0) u_main += u;
+                else if (input.on_peer(i)) u_peer += u;
+            }
+            const float u_gpu = u_main + u_peer;
+            float l_main = u_main, l_peer = u_peer;
+            if (T > 1.01f && u_all > 0.0f) {
+                l_main = 0.0f;
+                l_peer = 0.0f;
+                const float inv_tok = K / u_all;
+                for (size_t e = 0; e < E; ++e) {
+                    const size_t i = off + e;
+                    const float u = input.usage[i];
+                    if (u <= 0.0f) continue;
+                    const bool is_main = input.res[i] >= 0;
+                    const bool is_peer = !is_main && input.on_peer(i);
+                    if (!is_main && !is_peer) continue;
+                    const float q = std::min(1.0f, u * inv_tok);
+                    const float g = q >= 1.0f ? 1.0f : 1.0f - std::pow(1.0f - q, T);
+                    if (is_main) l_main += g;
+                    else l_peer += g;
+                }
+            }
+            const float l_gpu = l_main + l_peer;
+            const float peer_share = l_gpu > 0.0f ? l_peer / l_gpu : 0.0f;
+
+            if (has_lag_meas) {
+                const bool lag = input.layer_peer_lag[l] > 0.0f;
+                lagging_[l] = lag ? 1 : 0;
+                if (lag) {
+                    promo_budget_[l] = has_bw_lag ? std::max(1.5f, u_peer - s * u_gpu)
+                                                  : std::max(1.5f, u_peer * 0.25f);
+                } else if (u_all < kMinLayerUsage || l_gpu <= 0.0f) {
+                    donor_slack_[l] = 1e9f;
+                } else {
+                    donor_slack_[l] = has_bw_lag ? std::max(0.0f, s * u_gpu - u_peer)
+                                                 : std::max(0.0f, 0.25f * u_gpu);
+                }
+            } else {
+                // Only layers with genuinely low peer load act as donors (peer incurs fixed sync/PCIe overhead beyond
+                // raw DRAM bandwidth, so a layer near the theoretical BW share is not spare donor capacity).
+                const float donor_bar = s <= 0.55f ? std::min(s * 0.70f, 0.28f) : s * (1.0f - kLagHysteresis);
+                if (u_all < kMinLayerUsage || l_gpu <= 0.0f) {
+                    donor_slack_[l] = 1e9f;
+                } else if (peer_share > s * (1.0f + kLagHysteresis)) {
+                    lagging_[l] = 1;
+                    promo_budget_[l] = std::max(1.5f, u_peer - s * u_gpu);
+                } else if (peer_share < donor_bar) {
+                    donor_slack_[l] = std::max(0.0f, donor_bar * u_gpu - u_peer);
+                }
+            }
+        }
+    }
+
+    bool across_legacy(const SwapRankInput& input, size_t base, size_t cap, size_t saturation,
+                       std::vector<Swap>& swaps, float once_bar, size_t once_cap) {
         swaps.reserve(std::min(std::max(base, cap), input.usage.size() / 2));
         cand_.clear();
         vict_.clear();
@@ -39,9 +402,9 @@ public:
         vict_.reserve(input.usage.size());
         once_.reserve(input.usage.size());
         for (int32_t l = 0; l < input.layers; ++l) {
-            const size_t off = (size_t) l * input.experts;
+            const size_t off = (size_t) l * (size_t) input.experts;
             for (int32_t e = 0; e < input.experts; ++e) {
-                const size_t i = off + e;
+                const size_t i = off + (size_t) e;
                 if (input.reserved(i)) continue;
                 const float u = input.usage[i];
                 if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
@@ -77,72 +440,6 @@ public:
             }
         }
         return ranked >= saturation;
-    }
-
-    bool by_layer(const SwapRankInput& input, float promote_load, size_t cap, size_t saturation,
-                  std::vector<Swap>& swaps) {
-        swaps.clear();
-        swaps.reserve(input.usage.size() / 2);
-        layer_cand_.reserve((size_t) input.experts);
-        layer_vict_.reserve((size_t) input.experts);
-        for (int32_t l = 0; l < input.layers; ++l) {
-            layer_cand_.clear();
-            layer_vict_.clear();
-            const size_t off = (size_t) l * input.experts;
-            float margin = kPromoteMargin;
-            if (promote_load > 0.0f && !input.peer.empty()) {
-                float all = 0.0f, on = 0.0f;
-                for (int32_t e = 0; e < input.experts; ++e) {
-                    const size_t i = off + e;
-                    all += input.usage[i];
-                    if (input.res[i] < 0 && input.on_peer(i)) on += input.usage[i];
-                }
-                if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
-            }
-            for (int32_t e = 0; e < input.experts; ++e) {
-                const size_t i = off + e;
-                if (input.reserved(i)) continue;
-                const float u = input.usage[i];
-                if (input.res[i] >= 0) layer_vict_.emplace_back(u, e);
-                else if (u >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : u, e);
-            }
-            if (layer_cand_.empty() || layer_vict_.empty()) continue;
-            // Keep the full sort ranges and comparators: ties in the per-layer path use their sort order.
-            std::sort(layer_cand_.begin(), layer_cand_.end(), [](auto& a, auto& b) { return a.first > b.first; });
-            const size_t pairs = std::min(layer_cand_.size(), layer_vict_.size());
-            std::partial_sort(layer_vict_.begin(), layer_vict_.begin() + (std::ptrdiff_t) pairs, layer_vict_.end(),
-                              [](auto& a, auto& b) { return a.first < b.first; });
-            for (size_t i = 0; i < pairs; ++i) {
-                const auto& c = layer_cand_[i];
-                const auto& v = layer_vict_[i];
-                if (c.first < v.first + 1.5f) break;
-                swaps.push_back({c.first - v.first, l, c.second, v.second, l});
-            }
-        }
-        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-        const bool saturated = swaps.size() >= saturation;
-        if (swaps.size() > cap) swaps.resize(cap);
-        return saturated;
-    }
-
-private:
-    struct Entry { float usage; int32_t rank, layer, expert; };
-    std::vector<Entry> cand_, vict_, once_;
-    std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
-
-    static auto key(const Entry& e) { return std::tie(e.rank, e.layer, e.expert); }
-    static bool better(const Entry& a, const Entry& b) {
-        return a.usage != b.usage ? a.usage > b.usage : key(a) < key(b);
-    }
-    static bool worse(const Entry& a, const Entry& b) {
-        return a.usage != b.usage ? a.usage < b.usage : key(a) > key(b);
-    }
-    template <class Compare>
-    static void sort_prefix(std::vector<Entry>& entries, size_t n, Compare compare) {
-        if (n == 0) return;
-        const auto mid = entries.begin() + (std::ptrdiff_t) n;
-        if (mid != entries.end()) std::nth_element(entries.begin(), mid, entries.end(), compare);
-        std::sort(entries.begin(), mid, compare);
     }
 };
 
