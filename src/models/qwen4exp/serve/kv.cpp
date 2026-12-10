@@ -253,33 +253,9 @@ bool QfnEngine::cache_regrow(std::string& e) {
 bool QfnEngine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     if (off.empty() || !peer.valid() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
     const auto t0 = Clock::now();
-    auto used = [&](int32_t i) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i]; };
-    auto rank = [&](int32_t i) { return prof_rank.empty() ? 0 : prof_rank[(size_t) i]; };
-    auto better = [&](int32_t a, int32_t b) {
-        const float ua = used(a), ub = used(b);
-        return ua != ub ? ua > ub : rank(a) < rank(b);
-    };
     peer.apply_pending(true);
-    const std::vector<int32_t>& pres = peer.residency();
-    // one pool when every layer's blobs are one size (a slot takes any layer's expert), else one per layer
-    const int64_t pools = xq_across ? 1 : g.n_layers;
-    auto pool_of = [&](size_t i) { return xq_across ? (size_t) 0 : i / (size_t) g.n_expert; };
-    std::vector<std::vector<int32_t>> in((size_t) pools), on((size_t) pools);
-    for (const int32_t i : off)
-        if (pres[(size_t) i] < 0) in[pool_of((size_t) i)].push_back(i);
-    for (size_t i = 0; i < pres.size(); ++i)
-        if (pres[i] >= 0 && !in[pool_of(i)].empty()) on[pool_of(i)].push_back((int32_t) i);
-    std::vector<std::array<int32_t, 3>> due;   // (peer slot, its expert, the expert it takes)
-    for (int64_t p = 0; p < pools; ++p) {
-        std::vector<int32_t>& a = in[(size_t) p];
-        std::vector<int32_t>& b = on[(size_t) p];
-        const size_t n = std::min(a.size(), b.size());
-        if (n == 0) continue;
-        std::sort(a.begin(), a.end(), [&](int32_t x, int32_t y) { return better(x, y) || (!better(y, x) && x < y); });
-        std::partial_sort(b.begin(), b.begin() + (ptrdiff_t) n, b.end(),
-                          [&](int32_t x, int32_t y) { return better(y, x) || (!better(x, y) && x > y); });
-        for (size_t k = 0; k < n && better(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
-    }
+    std::vector<std::array<int32_t, 3>> due = plan_peer_take(
+        g.n_layers, g.n_expert, off, peer.residency(), drive.d.usage, prof_rank, xq_across, xq_layer_class_);
     if (due.empty()) return true;
     if (peer_defer) {   // the prompt read that follows lends the peer's coldest slots and refills them: no copy here
         peer_due.insert(peer_due.end(), due.begin(), due.end());

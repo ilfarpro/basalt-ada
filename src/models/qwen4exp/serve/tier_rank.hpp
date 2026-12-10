@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -442,5 +443,60 @@ private:
         return ranked >= saturation;
     }
 };
+
+// Plans peer-slot handoffs when elastic KV evicts CUDA0 experts `off`: returns (peer_slot, evicted_peer_expert,
+// incoming_expert) tuples.  When `across` is true and `layer_class` covers every layer, experts are pooled strictly
+// by exact blob-size class so a larger layer's blob never enters a smaller layer's peer slot; otherwise each layer
+// uses its own pool.
+inline std::vector<std::array<int32_t, 3>> plan_peer_take(
+    int64_t n_layers, int64_t n_expert,
+    std::span<const int32_t> off, std::span<const int32_t> pres,
+    std::span<const float> usage, std::span<const int32_t> prof_rank,
+    bool across, std::span<const int32_t> layer_class = {}) {
+    std::vector<std::array<int32_t, 3>> due;
+    if (off.empty() || n_layers <= 0 || n_expert <= 0 || pres.size() < (size_t) (n_layers * n_expert)) return due;
+    auto used = [&](int32_t i) { return usage.empty() ? 0.0f : usage[(size_t) i]; };
+    auto rank = [&](int32_t i) { return prof_rank.empty() ? 0 : prof_rank[(size_t) i]; };
+    auto better = [&](int32_t a, int32_t b) {
+        const float ua = used(a), ub = used(b);
+        return ua != ub ? ua > ub : rank(a) < rank(b);
+    };
+    const bool by_class = across && layer_class.size() == (size_t) n_layers;
+    std::vector<size_t> layer_pool((size_t) n_layers, 0);
+    size_t pools = (size_t) n_layers;
+    if (by_class) {
+        std::vector<int32_t> uniq;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const int32_t cid = layer_class[(size_t) l];
+            auto it = std::find(uniq.begin(), uniq.end(), cid);
+            if (it == uniq.end()) {
+                layer_pool[(size_t) l] = uniq.size();
+                uniq.push_back(cid);
+            } else {
+                layer_pool[(size_t) l] = (size_t) (it - uniq.begin());
+            }
+        }
+        pools = uniq.size();
+    } else {
+        for (int64_t l = 0; l < n_layers; ++l) layer_pool[(size_t) l] = (size_t) l;
+    }
+    auto pool_of = [&](size_t i) -> size_t { return layer_pool[i / (size_t) n_expert]; };
+    std::vector<std::vector<int32_t>> in(pools), on(pools);
+    for (const int32_t i : off)
+        if (i >= 0 && (size_t) i < pres.size() && pres[(size_t) i] < 0) in[pool_of((size_t) i)].push_back(i);
+    for (size_t i = 0; i < pres.size(); ++i)
+        if (pres[i] >= 0 && !in[pool_of(i)].empty()) on[pool_of(i)].push_back((int32_t) i);
+    for (size_t p = 0; p < pools; ++p) {
+        std::vector<int32_t>& a = in[p];
+        std::vector<int32_t>& b = on[p];
+        const size_t n = std::min(a.size(), b.size());
+        if (n == 0) continue;
+        std::sort(a.begin(), a.end(), [&](int32_t x, int32_t y) { return better(x, y) || (!better(y, x) && x < y); });
+        std::partial_sort(b.begin(), b.begin() + (ptrdiff_t) n, b.end(),
+                          [&](int32_t x, int32_t y) { return better(y, x) || (!better(x, y) && x > y); });
+        for (size_t k = 0; k < n && better(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
+    }
+    return due;
+}
 
 }  // namespace basalt::models::qwen4exp::serve

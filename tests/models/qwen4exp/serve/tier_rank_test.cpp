@@ -429,6 +429,35 @@ int main() {
         }
     }
 
+    // 7. Elastic KV peer_take pooling respects exact blob-size classes (never crosses mismatched classes).
+    {
+        // 4 layers x 8 experts: L0 & L1 share class 0 (small), L2 is class 1 (large), L3 is class 2 (medium).
+        constexpr int64_t L = 4, E = 8;
+        std::vector<int32_t> lcls = {0, 0, 1, 2};
+        std::vector<int32_t> pres((size_t) (L * E), -1);
+        std::vector<float> usage((size_t) (L * E), 0.0f);
+        std::vector<int32_t> rank((size_t) (L * E), 100);
+        // Peer holds cold class-0 slots on L0 (slots 0,1) and one hot class-1 slot on L2 (slot 2).
+        pres[0 * E + 0] = 0; usage[0 * E + 0] = 0.5f;
+        pres[0 * E + 1] = 1; usage[0 * E + 1] = 0.6f;
+        pres[2 * E + 0] = 2; usage[2 * E + 0] = 10.0f;
+        // Evicted from CUDA0: a hot class-1 expert (L2 e=1, u=5.0 - colder than L2's peer slot, hotter than L0's),
+        // a hot class-2 expert (L3 e=0, u=9.0 - no class-2 peer slot at all), and a hot class-0 expert (L1 e=2, u=4.0).
+        usage[2 * E + 1] = 5.0f;
+        usage[3 * E + 0] = 9.0f;
+        usage[1 * E + 2] = 4.0f;
+        std::vector<int32_t> off = {2 * (int32_t) E + 1, 3 * (int32_t) E + 0, 1 * (int32_t) E + 2};
+        const auto due = basalt::models::qwen4exp::serve::plan_peer_take(L, E, off, pres, usage, rank, true, lcls);
+        if (!check_cond(due.size() == 1, "peer_take only pairs same-class experts")) return 1;
+        if (!check_cond(due[0][0] == 0 && due[0][1] == 0 && due[0][2] == 1 * E + 2,
+                        "class-0 L1 expert takes coldest class-0 L0 peer slot; L2/L3 do not enter L0's smaller slots"))
+            return 1;
+        // With empty layer_class, falls back to per-layer pooling (no cross-layer pairing at all).
+        const auto due_fallback = basalt::models::qwen4exp::serve::plan_peer_take(L, E, off, pres, usage, rank, true, {});
+        if (!check_cond(due_fallback.empty(), "peer_take falls back to per-layer pooling when layer_class is omitted"))
+            return 1;
+    }
+
     std::printf("tier rank: class-aware and peer-lag feedback tests passed\n");
     return 0;
 }

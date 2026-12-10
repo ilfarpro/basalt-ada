@@ -466,13 +466,20 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
 }
 
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." +
               std::to_string(slots() - 1);
         return false;
     }
+    const int64_t cap = slot_capacity(slot);
+    const int64_t nb = bytes > 0 ? bytes : cap;
+    if (nb > cap) {
+        err = "ExpertCache::fill_slot: blob (" + std::to_string(nb) + " B) exceeds slot " +
+              std::to_string(slot) + " capacity (" + std::to_string(cap) + " B)";
+        return false;
+    }
+    const size_t n = (size_t) nb;
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
@@ -488,12 +495,19 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
 }
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
         return false;
     }
+    const int64_t cap = slot_capacity(slot);
+    const int64_t nb = bytes > 0 ? bytes : cap;
+    if (nb > cap) {
+        err = "ExpertCache::fill_slot_blocking: blob (" + std::to_string(nb) + " B) exceeds slot " +
+              std::to_string(slot) + " capacity (" + std::to_string(cap) + " B)";
+        return false;
+    }
+    const size_t n = (size_t) nb;
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
@@ -508,13 +522,20 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
 }
 
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr || host_blob == nullptr) {
         err = dst == nullptr ? "ExpertCache::fill_slot_queued: slot outside the arena"
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    const int64_t cap = slot_capacity(slot);
+    const int64_t nb = bytes > 0 ? bytes : cap;
+    if (nb > cap) {
+        err = "ExpertCache::fill_slot_queued: blob (" + std::to_string(nb) + " B) exceeds slot " +
+              std::to_string(slot) + " capacity (" + std::to_string(cap) + " B)";
+        return false;
+    }
+    const size_t n = (size_t) nb;
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);

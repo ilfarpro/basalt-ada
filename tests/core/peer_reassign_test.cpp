@@ -118,6 +118,70 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
         verify(experts, 3);
     }
 }
+void run_mixed_slot_bounds() {
+    using namespace basalt::kernels::cpu;
+    NativeFmt small_fmt, big_fmt;
+    std::string err;
+    check(native_fmt(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, dim, dim, small_fmt, err), err);
+    check(native_fmt(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, dim, dim, big_fmt, err), err);
+    check(big_fmt.bytes > small_fmt.bytes, "mixed fixture needs distinct blob sizes");
+    FixtureFile file;
+    std::string layout;
+    uint64_t off = 0;
+    std::ofstream out(file.path, std::ios::binary);
+    const std::pair<int, int> types[2] = {{GGML_TYPE_Q4_K, GGML_TYPE_Q4_K}, {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}};
+    const uint64_t sz[2] = {small_fmt.bytes, big_fmt.bytes};
+    for (int l = 0; l < 2; ++l) {
+        layout += std::to_string(l) + " " + std::to_string(types[l].first) + " " + std::to_string(types[l].second) +
+                  " " + std::to_string(off) + " " + std::to_string(sz[l]) + "\n";
+        for (int e = 0; e < experts; ++e) {
+            std::vector<char> data((size_t) sz[l], (char) (l * experts + e + 1));
+            out.write(data.data(), (std::streamsize) data.size());
+        }
+        off += (uint64_t) experts * sz[l];
+    }
+    out.close();
+    check((bool) out, "write mixed expert fixture");
+    check(expert_layout_load_text(layout, 2, experts, err, dim, dim), err);
+
+    FileExpertSource src;
+    check(src.open(FileRange(file.path.string()), 2, experts, err), err);
+    PeerExperts peer;
+    check(peer.prepare(1, src, 2, experts, dim, dim, err), err);
+    // Slots 0 and 1 are small (layer 0); slot 2 is large (layer 1).
+    check(peer.open_slots({(int64_t) small_fmt.bytes, (int64_t) small_fmt.bytes, (int64_t) big_fmt.bytes}, err), err);
+    peer.admit(0, 0, 0);
+    peer.slot_in(0, src.blob(0, 0), 0, (size_t) small_fmt.bytes);
+    peer.admit(0, 1, 1);
+    peer.slot_in(1, src.blob(0, 1), 0, (size_t) small_fmt.bytes);
+    peer.admit(1, 0, 2);
+    peer.slot_in(2, src.blob(1, 0), 0, (size_t) big_fmt.bytes);
+    check(peer.read_wait(err), err);
+
+    // Oversized place into slot 0 must fail cleanly without touching residency or adjacent slot 1.
+    int64_t moved = 0;
+    check(!peer.place({{0, 1 * experts + 1}}, moved, err), "oversized place must be rejected");
+    check(moved == 0 && peer.residency()[0] == 0 && peer.residency()[1] == 1 && peer.residency()[experts] == 2,
+          "rejected place must preserve residency");
+
+    // Oversized reassign into slot 0 must fail cleanly without corrupting slot 1.
+    check(!peer.reassign(0, 0, 1, 1, src.blob(1, 1), err), "oversized reassign must be rejected");
+    std::vector<uint8_t> read((size_t) small_fmt.bytes);
+    peer.slot_out(1, read.data(), 0, read.size());
+    check(peer.read_wait(err), err);
+    check(std::all_of(read.begin(), read.end(), [](uint8_t v) { return v == 2; }),
+          "adjacent slot 1 must remain intact after rejected oversized writes");
+
+    // Same-size place into slot 2 must succeed and write exact bytes.
+    check(peer.place({{2, 1 * experts + 2}}, moved, err), err);
+    check(moved == 1 && peer.residency()[1 * experts + 2] == 2 && peer.residency()[1 * experts + 0] < 0,
+          "same-size place must update residency");
+    std::vector<uint8_t> read_big((size_t) big_fmt.bytes);
+    peer.slot_out(2, read_big.data(), 0, read_big.size());
+    check(peer.read_wait(err), err);
+    check(std::all_of(read_big.begin(), read_big.end(), [](uint8_t v) { return v == 1 * experts + 2 + 1; }),
+          "same-size place wrote wrong bytes");
+}
 }
 
 int main() {
@@ -144,7 +208,8 @@ int main() {
         check(expert_layout_load_text(layout, layers, experts, err, dim, dim), err);
         run(file, fmt.bytes, false);
         run(file, fmt.bytes, true);
-        std::puts("peer promotion, refill, slot bytes and exclusive RAM ownership passed");
+        run_mixed_slot_bounds();
+        std::puts("peer promotion, refill, slot bytes, mixed-slot bounds and exclusive RAM ownership passed");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "peer_reassign_test: %s\n", e.what());
         return 1;

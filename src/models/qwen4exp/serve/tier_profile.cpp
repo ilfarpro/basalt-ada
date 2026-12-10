@@ -152,7 +152,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
         std::vector<int32_t> missing;
         for (const auto& w : want) {
             if (!in_set[(size_t) w.second] || res[(size_t) w.second] >= 0) continue;
-            if (free_slot[(size_t) w.first]) { out.push_back(w); free_slot[(size_t) w.first] = 0; }
+            if (free_slot[(size_t) w.first] && fits((size_t) w.first, w.second)) { out.push_back(w); free_slot[(size_t) w.first] = 0; }
             else missing.push_back(w.second);
         }
         for (int32_t i : missing) {

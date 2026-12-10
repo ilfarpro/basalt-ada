@@ -172,6 +172,11 @@ public:
     int64_t slots_within(int64_t bytes) const;
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
+    /// Allocated byte capacity of one slot (0 when out of range).
+    int64_t slot_capacity(int32_t slot) const {
+        if (slot < 0 || slot >= live_slots_) return 0;
+        return slot_end((int64_t) slot + 1) - slot_end((int64_t) slot);
+    }
 
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
