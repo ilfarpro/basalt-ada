@@ -75,6 +75,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         for (Verifier* s = first; s != stop; s = s->next_) {
             s->release_gpu_waits(5000);
             (void) s->peer_released();
+            s->drain_launch_async();
         }
     };
     for (Verifier* v = this; v != nullptr && !one_card; v = v->next_)
@@ -103,6 +104,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    drain_launch_async();
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
@@ -209,8 +211,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         taps_hook_ = nullptr;
         if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
     }
-    if (auto f = take_post_launch()) f();
-    gm.mark(15);
     fl_.T = T;
     fl_.pos0 = pos0;
     fl_.k = 0;
@@ -221,6 +221,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.early_sample = early_sample;
     fl_.probe = probe;
     if (ar_on()) {
+        if (auto f = take_post_launch()) f();
+        gm.mark(15);
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
@@ -232,21 +234,59 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         }
         ar_handoff();
     } else {
-    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
-    const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
-    if (ple_early) {
-        const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-            release_gpu_waits(5000);
-            (void) peer_released();
-            return false;
+        // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone;
+        // run it and any post-launch adaptive copies off the main thread so layer 0's ring is served immediately
+        std::function<void()> post = take_post_launch();
+        const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
+        fl_.ple_early = ple_early;
+        if (ple_early || post) {
+            async_err_.clear();
+            async_failed_.store(false, std::memory_order_relaxed);
+            async_host_ms_ = 0;
+            async_pending_ = true;
+            const int dev = device_;
+            PleTable* const ple_table = ple_early ? ss.ple.table : nullptr;
+            launch_thr_.run([this, dev, ple_early, ple_table, ple_rows, T, post = std::move(post)]() mutable {
+                if (ple_early) {
+                    const Clock::time_point tp = Clock::now();
+                    std::string perr;
+                    if (ple_table->gather_batch(ple_rows, (size_t) T, h_ple_, perr)) {
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        basalt::platform::store_fence();
+                        raise_flag(h_flag_ + 8, 1);
+                    } else {
+                        async_err_ = std::move(perr);
+                        async_failed_.store(true, std::memory_order_release);
+                    }
+                    async_host_ms_ = ms_since(tp);
+                }
+                if (post) {
+                    const OnDevice on_device(dev);
+                    post();
+                }
+            });
         }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        basalt::platform::store_fence();
-        *(volatile uint32_t*) (h_flag_ + 8) = 1;
-        ms_host += ms_since(tp);
+        gm.mark(15);
     }
-    fl_.ple_early = ple_early;
+    return true;
+}
+
+void Verifier::drain_launch_async() {
+    if (!async_pending_) return;
+    launch_thr_.join();
+    async_pending_ = false;
+    ms_host += async_host_ms_;
+    async_host_ms_ = 0;
+}
+
+bool Verifier::finish_launch_async(std::string& err) {
+    if (!async_pending_) return true;
+    drain_launch_async();
+    if (async_failed_.load(std::memory_order_acquire)) {
+        (void) release_gpu_waits(5000);
+        (void) peer_released();
+        err = std::move(async_err_);
+        return false;
     }
     return true;
 }
@@ -284,6 +324,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         }
         if (*seq < want) {
             if ((++fl_.spins & 1023u) != 0) return 0;
+            if (async_pending_ && async_failed_.load(std::memory_order_acquire)) {
+                (void) finish_launch_async(err);
+                return -1;
+            }
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
@@ -293,6 +337,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
                           released_note(drained) + peer_released();
+                    drain_launch_async();
                     return -1;
                 }
             }
@@ -301,6 +346,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 const std::string words = dm_note();   // read before the release overwrites them
                 const bool drained = release_gpu_waits(5000);
                 err = "verify: timed out at layer " + std::to_string(l) + words + released_note(drained) + peer_released();
+                drain_launch_async();
                 return -1;
             }
             return 0;
@@ -344,6 +390,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                 release_gpu_waits(5000);
                 (void) peer_released();
+                drain_launch_async();
                 return -1;
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -369,6 +416,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ++fl_.k;
     }
     if (tail_on() && dm_->warm != nullptr) warm_pool_->idle_stop();
+    if (!finish_launch_async(err)) return -1;
     return 1;
 }
 
@@ -399,6 +447,7 @@ bool Verifier::ar_plan_intact(std::string& err) {
 // The window's end: the GPU's finish, the profile, and on the last stage the head's picks.
 bool Verifier::run_end(int32_t* out, std::string& err) {
     using namespace basalt::kernels;
+    if (!finish_launch_async(err)) return false;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     DecodeGaps& gm = decode_gaps();

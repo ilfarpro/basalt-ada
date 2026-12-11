@@ -166,6 +166,7 @@ bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, co
             if (v != nullptr) {
                 v->release_gpu_waits(5000);
                 (void) v->peer_released();
+                v->drain_launch_async();
             }
     };
     progress_at("pipelined windows: launching the window", ta);

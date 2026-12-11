@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/job_runner.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -331,7 +332,10 @@ public:
         return f;
     }
     /// runs it now if no window has since (a request ending)
-    void flush_post_launch() { if (auto f = take_post_launch()) f(); }
+    void flush_post_launch() {
+        drain_launch_async();
+        if (auto f = take_post_launch()) f();
+    }
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
     /// entry of the window has been counted) and before the window's end is awaited.
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
@@ -736,6 +740,13 @@ private:
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
     std::function<void()> post_launch_;
+    JobRunner launch_thr_{};   ///< runs post-launch PLE gather and adaptive copies beside layer 0
+    bool async_pending_ = false;
+    std::atomic<bool> async_failed_{false};
+    std::string async_err_;
+    double async_host_ms_ = 0;
+    void drain_launch_async();
+    bool finish_launch_async(std::string& err);
     std::function<void()> served_hook_;
     std::function<void()> taps_hook_;   ///< set_taps_hook
     cudaEvent_t df_taps_ev_ = nullptr;  ///< df_taps_event
