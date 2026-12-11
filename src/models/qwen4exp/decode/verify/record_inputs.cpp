@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
@@ -29,7 +31,7 @@ bool Verifier::WindowRecorder::ple_fork() {
             wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
         }
-        bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
+        ple_key_rows(v_.ple_, T, ss.ple.w, v_.ple_key_, v_.ple_q8_, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
     } catch (const std::exception& e) {
@@ -51,9 +53,11 @@ bool Verifier::WindowRecorder::inputs() {
     if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs
+    const bool ple_key_ok = ss.ple.w.key_bf16 != nullptr ||
+                            (ss.ple.w.key_native_data != nullptr && v_.ple_q8_ != nullptr && native_mmvq_multi_exact());
     ple_side = ple_on && !v_.batch_rec_ && (dm || (v_.ar_on() && ple_side_ar())) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
-                          ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
+                          ple_key_ok && ss.ple.w.value_bf16 != nullptr;
     if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0] = ple_side;
     ple_open = false;
     if (ple_side && v_.lb_ == 1 && !ple_fork()) return false;
