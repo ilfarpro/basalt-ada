@@ -696,3 +696,29 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg struct` | `255.01 tok/s` (`257.12, 252.90; 254.14, 255.87`) · `30.373 ms/w` · `mix_verify 26.040 ms` | **`268.23 tok/s`** (`264.34, 273.53; 268.55, 266.48`) · **`28.980 ms/w`** · **`mix_verify 24.672 ms`** | **+5.18% tok/s · +4.81% p/s · −4.59% ms/w · −1.367 ms (−5.25%) `mix_verify`** | `7230` tokens identical all 8 runs; fixed-`T=8` verify **`25.907 → 24.537 ms` (−1.370 ms, −5.29%)**; all 4 B runs cleanly above all 4 A runs |
 | `tg prose` | `118.53 tok/s` (`116.02, 122.71; 114.95, 120.44`) · `18.360 ms/w` · `mix_verify 16.052 ms` | **`121.98 tok/s`** (`120.85, 120.94; 125.92, 120.23`) · **`18.065 ms/w`** · **`mix_verify 15.758 ms`** | **+2.91% tok/s · +1.64% p/s · −1.61% ms/w · −0.294 ms (−1.83%) `mix_verify`** | fixed-`T`: `T=1` `−0.199 ms`, `T=2` `−0.256 ms`, `T=3` `−0.525 ms` (−3.4%), `T=6` `−1.402 ms` (−5.6%) |
 | `pp16384` | `4524.3 tok/s` (`4462, 4584; 4477, 4574`) | `4527.5 tok/s` (`4485, 4581; 4476, 4568`) | +0.07% (flat) | — |
+
+---
+
+## Post-verify GPU idle: per-step MTP graphs on `sm_89` & sparse kernel-arg `dm_sync` (2026-12-11)
+
+Two changes targeting exposed host/GPU idle between verify windows on Ada (`sm_89`), leaving `sm_120` conditional MTP graphs unchanged:
+
+1. **Per-step MTP graphs on `sm_89` (`src/models/qwen4exp/decode/mtp/load.cpp`, `conditional.cpp`, `graphs.cpp`):** Disabled CUDA conditional draft graphs when `cc_major < 9` (`cond_off_ = true`), prewarmed `round_exec_` + `step_exec_` in `MtpDrafter::prewarm()`, and switched `capture_round` / `capture_step` to stage all `2 * max_t_` `step_`/`pos_` rows once in `mtp_stage` (eliminating 2 `copy_i32_from_mapped` launches per draft step).
+2. **Sparse kernel-arg residency updates (`include/basalt/models/qwen4exp/kernels/dec_moe.hpp`, `src/models/qwen4exp/kernels/dec_moe_host.cuh`, `src/models/qwen4exp/decode/verify/expert_plan.cpp`, `src/models/qwen4exp/serve/tiers.cpp`):** Added `DmResPut` / `dec_moe_res_put` (`kDmResPutMax = 224`, warmed in `dec_moe_table_load`, stack limit unchanged at `1120 B`) so `Verifier::dm_sync()` updates `d->res0`, `hits_.d_res`, `d->ptab0`, and peer `d->res1` / `x.res` via one-block kernel-arg launches instead of `copy_small` 16 KB `cudaMemcpyAsync` bursts (~14 calls/w spanning `119 µs`). Skipped redundant synchronous `res_upload()` (`98 KB` `cudaMemcpy` + `cudaStreamSynchronize(cudaStreamLegacy)` on 67% of windows) in `xq_advance` when `ver.dm_active() && stages.empty()` already updated `d_res` via `dm_presync` (with `xq_drain()` still syncing `res_upload()` between requests).
+
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+  - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
+  - Tests (`CUDA_VISIBLE_DEVICES=0`): `mtp_plan_bytes_test`, `mtp_store_span_test`, `hc_fused_parity`, `mid_chain_parity`, `mid_chain_parity_a3b`, `mid_chain_hold`, `mid_chain_hold_abort`, `dec_moe_parity_kq`, `dec_moe_parity_a3b_kq` — **9/9 green** (2 designed skips).
+  - Greedy 128-token identity (`Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens, window sizes, accepted counts, and adaptive swap counts.
+  - **`nsys` spot-check (`tg struct`, 882 steady-state windows):** small post-MTP `cudaMemcpyAsync` burst **`14.0/w → 0.00/w`** (4 total across 882 windows); normal-window `mtp_end → next verify_start` **`347.1 → 226.6 µs` (−120.5 µs/w)**. Note: `nsys --cuda-graph-trace=node` heavily inflates conditional-graph IF-node stalls (`−533 µs` under `nsys` vs `−31 µs` `draft_ms` without `nsys`); most of the unprofiled wall-clock gain comes from eliminating the copy-engine `dm_sync` burst, synchronous `res_put`, and skipped conditional-node overhang.
+
+### End-to-end 2-GPU ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-11, `9ab37bb98` vs post-verify opt)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, 2 repetitions per arm = **4×A vs 4×B**, serve stopped, `0 SSD spill`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, CUDA `13.5`).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | `127.20 tok/s` (`125.0, 133.5; 125.8, 124.5`) · `ver+dr 18.927 ms/w` | `126.48 tok/s` (`124.5, 131.5; 125.1, 124.8`) · **`ver+dr 18.545 ms/w`** | **−0.383 ms/w (−2.02%) `ver+dr`** (`verify −0.341`, `draft −0.041`) | lower open-ended `mean_T` (`3.149 → 3.020`) masks `tok/s`; fixed-`T` `T=1..4` all faster (`−0.225, −0.066, −0.131, −0.600 ms`) |
+| `tg struct` | `266.50 tok/s` (`263.5, 269.5; 264.8, 268.2`) · `ver+dr 28.708 ms/w` | **`271.05 tok/s`** (`268.6, 274.3; 268.7, 272.6`) · **`ver+dr 28.321 ms/w`** | **+1.71% tok/s · −0.493 ms/w wall · −0.387 ms/w (−1.35%) `ver+dr`** | `7230` tokens identical all 8 runs; fixed-`T=8` **`28.623 → 28.182 ms` (−0.441 ms, −1.54%)**; all 4 cold/warm pairs cleanly faster (`cold 264.2 → 268.7`, `warm 268.9 → 273.5`) |
+| `tg prose` | `123.35 tok/s` (`123.8, 120.2; 124.7, 124.7`) · `ver+dr 17.597 ms/w` | `122.85 tok/s` (`123.6, 126.8; 120.7, 120.3`) · `ver+dr 17.725 ms/w` | flat (`T=1..3` fixed-`T`: `−0.061 / +0.032 / −0.003 ms`) | `mean_T 2.899 → 2.931` |
+| `pp16384` | `4509.8 tok/s` (`4480, 4589; 4384, 4586`) | `4531.3 tok/s` (`4470, 4576; 4496, 4583`) | +0.48% (flat) | — |
