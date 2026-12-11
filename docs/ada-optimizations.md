@@ -665,3 +665,34 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg struct` | `257.68 tok/s` (`257.27, 257.91; 257.38, 258.15`) · `30.137 ms/w` · `mix_verify 25.856 ms` | `257.55 tok/s` (`256.53, 258.78; 257.65, 257.22`) · `30.121 ms/w` · **`mix_verify 25.668 ms`** | **−0.188 ms (−0.73%) `mix_verify` · −0.173 ms (−0.67%) fixed-`T`** | `7230` tokens identical all 8 runs; all 4 B `mix_verify` runs (`25.60–25.75`) cleanly below all 4 A (`25.77–25.90`); mean `ms/w` flat because ~25% swap-burst windows dominate variance |
 | `tg prose` | `121.53 tok/s` (`118.10, 122.93; 123.42, 121.68`) · `19.055 ms/w` · `mix_verify 16.593 ms` | `120.54 tok/s` (`117.68, 121.17; 121.46, 121.84`) · **`18.591 ms/w`** · **`mix_verify 16.175 ms`** | **−2.43% ms/w · +2.50% p/s · −0.150 ms (−0.90%) fixed-`T`** | all 4 B `mix_verify` (`16.08–16.28`) cleanly below all 4 A (`16.31–16.99`); `mean_t 3.037 → 2.933` (`acc 64.67 → 64.23%`) shifts open-ended `tok/s` |
 | `pp16384` | `4527.15 tok/s` (`4475.6, 4580.1; 4479.2, 4573.8`) | `4516.27 tok/s` (`4446.9, 4578.8; 4475.6, 4563.8`) | −0.24% (flat, within ±70 stddev) | — |
+
+---
+
+## Native `sm_89` tensor-core `hc_fused` `down`, 80-SM 1-wave fit & coalesced `hc_up_cp` (1c-1, 2026-12-11)
+
+Replaced the scalar FP32 `cn_dot` path and 2-wave SM spills in `src/models/qwen4exp/kernels/hc_fused.cu` (`BASALT_CUDA_CC < 90`, shared by `hc_fused_a3b.cu`, leaving `sm_120` unchanged):
+
+1. **Tensor-core `down` & `w_inject` (`cn_dot_mma` / `cn_dot_inj_mma`):** Pre-splits `xv = R' * w_norm` into exact FP16 hi+lo pairs (`split_f16`, 22-bit mantissa, matching `hc_up_main_mma8`) inside `cn_x` into padded SMEM (`CN_XSTR4 = CN_W / 4 + 1`), stages int8 weights with `+16 B` row padding (`CN_WSTR = CN_W + 16`, 0 bank conflicts on 32-bit loads) and contiguous f16 scales, and executes 2 row-halves × 4 K-warps of `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`. Compiles with **0 local spills** (`REG: 252`, `STACK: 128 B`, `LOCAL: 0` at `T=8`; largest qwen4exp stack stays `1120 B`).
+2. **80-SM 1-wave fit:** Folded the 4 `w_inject` rows into down items `d < CN_HS` (`CN_ND = 88 → 80` for Flash Next, `72 → 64` for A3B) and narrowed router items `NRT = 81 → 79` (`79 + 1 top-10 = 80`; `hc_fused_pub_arrivals()` automatically reports `79`), eliminating the 2nd serial wave on RTX 4080 SUPER's 80 SMs.
+3. **Coalesced `hc_up_cp`:** Inverted loop order (`slot` outer, `ck` inner) so consecutive threads issue contiguous 16-byte `cp.async.cg` loads along each `q_up` row instead of 320-byte-strided reads.
+
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+  - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
+  - `sm_120` dry compile (`-arch=sm_120 -DBASALT_CUDA_CC=120`): `hc_fused.cu` `30.2 s`, `hc_fused_a3b.cu` `25.0 s`, 0 errors/warnings. `sm_89` compile (`nvcc --time`): `hc_fused.cu` `38.1 s` (`cicc 17.3 s, ptxas 18.0 s`), `hc_fused_a3b.cu` `34.5 s`.
+  - Parity (`CUDA_VISIBLE_DEVICES=0`): `hc_fused_parity`, `mid_chain_parity`, `mid_chain_parity_a3b`, `mid_chain_hold`, `mid_chain_hold_abort`, `qsa_mid_parity` — **6/6 green**. `hc_fused_parity --tol --stress 50`: max relative error vs FP32 reference **`1.49e-7`** (limit `2e-6`), **0** routed experts differing, **0** differing stress reads (64/64), **0** differing window-size / reversal / counting / shared-expert cases.
+  - **Paired self-KLD check (`Qwen3.8-FN-UD-Q4_K_XL`, `--adapt-swaps 0 --prefill-cpu-share 0`, `ppl_t=8`, 511 model-generated assistant tokens from `conv.ids`, `PPL = 1.297`):** `A vs B` `KLD = 1.084e-3` (median `2.51e-4`, p99 `8.63e-3`), `top1 = 505/511 (98.83%)`, `PPL ratio = 1.0017` — tighter than the same-binary tier-placement control `A vs A(--expert-cache 1000)` (`KLD = 1.835e-3`, p99 `1.24e-2`, `top1 = 503/511 = 98.43%`). Note: no stored BF16 `ref.safetensors` exists on this host, so full BF16 quality-suite KLD was not run.
+  - **Microbench (`hc_fused_parity`, RTX 4080 SUPER, `CUDA_VISIBLE_DEVICES=0`):**
+    - Single-call cold (with L2 evict + event sync): `T=1 read` `30.8 → 28.1 µs`, `T=3 read+router` `46.6 → 40.7 µs`, `T=8 read` **`51.1 → 33.1 µs` (1.54×)**, `T=8 read+router` **`76.7 → 57.6 µs` (1.33×)**.
+    - Rotating-weight cold (`--rot 16`, back-to-back across 16 weight sets > 64 MB L2): `T=1 read` **`17.1 µs` (`410 GB/s`)**, `T=1 read+router` **`23.6 µs` (`409 GB/s`)**, `T=3 read/router` **`18.6 / 26.5 µs` (`378 / 364 GB/s`)**, `T=8 read/router` **`23.7 / 35.7 µs` (`296 / 269 GB/s`)**; L2-hot `T=1` `11.6 µs` (`606 GB/s`), `T=8 read` `18.4 µs` (`381 GB/s`).
+  - **`nsys` node-level spot-check (`tg struct`, RTX 4080 SUPER):** `hc_fused_kernel<8>` **`50.79 → 40.40 µs/call` (−20.5%, `4.927 → 3.919 ms/w`, −1.008 ms/w)**; `hc_fused_kernel<1>` (MTP) `22.23 → 21.13 µs/call` (−5.0%).
+
+### End-to-end 2-GPU ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-11, `59b62f97f9` vs `58788b3d1b`)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, 2 repetitions per arm = **4×A vs 4×B**, serve stopped, `0 SSD spill`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, CUDA `13.5`, clocks `2715/11251 MHz`). Placement bit-identical across all 4 arms (`3059` main + `5122` peer = `8181` GPU slots).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | `123.54 tok/s` (`121.55, 126.17; 121.54, 124.90`) · `20.339 ms/w` · `mix_verify 18.018 ms` | **`126.80 tok/s`** (`125.21, 135.76; 123.01, 123.20`) · **`19.436 ms/w`** · **`mix_verify 17.226 ms`** | **+2.63% tok/s · +4.68% p/s · −4.44% ms/w · −0.792 ms (−4.40%) `mix_verify`** | fixed-`T`: `T=3` `−0.471 ms` (−2.8%), `T=4` `−1.192 ms` (−6.2%), `T=5` `−2.086 ms` (−8.9%), `T=8` `−3.465 ms` (−9.0%) |
+| `tg struct` | `255.01 tok/s` (`257.12, 252.90; 254.14, 255.87`) · `30.373 ms/w` · `mix_verify 26.040 ms` | **`268.23 tok/s`** (`264.34, 273.53; 268.55, 266.48`) · **`28.980 ms/w`** · **`mix_verify 24.672 ms`** | **+5.18% tok/s · +4.81% p/s · −4.59% ms/w · −1.367 ms (−5.25%) `mix_verify`** | `7230` tokens identical all 8 runs; fixed-`T=8` verify **`25.907 → 24.537 ms` (−1.370 ms, −5.29%)**; all 4 B runs cleanly above all 4 A runs |
+| `tg prose` | `118.53 tok/s` (`116.02, 122.71; 114.95, 120.44`) · `18.360 ms/w` · `mix_verify 16.052 ms` | **`121.98 tok/s`** (`120.85, 120.94; 125.92, 120.23`) · **`18.065 ms/w`** · **`mix_verify 15.758 ms`** | **+2.91% tok/s · +1.64% p/s · −1.61% ms/w · −0.294 ms (−1.83%) `mix_verify`** | fixed-`T`: `T=1` `−0.199 ms`, `T=2` `−0.256 ms`, `T=3` `−0.525 ms` (−3.4%), `T=6` `−1.402 ms` (−5.6%) |
+| `pp16384` | `4524.3 tok/s` (`4462, 4584; 4477, 4574`) | `4527.5 tok/s` (`4485, 4581; 4476, 4568`) | +0.07% (flat) | — |
