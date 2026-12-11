@@ -1758,9 +1758,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
     const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
 #if BASALT_CUDA_CC >= 90
     const int di = CN_G * CN_HS + hs;   // the half-stream's w_inject item
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (tid == 0)
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
     __syncthreads();
+#endif
     const bool inj = cn_issue(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
 #else
     (void) tms;
