@@ -87,9 +87,13 @@ static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT 
               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
 static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
 #if BASALT_CUDA_CC < 90
-constexpr int CN_INJ_WOFF = CN_XOFF + MAXT * CN_W * 4;
+constexpr int CN_XSTR4 = CN_W / 4 + 1;         // +16 B pad per token: 0 bank conflicts on LDS.128 of X_hl
+constexpr int CN_XBYTES = MAXT * CN_XSTR4 * 16;
+constexpr int CN_INJ_WOFF = CN_XOFF + CN_XBYTES;
 constexpr int CN_INJ_SOFF = CN_INJ_WOFF + HC * CN_WSTR;
 static_assert(CN_INJ_SOFF + HC * CN_SB <= SMEM, "folded w_inject fits in smem");
+#else
+constexpr int CN_XBYTES = MAXT * CN_W * 4;
 #endif
 static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * 512 + 20) * 4 <= SMEM,
               "an 8-bit mma up slice of 32 columns with its B fragments and the top-10's dry run");
@@ -584,7 +588,7 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
 // then 4-7 of each chunk of eight); with `ss`, the half-stream's sum of R'^2 per token (thread order, then the warps in
 // order) into cns.
 constexpr int CN_XB = CN_W / 32;                     // q8_1 blocks of a half-stream
-constexpr int CN_XQOFF = CN_XOFF + MAXT * CN_W * 4;  // the down item's q8_1 x after its float x: codes [T][CN_W], then
+constexpr int CN_XQOFF = CN_XOFF + CN_XBYTES;        // the down item's q8_1 x after its float/split-f16 x: codes [T][CN_W], then
 constexpr int CN_XDOFF = CN_XQOFF + MAXT * CN_W;     // each block's d as the q8_1 block holds it (f16), in f32 [T][CN_XB]
 constexpr int CN_DWOFF = CN_XDOFF + MAXT * CN_XB * 4;   // then the int8-row scales of the item's rows
 static_assert(CN_DWOFF + CN_RG * 4 <= SMEM, "the q8_1 x and the row scales fit");
@@ -641,7 +645,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                 uint32_t h0, l0, h1, l1;
                 split_f16(xv.x, xv.y, h0, l0);
                 split_f16(xv.z, xv.w, h1, l1);
-                X_hl[k * (CN_W / 4) + e4] = make_uint4(h0, h1, l0, l1);
+                X_hl[k * CN_XSTR4 + e4] = make_uint4(h0, h1, l0, l1);
 #endif
             }
             if constexpr (QM != 0) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
@@ -752,7 +756,7 @@ __device__ void cn_dot_inj_mma(const char* w_base, const uint16_t* s_base, int h
         for (int h = 0; h < 2; ++h) {
             const uint32_t q0 = g < HC ? *reinterpret_cast<const uint32_t*>(wa0 + 32 * s + 16 * h) : 0u;
             const uint32_t af[4] = {i8x2_h2<false>(q0), 0u, i8x2_h2<true>(q0), 0u};
-            const uint4 bx = g < T ? X_hl[g * (CN_W / 4) + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 bx = g < T ? X_hl[g * CN_XSTR4 + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
             mma_f16(gh, af, bx.x, bx.y);
             mma_f16(gl, af, bx.z, bx.w);
         }
@@ -805,7 +809,7 @@ __device__ void cn_dot_mma(const CnRows& w, bool do_inj, int tid, char* smem, fl
             const uint32_t q0 = *reinterpret_cast<const uint32_t*>(wa0 + 32 * s + 16 * h);
             const uint32_t q1 = *reinterpret_cast<const uint32_t*>(wa1 + 32 * s + 16 * h);
             const uint32_t af[4] = {i8x2_h2<false>(q0), i8x2_h2<false>(q1), i8x2_h2<true>(q0), i8x2_h2<true>(q1)};
-            const uint4 bx = g < T ? X_hl[g * (CN_W / 4) + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 bx = g < T ? X_hl[g * CN_XSTR4 + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
             mma_f16(gh, af, bx.x, bx.y);
             mma_f16(gl, af, bx.z, bx.w);
         }
@@ -829,7 +833,7 @@ __device__ void cn_dot_mma(const CnRows& w, bool do_inj, int tid, char* smem, fl
             for (int h = 0; h < 2; ++h) {
                 const uint32_t q0 = g < HC ? *reinterpret_cast<const uint32_t*>(iwa0 + 32 * s + 16 * h) : 0u;
                 const uint32_t af[4] = {i8x2_h2<false>(q0), 0u, i8x2_h2<true>(q0), 0u};
-                const uint4 bx = g < T ? X_hl[g * (CN_W / 4) + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 bx = g < T ? X_hl[g * CN_XSTR4 + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
                 mma_f16(gh, af, bx.x, bx.y);
                 mma_f16(gl, af, bx.z, bx.w);
             }
@@ -1739,7 +1743,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
     extern __shared__ __align__(128) char smem[];
+#if BASALT_CUDA_CC >= 90
     __shared__ __align__(8) uint64_t dbars[WARPS];
+#endif
     __shared__ float s_ssp[MAXT * WARPS];
     const int hs = blockIdx.x, tid = threadIdx.x;
     t0 += blockIdx.y * T;
