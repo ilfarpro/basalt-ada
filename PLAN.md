@@ -18,10 +18,9 @@ This file holds the current plan of scheduled work for `basalt-ada`. Read it bef
 
 ## Open adaptation work
 
-1. **Multi-GPU peer decode & Ada (`sm_89`) decode optimizations (current 2-GPU `UD-Q4_K_XL` on 4080 SUPER 320 W + 5060 Ti 180 W after dedicated K-quant peer: `conv` `120.4`, `struct` `255.9`, `prose` `119.1`, `pp16384` `4530`):**
-   - **1b. `L0` CPU-late spike (dedicated K-quant `dm_peer_kernel` landed 2026-12-10; see [docs/ada-optimizations.md](docs/ada-optimizations.md)):**
-     - **Next — Async `ple_early` + `post_launch` (`execution.cpp`):** `L0` `CPU-late` spike (+260 µs over `L1`) is caused by `take_post_launch()` and `ple_early` `gather_batch()` (~228–230 µs NVMe reads) running synchronously after `cudaGraphLaunch` and before `run_serve()`.
-   - **1c. Ada (`sm_89`) main-GPU decode stage audit (`13–21 ms/w` CUDA0 floor):** With peer active, CUDA0 own work (`~13.0–14.5 ms` at `T≈3`, `~19.5–21.5 ms` at `T≈8`) is `60–74%` of each verify window (`~4.7 GB` dense + `hc8` + `Q8_0` LM head ≈ `7.5–8.5 ms` GDDR6X floor, plus CUDA0 experts, QSA, shared expert, combine).
+1. **Multi-GPU peer decode & Ada (`sm_89`) decode optimizations (current 2-GPU `UD-Q4_K_XL` on 4080 SUPER 320 W + 5060 Ti 180 W after 1b: `conv` `123.0 / 20.00 ms/w`, `struct` `257.6 / 25.67 ms` `mix_verify`, `prose` `120.5 / 18.59 ms/w`, `pp16384` `4516`):**
+   - **1b. `L0` `CPU-late` spike — DONE (2026-12-11; see [docs/ada-optimizations.md](docs/ada-optimizations.md)):** Dedicated K-quant `dm_peer_kernel` + async `ple_early`/`post_launch` (`JobRunner`) + native quantized `ple_key` on `ple_side` (`L0` wait `−194 µs`, fixed-`T` verify `−0.15` to `−0.17 ms/w` across `conv`/`struct`/`prose`).
+   - **1c. Next — Ada (`sm_89`) main-GPU decode stage audit (`13–21 ms/w` CUDA0 floor):** With peer active, CUDA0 own work (`~13.0–14.5 ms` at `T≈3`, `~19.5–21.5 ms` at `T≈8`) is `60–74%` of each verify window (`~4.7 GB` dense + `hc8` + `Q8_0` LM head ≈ `7.5–8.5 ms` GDDR6X floor, plus CUDA0 experts, QSA, shared expert, combine).
      - Capture a clean per-stage GPU breakdown on 4080 SUPER (`dense_tc` QSA, QSA attention, shared expert, `Q8_0` LM head, `combine`, `MTP` draft) against the `736 GB/s` GDDR6X limit, and optimize only stages with proven headroom (parity + ABBA gated).
 2. **FP8 HC decode/prefill chain (`hc_fp8_mix.cu` + `fp8_gemm.cu`):**
    - Both units are `#if BASALT_CUDA_CC >= 120`; Ada falls back to native `hc8` int8 copies (and refuses FP8 HC packs at load).

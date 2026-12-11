@@ -639,3 +639,29 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg struct` | **247.88 tok/s** (`247.54, 247.16; 247.91, 248.89`) · `31.355 ms/w` · `31.89 p/s` | **255.93 tok/s** (`256.24, 254.47; 254.84, 258.18`) · **`30.328 ms/w`** · **`32.97 p/s`** | **+3.25% tok/s · −3.27% ms/w · +3.39% p/s** | `7230` tokens identical all 8 runs (`mean_t 7.922 vs 7.927`); median `T=8` verify `27.97 → 25.80 ms` (**−7.8% / −2.17 ms**); all 4 B runs cleanly above all 4 A runs (mean gain −1.03 ms vs median −2.17 ms because ~25% swap-burst windows remain PCIe 4.0 x4 copy-bound) |
 | `tg prose` | **114.55 tok/s** (`115.53, 113.48; 114.19, 114.98`) · `18.964 ms/w` · `52.74 p/s` | **119.10 tok/s** (`116.89, 120.31; 119.39, 119.80`) · **`18.725 ms/w`** · **`53.42 p/s`** | **+3.97% tok/s · −1.26% ms/w · +1.30% p/s** | `mean_t` matched (`2.887 vs 2.910`); all 4 B runs cleanly above all 4 A runs |
 | `pp16384` | **4515.80 tok/s** (`4437.47, 4581.32; 4474.38, 4570.02`) · `3693.5 ms` | **4529.55 tok/s** (`4482.80, 4571.27; 4482.80, 4581.32`) · `3682.0 ms` | **+0.30%** (flat) | wall `4479.2 → 4489.8 tok/s` (+0.24%) |
+
+---
+
+## Async `ple_early` + `post_launch` & native quantized `ple_key` on `ple_side` (1b, 2026-12-11)
+
+Two fixes closing the `L0` `CPU-late` spike on `Qwen3.8-FN-UD-*` (`466577b41` + `f4acb77c2` over `0cc0e1c48` / `5c65fa944`):
+
+1. **Async `ple_early` + `post_launch` (`include/basalt/core/job_runner.hpp`, `verify.hpp`, `execution.cpp`, `lifecycle.cpp`, `pipeline.cpp`):** Promoted `JobRunner` into `basalt::core` (shared with `engine_local.hpp`) and moved `!ar_on()` post-launch `ple_early` `gather_batch()` + `raise_flag(h_flag_ + 8, 1)` and `take_post_launch()` adaptive copies onto `Verifier::launch_thr_` (joined at the end of `serve_poll()`, `run_end()`, error exits, and `~Verifier()`), so `run_serve()` polls layer 0's ring immediately after `cudaGraphLaunch`.
+2. **Native quantized `ple_key` on `ple_side` (`record_inputs.cpp`):** All three `Qwen3.8-FN-UD-*` packs store `blk.1.ple_key.weight` as `Q8_0` (`key_native_data`, `key_bf16 == nullptr`). `record_inputs.cpp` previously gated `ple_side` on `key_bf16 != nullptr`, disabling the PLE side stream completely and forcing `gather_batch()` onto `execution.cpp`'s synchronous `k == 0` path (holding `*flag = 1` for ~200 µs) and running `ple_key`/`ple_val` serially at Layer 1. Replaced the BF16-only call in `ple_fork()` with `ple_key_rows(v_.ple_, T, ss.ple.w, v_.ple_key_, v_.ple_q8_, v_.ple_s_)` and enabled `ple_side` whenever `key_bf16 != nullptr || (key_native_data != nullptr && ple_q8_ != nullptr && native_mmvq_multi_exact())`.
+
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+  - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
+  - PLE tests (`CUDA_VISIBLE_DEVICES=0`): `native_dense_ple_key_test`, `ple_win_parity`, `ple_key_rows_parity`, `ple_reader_ram_test`, `ple_reader_concurrency_test`, `ple_gather_pool_test` — **6/6 green**.
+  - Greedy 128-token identity (`Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens vs `0cc0e1c48`.
+  - **2-GPU `--wait-stats` (`Q4_K_XL`, `tg conv`, `T≈3.1`):** Window 0–200 `L0 wait` **`566.1 → 372.2 µs` (−193.9 µs)**, `L0 CPU-late` **`562.2 → 357.9 µs` (−204.3 µs)**, total wait `7.354 → 7.159 ms/w`; Window 200–400 `L0 wait` **`485.4 → 305.5 µs` (−179.9 µs)**, `L0 CPU-late` **`480.8 → 286.3 µs` (−194.5 µs)**.
+
+### End-to-end 2-GPU ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-11, `0cc0e1c48` vs `f4acb77c2`)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, 2 repetitions per arm = **4×A vs 4×B**, serve stopped, `0 SSD spill`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, CUDA `13.5`). Placement identical in both arms (`3059` main + `5122` peer = `8181` GPU slots).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | `123.22 tok/s` (`121.74, 125.08; 122.18, 123.86`) · `20.199 ms/w` · `mix_verify 17.825 ms` | `122.96 tok/s` (`121.56, 123.94; 121.30, 125.04`) · **`20.000 ms/w`** · **`mix_verify 17.610 ms`** | **−0.99% ms/w · +1.23% p/s · −0.166 ms (−0.93%) fixed-`T`** | `acc 71.53 → 71.05%` (`mean_t 3.094 → 3.067`) masks `tok/s`; `T=1..7` all faster (−0.11 to −0.58 ms) |
+| `tg struct` | `257.68 tok/s` (`257.27, 257.91; 257.38, 258.15`) · `30.137 ms/w` · `mix_verify 25.856 ms` | `257.55 tok/s` (`256.53, 258.78; 257.65, 257.22`) · `30.121 ms/w` · **`mix_verify 25.668 ms`** | **−0.188 ms (−0.73%) `mix_verify` · −0.173 ms (−0.67%) fixed-`T`** | `7230` tokens identical all 8 runs; all 4 B `mix_verify` runs (`25.60–25.75`) cleanly below all 4 A (`25.77–25.90`); mean `ms/w` flat because ~25% swap-burst windows dominate variance |
+| `tg prose` | `121.53 tok/s` (`118.10, 122.93; 123.42, 121.68`) · `19.055 ms/w` · `mix_verify 16.593 ms` | `120.54 tok/s` (`117.68, 121.17; 121.46, 121.84`) · **`18.591 ms/w`** · **`mix_verify 16.175 ms`** | **−2.43% ms/w · +2.50% p/s · −0.150 ms (−0.90%) fixed-`T`** | all 4 B `mix_verify` (`16.08–16.28`) cleanly below all 4 A (`16.31–16.99`); `mean_t 3.037 → 2.933` (`acc 64.67 → 64.23%`) shifts open-ended `tok/s` |
+| `pp16384` | `4527.15 tok/s` (`4475.6, 4580.1; 4479.2, 4573.8`) | `4516.27 tok/s` (`4446.9, 4578.8; 4475.6, 4563.8`) | −0.24% (flat, within ±70 stddev) | — |
