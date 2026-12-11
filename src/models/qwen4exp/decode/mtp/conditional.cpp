@@ -10,17 +10,30 @@ using namespace mtp_detail;
 bool MtpDrafter::prewarm(std::string& err) {
     const OnDevice on_device(device_);
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
-    if (cond_off_ || max_steps < 2) return true;
+    if (max_steps < 1) return true;
     const int saved = tier_;
     bool ok = true;
-    for (int tier = 0; ok && tier < (tier2_.empty() ? 1 : 2); ++tier) {
-        tier_ = tier2_.empty() ? saved : tier;
-        for (int T = 1; ok && T <= std::min(max_t_, basalt::kernels::kVerifySegMaxT) && !cond_off_; ++T)
-            ok = capture_cond(T, max_steps);
+    const int n_tiers = tier2_.empty() ? 1 : 2;
+    const int max_T = std::min(max_t_, basalt::kernels::kVerifySegMaxT);
+    if (!cond_off_ && max_steps >= 2) {
+        for (int tier = 0; ok && tier < n_tiers; ++tier) {
+            tier_ = tier2_.empty() ? saved : tier;
+            for (int T = 1; ok && T <= max_T && !cond_off_; ++T)
+                ok = capture_cond(T, max_steps);
+        }
+    }
+    if (cond_off_) {
+        ok = true;
+        for (int tier = 0; ok && tier < n_tiers; ++tier) {
+            tier_ = tier2_.empty() ? saved : tier;
+            for (int T = 1; ok && T <= max_T; ++T)
+                ok = capture_round(T, err);
+            for (int j = 1; ok && j < max_steps; ++j)
+                ok = capture_step(j, err);
+        }
     }
     tier_ = saved;
-    if (!ok && cond_off_) return true;   // the per-step graphs take over, as at a lazy failure
-    if (!ok) err = "mtp: draft graph capture";
+    if (!ok && err.empty()) err = "mtp: draft graph capture";
     return ok;
 }
 

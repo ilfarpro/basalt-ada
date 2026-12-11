@@ -29,6 +29,9 @@ bool mapped(size_t bytes, void** h, void** d) {
 bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan, std::string& err,
                       int64_t window) {
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
+    int cc_major = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess && cc_major < 9)
+        cond_off_ = true;   // sm_89 IF-node transitions stall ~70 us each; per-step graphs avoid it
     g_ = &g;
     ss_ = &ss;
     if (ple_ss_ == nullptr) ple_ss_ = &ss;

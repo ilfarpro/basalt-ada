@@ -420,8 +420,9 @@ bool QfnEngine::xq_advance(bool wait) {
         }
         {   // the residency uploads go ahead of the incoming copies in the copy queue
             std::string perr;
-            if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
-            res_upload();
+            const bool dm_ok = ver.dm_active() && stages.empty() && ver.dm_presync(perr);
+            if (!perr.empty()) basalt::log::warn("basalt serve", "%s", perr.c_str());
+            if (!dm_ok) res_upload();
             ver.dm_fence(adapt_stream);
         }
         bool deferred = false, p2p = false;
@@ -534,7 +535,10 @@ bool QfnEngine::xq_advance(bool wait) {
         }
         xq_unsettled = true;
     } else {
-        res_upload();
+        std::string perr;
+        const bool dm_ok = ver.dm_active() && stages.empty() && ver.dm_presync(perr);
+        if (!perr.empty()) basalt::log::warn("basalt serve", "%s", perr.c_str());
+        if (!dm_ok) res_upload();
     }
     for (size_t i = 0; i < xq.size(); ++i) {   // a promoted expert's peer slot takes the one CUDA0 gave up, from any layer
         const XSwap& x = xq[i];
@@ -551,9 +555,11 @@ bool QfnEngine::xq_advance(bool wait) {
 }
 
 bool QfnEngine::xq_drain() {
+    const bool had = xq_stage != 0;
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     xq_settle();
+    if (had && ver.dm_active() && stages.empty()) res_upload();
     return true;
 }
 

@@ -311,6 +311,7 @@ public:
     /// read (its only row is always kept); the window's commit call then advances only the host's side.
     bool commit_early(std::string& err);
     /// the residency tables uploaded now (between windows) rather than at the next run()
+    bool dm_active() const { return tail_on(); }
     bool dm_presync(std::string& err) { return !tail_on() || dm_sync(err); }
     /// Work queued on `s` after this call starts only once the window stream has run everything queued on it so far (the
     /// residency uploads of dm_presync), so a large copy on `s` cannot hold the small uploads back in the copy queue.

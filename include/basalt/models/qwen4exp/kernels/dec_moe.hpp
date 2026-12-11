@@ -213,6 +213,20 @@ struct DmTablePut {
 /// Applies `a` with a one-block kernel on `stream` of the current device.  The changes travel in the launch's
 /// arguments, so unlike a host-to-device copy the update never queues behind copies on the card's copy engine.
 bool dec_moe_table_put(const DmTablePut& a, void* stream);
+/// Entries one dec_moe_res_put launch carries in its arguments.
+constexpr int kDmResPutMax = 224;
+/// Sparse updates to residency tables (and optional glue pointer table) on `stream` via kernel arguments.
+struct DmResPut {
+    int32_t* res = nullptr;
+    int32_t* res2 = nullptr;
+    unsigned long long* ptab = nullptr;
+    int n = 0, pad = 0;
+    uint32_t idx[kDmResPutMax];
+    int32_t slot[kDmResPutMax];
+    unsigned long long ptr[kDmResPutMax];
+};
+/// Applies `a` with a one-block kernel on `stream` of the current device (no copy engine, no 16 KB chunk burst).
+bool dec_moe_res_put(const DmResPut& a, void* stream);
 /// Zeroes n (at most 256) words at p with a kernel on `stream` of the current device (no copy engine either).
 bool dec_moe_zero_words(unsigned int* p, int n, void* stream);
 /// Launches both on `stream` with nothing to do, so their code is loaded now: with lazy module loading a first launch

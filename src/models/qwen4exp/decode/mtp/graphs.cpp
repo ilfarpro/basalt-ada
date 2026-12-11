@@ -102,7 +102,7 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     cudaGraphExec_t& exec = round_exec_[tier_][T];
     if (exec) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_round(T, false, err);
+    const bool ok = record_round(T, true, err);
     return finish_capture(cs_, ok, exec, "round", err);
 }
 
@@ -110,7 +110,7 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     cudaGraphExec_t& exec = step_exec_[tier_][j];
     if (exec) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_step(j, true, err);
+    const bool ok = record_step(j, false, err);
     return finish_capture(cs_, ok, exec, "step", err);
 }
 
