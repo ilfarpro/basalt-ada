@@ -49,7 +49,11 @@ constexpr int MAXT = 8;              // tokens of one read (a tile)
 constexpr int kHcMaxWindow = 256;    // tokens of a window the read tiles
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
+#if BASALT_CUDA_CC >= 90
 constexpr int NRT = 81;              // router items: the experts split over this many CTAs
+#else
+constexpr int NRT = 79;              // 79 router + 1 top-10 = 80 items (one wave on 80-SM Ada)
+#endif
 constexpr int SMEM = 98 * 1024;      // dynamic shared memory per CTA
 constexpr int RT_MAX_ROWS = (NE + NRT - 1) / NRT;   // router rows per router item
 static_assert(NE / NRT < RT_MAX_ROWS, "router item 0 has a spare row");
@@ -59,19 +63,34 @@ constexpr int CN_HS = 2 * HC;                  // half-streams
 constexpr int CN_W = N / 2;                    // elements per half-stream
 constexpr int CN_RG = 32;                      // w_down rows per item
 constexpr int CN_G = LR / CN_RG;               // row groups
+#if BASALT_CUDA_CC >= 90
 constexpr int CN_ND = CN_G * CN_HS + CN_HS;    // items: w_down's, then w_inject's (one per half-stream)
+constexpr int CN_WSTR = CN_W;                  // weight row stride in shared memory
+#else
+constexpr int CN_ND = CN_G * CN_HS;            // w_inject folded into d < CN_HS (80 items = 1 wave on 80 SMs)
+constexpr int CN_WSTR = CN_W + 16;             // +16 B pad: 0 bank conflicts on 32-bit mma weight loads
+#endif
 constexpr int CN_ROWS = LR + HC;               // dot products per (token, half-stream): w_down's rows, then w_inject's
 constexpr int CN_SB = CN_W / 32 * 2;           // scale bytes per row and half-stream
-constexpr int CN_WB = CN_RG * CN_W;            // weight bytes in shared memory
+constexpr int CN_WB = CN_RG * CN_WSTR;         // weight bytes in shared memory
 constexpr int CN_SWB = 4 * CN_SB;              // scale bytes per warp's four rows
 constexpr int CN_SWT = 384;                    // tensor copies: a warp's scales on their own 128-byte aligned run
+#if BASALT_CUDA_CC >= 90
 constexpr int CN_XOFF = CN_WB + WARPS * CN_SWT; // x after the weights and scales
+#else
+constexpr int CN_XOFF = CN_WB + CN_RG * CN_SB;  // contiguous scales [CN_RG][CN_SB], then pre-split X_hl
+#endif
 constexpr int CN_MIN_NU = N / 32;              // up slices of 32 columns at most
 constexpr int CN_PART = MAXT * CN_HS * CN_ROWS;   // floats of the dot products
 constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
 static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
 static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
+#if BASALT_CUDA_CC < 90
+constexpr int CN_INJ_WOFF = CN_XOFF + MAXT * CN_W * 4;
+constexpr int CN_INJ_SOFF = CN_INJ_WOFF + HC * CN_WSTR;
+static_assert(CN_INJ_SOFF + HC * CN_SB <= SMEM, "folded w_inject fits in smem");
+#endif
 static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * 512 + 20) * 4 <= SMEM,
               "an 8-bit mma up slice of 32 columns with its B fragments and the top-10's dry run");
 
@@ -434,6 +453,7 @@ __device__ __forceinline__ float4 bo_at4(const HcFusedArgs& a, int k, int e) {
 // 8-bit weights: int8 with one f16 scale per G8 consecutive values of a row
 constexpr int G8 = 32;
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+#if BASALT_CUDA_CC >= 90
 // four int8 as floats, exactly: q + 128 as the low byte of 2^23 + (q + 128), less 2^23 + 128
 __device__ __forceinline__ float4 i8x4_f(uint32_t q) {
     const uint32_t u = q ^ 0x80808080u;
@@ -442,6 +462,7 @@ __device__ __forceinline__ float4 i8x4_f(uint32_t q) {
                        __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652u)) - 8388736.0f,
                        __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - 8388736.0f);
 }
+#endif
 // bytes 0, 1 (HI: 2, 3) of four int8 as an f16 pair, exactly: 1024 + (q + 128), less 1152
 template <bool HI>
 __device__ __forceinline__ uint32_t i8x2_h2(uint32_t q) {
@@ -449,6 +470,19 @@ __device__ __forceinline__ uint32_t i8x2_h2(uint32_t q) {
     const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&v), __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480)));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32_t& lo) {
+    const __half2 h = __floats2half2_rn(a, b);
+    const float2 hf = __half22float2(h);
+    const __half2 l = __floats2half2_rn(a - hf.x, b - hf.y);
+    hi = *reinterpret_cast<const uint32_t*>(&h);
+    lo = *reinterpret_cast<const uint32_t*>(&l);
+}
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ float dot8ff(const float4 w0, const float4 w1, const float4 x0, const float4 x1) {
     float acc = 0.0f;
     acc = fmaf(w0.x, x0.x, acc);
@@ -461,6 +495,7 @@ __device__ __forceinline__ float dot8ff(const float4 w0, const float4 w1, const 
     acc = fmaf(w1.w, x1.w, acc);
     return acc;
 }
+#endif
 
 // ---------------------------------------------------------------- the stages (block index passed in)
 // ---- cn down items: item d < CN_G * CN_HS takes rows [CN_RG (d / CN_HS), +CN_RG) of the 8-bit w_down over half-stream
@@ -508,24 +543,39 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
     }
 #else
     (void) bars; (void) tm;
-    if (4 * warp >= w.nrows) return true;
     const bool i8 = w.row0 < LR && a.i8_down != nullptr;
     constexpr int W16 = CN_W / 16;   // 16-byte chunks per weight row (80 for N=2560, 64 for N=2048)
-    static_assert(CN_W % 16 == 0, "CN_W must be 16-byte aligned");
-    for (int idx = lane; idx < 4 * W16; idx += 32) {
-        const int r = idx / W16, c16 = idx - r * W16;
-        const char* src = reinterpret_cast<const char*>(w.q + (size_t) (4 * warp + r) * D + w.hs * CN_W) + c16 * 16;
-        cp_async_16(smem + (4 * warp + r) * CN_W + c16 * 16, src);
-    }
-    if (!i8) {
-        constexpr int S16 = CN_SB / 16;   // 16-byte chunks per scale row (5 for N=2560, 4 for N=2048)
-        static_assert(CN_SB % 16 == 0, "CN_SB must be 16-byte aligned");
-        for (int idx = lane; idx < 4 * S16; idx += 32) {
-            const int r = idx / S16, c16 = idx - r * S16;
-            const char* src = reinterpret_cast<const char*>(w.s + (size_t) (4 * warp + r) * (D / G8) + w.hs * (CN_W / G8)) + c16 * 16;
-            cp_async_16(smem + CN_WB + warp * CN_SWT + r * CN_SB + c16 * 16, src);
+    constexpr int S16 = CN_SB / 16;  // 16-byte chunks per scale row (5 for N=2560, 4 for N=2048)
+    static_assert(CN_W % 16 == 0 && CN_SB % 16 == 0, "CN_W and CN_SB must be 16-byte aligned");
+    if (4 * warp < w.nrows) {
+        for (int idx = lane; idx < 4 * W16; idx += 32) {
+            const int r = idx / W16, c16 = idx - r * W16;
+            const char* src = reinterpret_cast<const char*>(w.q + (size_t) (4 * warp + r) * D + w.hs * CN_W) + c16 * 16;
+            cp_async_16(smem + (4 * warp + r) * CN_WSTR + c16 * 16, src);
+        }
+        if (!i8) {
+            for (int idx = lane; idx < 4 * S16; idx += 32) {
+                const int r = idx / S16, c16 = idx - r * S16;
+                const char* src = reinterpret_cast<const char*>(w.s + (size_t) (4 * warp + r) * (D / G8) + w.hs * (CN_W / G8)) + c16 * 16;
+                cp_async_16(smem + CN_WB + (4 * warp + r) * CN_SB + c16 * 16, src);
+            }
         }
     }
+#if BASALT_CUDA_CC < 90
+    // Fold w_inject (HC = 4 rows) into d < CN_HS so all down work completes in one wave (80 items on 80 SMs).
+    if (!i8 && d < CN_HS && a.q_inject != nullptr) {
+        for (int idx = tid; idx < HC * W16; idx += THREADS) {
+            const int r = idx / W16, c16 = idx - r * W16;
+            const char* src = reinterpret_cast<const char*>(a.q_inject + (size_t) r * D + w.hs * CN_W) + c16 * 16;
+            cp_async_16(smem + CN_INJ_WOFF + r * CN_WSTR + c16 * 16, src);
+        }
+        for (int idx = tid; idx < HC * S16; idx += THREADS) {
+            const int r = idx / S16, c16 = idx - r * S16;
+            const char* src = reinterpret_cast<const char*>(a.s_inject + (size_t) r * (D / G8) + w.hs * (CN_W / G8)) + c16 * 16;
+            cp_async_16(smem + CN_INJ_SOFF + r * CN_SB + c16 * 16, src);
+        }
+    }
+#endif
     cp_async_commit();
 #endif
     return true;
@@ -563,7 +613,11 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
             bb[k][j] = in && a.apply ? bo_at4<T == 1>(a, k, (hs & 1) * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
+#if BASALT_CUDA_CC >= 90
     float4* X = reinterpret_cast<float4*>(smem + CN_XOFF);
+#else
+    uint4* X_hl = reinterpret_cast<uint4*>(smem + CN_XOFF);
+#endif
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         const float gw = a.apply ? 2.0f * sigmoidf_(ip[k] / (float) HC) : 0.0f;
@@ -581,7 +635,14 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                 }
                 sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
                 xv = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
+#if BASALT_CUDA_CC >= 90
                 X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = xv;
+#else
+                uint32_t h0, l0, h1, l1;
+                split_f16(xv.x, xv.y, h0, l0);
+                split_f16(xv.z, xv.w, h1, l1);
+                X_hl[k * (CN_W / 4) + e4] = make_uint4(h0, h1, l0, l1);
+#endif
             }
             if constexpr (QM != 0) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
                 if (THREADS * j < CN_W / 4) {   // a warp-uniform test: the warps past the half-stream's float4 skip it
@@ -618,6 +679,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
         cns[tid * CN_HS + hs] = s;
     }
 }
+#if BASALT_CUDA_CC >= 90
 // Warp w: rows 4 w .. 4 w + 3 against every token, lane L taking chunks L + 32 q, q ascending (one scale per chunk's dot
 // product); the sums of all (row, token) pairs reduced 16 at a time.
 template <int T>
@@ -669,6 +731,142 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bar
         }
     }
 }
+#else
+// 8-warp FP16 hi+lo tensor-core dot for w_inject (HC = 4 rows over a half-stream), reading pre-split X_hl at CN_XOFF.
+template <int T>
+__device__ void cn_dot_inj_mma(const char* w_base, const uint16_t* s_base, int hs, int tid, char* smem, float* cnp) {
+    constexpr int NG = CN_W / G8;
+    constexpr int NGPW = NG / WARPS;
+    static_assert(NG % WARPS == 0, "NG divisible by WARPS");
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+    const uint4* X_hl = reinterpret_cast<const uint4*>(smem + CN_XOFF);
+    const uint16_t* sc0 = s_base + (g < HC ? g : 0) * NG;
+    const char* wa0 = w_base + (g < HC ? g : 0) * CN_WSTR + 4 * t4;
+    float acc[2] = {0.f, 0.f};
+    const int s0 = warp * NGPW;
+#pragma unroll
+    for (int si = 0; si < NGPW; ++si) {
+        const int s = s0 + si;
+        float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t q0 = g < HC ? *reinterpret_cast<const uint32_t*>(wa0 + 32 * s + 16 * h) : 0u;
+            const uint32_t af[4] = {i8x2_h2<false>(q0), 0u, i8x2_h2<true>(q0), 0u};
+            const uint4 bx = g < T ? X_hl[g * (CN_W / 4) + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
+            mma_f16(gh, af, bx.x, bx.y);
+            mma_f16(gl, af, bx.z, bx.w);
+        }
+        const float f0 = h2f(sc0[s]);
+        acc[0] = fmaf(f0, gh[0] + gl[0], acc[0]);
+        acc[1] = fmaf(f0, gh[1] + gl[1], acc[1]);
+    }
+    __syncthreads();
+    float* const s_red = reinterpret_cast<float*>(smem);
+    if (g < HC) {
+        if (2 * t4 < T) s_red[(warp * HC + g) * MAXT + 2 * t4] = acc[0];
+        if (2 * t4 + 1 < T) s_red[(warp * HC + g) * MAXT + 2 * t4 + 1] = acc[1];
+    }
+    __syncthreads();
+    if (tid < HC * T) {
+        const int k = tid / HC, r = tid - k * HC;
+        float s01 = s_red[(0 * HC + r) * MAXT + k] + s_red[(1 * HC + r) * MAXT + k];
+        float s23 = s_red[(2 * HC + r) * MAXT + k] + s_red[(3 * HC + r) * MAXT + k];
+        float s45 = s_red[(4 * HC + r) * MAXT + k] + s_red[(5 * HC + r) * MAXT + k];
+        float s67 = s_red[(6 * HC + r) * MAXT + k] + s_red[(7 * HC + r) * MAXT + k];
+        cnp[((size_t) k * CN_HS + hs) * CN_ROWS + LR + r] = (s01 + s23) + (s45 + s67);
+    }
+}
+
+// Native sm_89 tensor-core down dot: 2 row-halves (16 rows each) x 4 K-warps (NG/4 scale groups each) using exact
+// split_f16 + mma.sync.aligned.m16n8k16.f32.f16.f16.f32, with optional folded w_inject on d < CN_HS.
+template <int T>
+__device__ void cn_dot_mma(const CnRows& w, bool do_inj, int tid, char* smem, float* cnp) {
+    cp_async_wait0();
+    __syncthreads();
+    constexpr int NG = CN_W / G8;
+    constexpr int NGPW = NG / 4;
+    static_assert(NG % 4 == 0 && NG % WARPS == 0, "NG divisible by 4 and WARPS");
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+    const int rh = warp >> 2, kw = warp & 3;
+    const int r_base = 16 * rh;
+    const uint4* X_hl = reinterpret_cast<const uint4*>(smem + CN_XOFF);
+    const uint16_t* sc0 = reinterpret_cast<const uint16_t*>(smem + CN_WB) + (r_base + g) * NG;
+    const uint16_t* sc1 = reinterpret_cast<const uint16_t*>(smem + CN_WB) + (r_base + g + 8) * NG;
+    const char* wa0 = smem + (r_base + g) * CN_WSTR + 4 * t4;
+    const char* wa1 = smem + (r_base + g + 8) * CN_WSTR + 4 * t4;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const int s0 = kw * NGPW;
+#pragma unroll
+    for (int si = 0; si < NGPW; ++si) {
+        const int s = s0 + si;
+        float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t q0 = *reinterpret_cast<const uint32_t*>(wa0 + 32 * s + 16 * h);
+            const uint32_t q1 = *reinterpret_cast<const uint32_t*>(wa1 + 32 * s + 16 * h);
+            const uint32_t af[4] = {i8x2_h2<false>(q0), i8x2_h2<false>(q1), i8x2_h2<true>(q0), i8x2_h2<true>(q1)};
+            const uint4 bx = g < T ? X_hl[g * (CN_W / 4) + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
+            mma_f16(gh, af, bx.x, bx.y);
+            mma_f16(gl, af, bx.z, bx.w);
+        }
+        const float f0 = h2f(sc0[s]), f1 = h2f(sc1[s]);
+        acc[0] = fmaf(f0, gh[0] + gl[0], acc[0]);
+        acc[1] = fmaf(f0, gh[1] + gl[1], acc[1]);
+        acc[2] = fmaf(f1, gh[2] + gl[2], acc[2]);
+        acc[3] = fmaf(f1, gh[3] + gl[3], acc[3]);
+    }
+    float iacc[2] = {0.f, 0.f};
+    if (do_inj) {
+        constexpr int INGPW = NG / WARPS;
+        const uint16_t* isc0 = reinterpret_cast<const uint16_t*>(smem + CN_INJ_SOFF) + (g < HC ? g : 0) * NG;
+        const char* iwa0 = smem + CN_INJ_WOFF + (g < HC ? g : 0) * CN_WSTR + 4 * t4;
+        const int is0 = warp * INGPW;
+#pragma unroll
+        for (int si = 0; si < INGPW; ++si) {
+            const int s = is0 + si;
+            float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t q0 = g < HC ? *reinterpret_cast<const uint32_t*>(iwa0 + 32 * s + 16 * h) : 0u;
+                const uint32_t af[4] = {i8x2_h2<false>(q0), 0u, i8x2_h2<true>(q0), 0u};
+                const uint4 bx = g < T ? X_hl[g * (CN_W / 4) + 8 * s + 4 * h + t4] : make_uint4(0u, 0u, 0u, 0u);
+                mma_f16(gh, af, bx.x, bx.y);
+                mma_f16(gl, af, bx.z, bx.w);
+            }
+            const float f0 = h2f(isc0[s]);
+            iacc[0] = fmaf(f0, gh[0] + gl[0], iacc[0]);
+            iacc[1] = fmaf(f0, gh[1] + gl[1], iacc[1]);
+        }
+    }
+    __syncthreads();
+    float* const s_red = reinterpret_cast<float*>(smem);
+    float* const s_red_inj = s_red + 2 * 4 * 16 * MAXT;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int k = 2 * t4 + (j & 1), r = g + 8 * (j >> 1);
+        if (k < T) s_red[((rh * 4 + kw) * 16 + r) * MAXT + k] = acc[j];
+    }
+    if (do_inj && g < HC) {
+        if (2 * t4 < T) s_red_inj[(warp * HC + g) * MAXT + 2 * t4] = iacc[0];
+        if (2 * t4 + 1 < T) s_red_inj[(warp * HC + g) * MAXT + 2 * t4 + 1] = iacc[1];
+    }
+    __syncthreads();
+    if (tid < CN_RG * T) {
+        const int k = tid / CN_RG, r = tid - k * CN_RG, h = r >> 4, rr = r & 15;
+        const float s01 = s_red[((h * 4 + 0) * 16 + rr) * MAXT + k] + s_red[((h * 4 + 1) * 16 + rr) * MAXT + k];
+        const float s23 = s_red[((h * 4 + 2) * 16 + rr) * MAXT + k] + s_red[((h * 4 + 3) * 16 + rr) * MAXT + k];
+        cnp[((size_t) k * CN_HS + w.hs) * CN_ROWS + w.row0 + r] = s01 + s23;
+    }
+    if (do_inj && tid < HC * T) {
+        const int k = tid / HC, r = tid - k * HC;
+        const float s01 = s_red_inj[(0 * HC + r) * MAXT + k] + s_red_inj[(1 * HC + r) * MAXT + k];
+        const float s23 = s_red_inj[(2 * HC + r) * MAXT + k] + s_red_inj[(3 * HC + r) * MAXT + k];
+        const float s45 = s_red_inj[(4 * HC + r) * MAXT + k] + s_red_inj[(5 * HC + r) * MAXT + k];
+        const float s67 = s_red_inj[(6 * HC + r) * MAXT + k] + s_red_inj[(7 * HC + r) * MAXT + k];
+        cnp[((size_t) k * CN_HS + w.hs) * CN_ROWS + LR + r] = (s01 + s23) + (s45 + s67);
+    }
+}
+#endif
 // ---- the int8-row form (HcFusedArgs::i8_down / i8_up)
 // cn_dot in the int8-row form: warp w's rows 4 w .. 4 w + 3 (codes in shared memory, row scales from global memory)
 // against every token's q8_1 x. Lane (h, r, c) = (lane / 16, lane / 4 % 4, lane % 4) runs chain c (blocks c, c + 4, ..)
@@ -691,7 +889,7 @@ __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const 
 #endif
     const int8_t* qs = reinterpret_cast<const int8_t*>(smem + CN_XQOFF);
     const float* xd = reinterpret_cast<const float*>(smem + CN_XDOFF);
-    const char* wr = smem + (4 * warp + r) * CN_W;
+    const char* wr = smem + (4 * warp + r) * CN_WSTR;
     float acc[TH];
 #pragma unroll
     for (int i = 0; i < TH; ++i) acc[i] = 0.0f;
@@ -836,8 +1034,8 @@ __device__ void hc_up_cp(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, 
     constexpr int K16 = LR / 16;
     constexpr int TOTAL_W = K16 * HC * UPCM_SL;
     for (int idx = tid; idx < TOTAL_W; idx += THREADS) {
-        const int ck = idx / (HC * UPCM_SL);
-        const int slot = idx - ck * (HC * UPCM_SL);
+        const int slot = idx / K16;
+        const int ck = idx - slot * K16;
         const int c = slot / UPCM_SL, dd = slot - c * UPCM_SL;
         char* dst = smem + ck * UPCM_CH + slot * 16;
         if (dd < sl.nc) {
@@ -890,23 +1088,6 @@ __device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         a.R_out[(size_t) k * D + c * N + c0 + dd] = u.rp[idx];
     }
-}
-// The 8-bit up rows on tensor cores: one ldmatrix.x4 of int8 rows covers a whole scale group (32 values) of the tile's
-// 16 rows, thread (g, t4) holding bytes 4 t4..4 t4 + 3 of each 16-value half.  Those become f16 pairs (exact), the
-// mma's k order permuted alike in A and B: the pair (4 t4, 4 t4 + 1) as k (2 t4, 2 t4 + 1), (4 t4 + 2, 4 t4 + 3) as
-// (2 t4 + 8, 2 t4 + 9), so a token's lo loads as one float4 per half.  lo is split into f16 hi + lo parts; each
-// group's sums are scaled by their row's scale into the fp32 total.
-__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32_t& lo) {
-    const __half2 h = __floats2half2_rn(a, b);
-    const float2 hf = __half22float2(h);
-    const __half2 l = __floats2half2_rn(a - hf.x, b - hf.y);
-    hi = *reinterpret_cast<const uint32_t*>(&h);
-    lo = *reinterpret_cast<const uint32_t*>(&l);
 }
 // Four int8 rows (one ldmatrix matrix each) starting at the address lane 0..31 names.  `volatile` and the memory
 // clobber are load-bearing: without them the compiler sees an instruction that touches no memory and floats it up
@@ -1322,10 +1503,34 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                     cn_x<T, 1>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
                     stamp<DBG>(dbg, b, 2, tid);
                     cn_dot_i8<T>(a, w, tid, smem, dbars, dn_ph, L.cnp, s_dw);
+#if BASALT_CUDA_CC < 90
+                    if (d < CN_HS && a.q_inject != nullptr) {
+                        __syncthreads();
+                        constexpr int W16 = CN_W / 16, S16 = CN_SB / 16;
+                        for (int idx = tid; idx < HC * W16; idx += THREADS) {
+                            const int r = idx / W16, c16 = idx - r * W16;
+                            cp_async_16(smem + r * CN_WSTR + c16 * 16,
+                                        reinterpret_cast<const char*>(a.q_inject + (size_t) r * D + w.hs * CN_W) + c16 * 16);
+                        }
+                        for (int idx = tid; idx < HC * S16; idx += THREADS) {
+                            const int r = idx / S16, c16 = idx - r * S16;
+                            cp_async_16(smem + HC * CN_WSTR + r * CN_SB + c16 * 16,
+                                        reinterpret_cast<const char*>(a.s_inject + (size_t) r * (D / G8) + w.hs * (CN_W / G8)) + c16 * 16);
+                        }
+                        cp_async_commit();
+                        cp_async_wait0();
+                        __syncthreads();
+                        cn_dot_inj_mma<T>(smem, reinterpret_cast<const uint16_t*>(smem + HC * CN_WSTR), w.hs, tid, smem, L.cnp);
+                    }
+#endif
                 } else {
                     cn_x<T>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
                     stamp<DBG>(dbg, b, 2, tid);
+#if BASALT_CUDA_CC >= 90
                     cn_dot<T>(w, tid, smem, dbars, dn_ph, L.cnp);
+#else
+                    cn_dot_mma<T>(w, d < CN_HS && a.q_inject != nullptr, tid, smem, L.cnp);
+#endif
                 }
             }
             if (cn_bars) dn_ph ^= 1u;
@@ -1545,20 +1750,46 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
         a.inj_prev += (size_t) t0 * HC;
     }
     const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
+#if BASALT_CUDA_CC >= 90
     const int di = CN_G * CN_HS + hs;   // the half-stream's w_inject item
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (tid == 0)
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
     __syncthreads();
-#endif
     const bool inj = cn_issue(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
+#else
+    (void) tms;
+    const bool inj = a.q_inject != nullptr;
+    if (inj) {
+        constexpr int W16 = CN_W / 16, S16 = CN_SB / 16;
+        for (int idx = tid; idx < HC * W16; idx += THREADS) {
+            const int r = idx / W16, c16 = idx - r * W16;
+            cp_async_16(smem + r * CN_WSTR + c16 * 16,
+                        reinterpret_cast<const char*>(a.q_inject + (size_t) r * D + hs * CN_W) + c16 * 16);
+        }
+        for (int idx = tid; idx < HC * S16; idx += THREADS) {
+            const int r = idx / S16, c16 = idx - r * S16;
+            cp_async_16(smem + HC * CN_WSTR + r * CN_SB + c16 * 16,
+                        reinterpret_cast<const char*>(a.s_inject + (size_t) r * (D / G8) + hs * (CN_W / G8)) + c16 * 16);
+        }
+        cp_async_commit();
+    }
+#endif
     pdl_wait();
     if (W.x_early) pdl_launch_dependents();
     CnXq xq;
     xq.qg = W.xq + (size_t) t0 * (D / 32) + hs * CN_XB;
     xq.qstride = D / 32;
     cn_x<T, 2>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true, xq);
+#if BASALT_CUDA_CC >= 90
     if (inj) cn_dot<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+#else
+    if (inj) {
+        cp_async_wait0();
+        __syncthreads();
+        cn_dot_inj_mma<T>(smem, reinterpret_cast<const uint16_t*>(smem + HC * CN_WSTR), hs, tid, smem,
+                          W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+    }
+#endif
 #endif
     }
 // rows [16 MT bx, +16 MT) of w_down over half-stream z for tokens [32 by, +32): the four warps are the four chains (warp w
