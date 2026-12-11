@@ -722,3 +722,30 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg struct` | `266.50 tok/s` (`263.5, 269.5; 264.8, 268.2`) · `ver+dr 28.708 ms/w` | **`271.05 tok/s`** (`268.6, 274.3; 268.7, 272.6`) · **`ver+dr 28.321 ms/w`** | **+1.71% tok/s · −0.493 ms/w wall · −0.387 ms/w (−1.35%) `ver+dr`** | `7230` tokens identical all 8 runs; fixed-`T=8` **`28.623 → 28.182 ms` (−0.441 ms, −1.54%)**; all 4 cold/warm pairs cleanly faster (`cold 264.2 → 268.7`, `warm 268.9 → 273.5`) |
 | `tg prose` | `123.35 tok/s` (`123.8, 120.2; 124.7, 124.7`) · `ver+dr 17.597 ms/w` | `122.85 tok/s` (`123.6, 126.8; 120.7, 120.3`) · `ver+dr 17.725 ms/w` | flat (`T=1..3` fixed-`T`: `−0.061 / +0.032 / −0.003 ms`) | `mean_T 2.899 → 2.931` |
 | `pp16384` | `4509.8 tok/s` (`4480, 4589; 4384, 4586`) | `4531.3 tok/s` (`4470, 4576; 4496, 4583`) | +0.48% (flat) | — |
+
+---
+
+## Rejected: short-K `ffn_down_shexp` (`native_q80_mma_kernel` & `native_q80_short_kernel`, 2026-12-11)
+
+Investigated optimizing `ffn_down_shexp` (`640 -> 2560`, `nb = 20`, `Q8_0` across all 48 layers of `Qwen3.8-FN-UD-Q4_K_XL` / `Q5_K_XL` / `Q6_K_XL`), which previously ran `native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NCOLS, 4, 2>` with `1,280` blocks on `sh_stream` (`2.84 s` / `65.7 µs/call` avg in `nsys` `tg struct`). Two designs were built and tested, and both were **reverted / closed**:
+
+1. **Short-K `native_q80_mma_kernel` (`cp.async` 8B/4B staging, `160` blocks):**
+   - `ptxas` (`sm_89`): 75 regs, `17,408 B` SMEM, 0 spills; `mmvq_multi_parity` passed `385,903/385,903` outputs + 8 short-K edge cases (`0` diffs) on both RTX 4080 SUPER (`sm_89`) and RTX 5060 Ti (`sm_120`).
+   - Standalone microbench (`640 -> 2560`, weights cycled past L2): on RTX 4080 SUPER (`736 GB/s` peak), `5.64–5.84 µs` (`308.5–298.3 GB/s`, 40.5% peak) vs baseline `4.36–6.46 µs` (`398.9–269.3 GB/s`) — slower at `T=2..6`, tie at `T=7`, only `−9.6%` at `T=8` (and `512 -> 2560` `aligned16` also hit `4.73–5.02 µs` / `294.6–277.2 GB/s`, showing `q80_mma_body`'s `17.4 KB` SMEM / 5 barriers / `16 KB` transpose bounds short K). On RTX 5060 Ti (`425.6 GB/s`), `7.88–8.09 µs` (`221.0–215.1 GB/s`) vs baseline `5.79–11.09 µs` (crossover at `T=5`, `−27.1%` at `T=8`).
+2. **Single-warp-per-row `native_q80_short_kernel<NCOLS, ROWS_PER_WARP>` (`160` blocks, SM-count `ROWS_PER_WARP = 2` vs `1`):**
+   - `ptxas` (`sm_89`): 38–48 regs (`48` at `T=8, ROWS_PER_WARP=2`), `2,304–9,216 B` SMEM, 0 spills (`sm_120` dry compile: 0 errors, 0 warnings, 0 spills). Bitwise parity passed (`385,903/385,903` + 10 Q8_0 edge cases on both GPUs); `ctest -R "mmvq|iq_parity|shared_expert"` 5/5 green; 128-token greedy identity (`Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000`): `GREEDY IDENTICAL` (`384/384` tokens).
+   - Standalone microbench: on 4080 SUPER `640 -> 2560` `4.72–5.89 µs` (`368.6–295.6 GB/s`), `640 -> 5120` `7.10–8.74 µs` (`490.3–398.2 GB/s`; incremental `+2.38 µs` = `731 GB/s` at `T=2`, `+2.85 µs` = `611 GB/s` at `T=8` vs baseline `369 GB/s` incremental). On 5060 Ti `640 -> 2560` `5.98–10.61 µs` (`291.1–164.1 GB/s`), `640 -> 5120` `10.52–17.01 µs`.
+   - **`nsys` A vs B (`tg struct`, `Qwen3.8-FN-UD-Q4_K_XL.basalt`, 2-GPU peer):** `ffn_down_shexp` raw GPU time dropped **−76%** (`2.837 s` / `65.67 µs` avg → `0.681 s` / `15.79 µs` avg, `8.26 µs` median), **but** baseline A showed `ffn_down_shexp` finished before `native_down_multi_kernel` in **`7,554 / 7,554` steady-state layers (`0` exposed)** while `dm_combine4_kernel` still waited `108.7 µs` median for peer/CPU experts. Meanwhile, changing `sh_stream` shifted CUDA graph scheduling so `dm_glue_gu1_kernel` started **`+7.0 µs/layer` later** after `hc_fused_kernel` (`1.98 → 8.93 µs` median) and stretched (`103.9 → 202.1 µs` avg, `4.556 → 8.882 s`), alongside `gdn_commit_lazy_kernel` (`236.7 → 325.4 µs` avg, `10.379 → 14.301 s`).
+
+### End-to-end 2-GPU ABBA on `Qwen3.8-FN-UD-Q4_K_XL.basalt` (2026-12-11, `767e22110` vs `native_q80_short_kernel`)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, 2 repetitions per arm = **4×A vs 4×B**, serve stopped, `0 SSD spill`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, CUDA `13.5`). Placement identical (`3059` main + `5122` peer = `8181` GPU slots).
+
+| fixture | A mean (`A1 r1, r2; A2 r1, r2`) | B mean (`B1 r1, r2; B2 r1, r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `tg conv` | `125.80 tok/s` (`125.1, 133.9; 124.3, 119.9`) · `conv1 ver 17.287 ms` | `126.30 tok/s` (`125.4, 125.1; 125.4, 129.3`) · `conv1 ver 17.240 ms` | flat (`−0.047 ms` on deterministic `conv1`) | `conv1` (`418` windows, `mean_T 2.950`): `T=1..6` flat (`−0.01..0.05 ms`), `T=7..8` `+0.10..0.14 ms` |
+| `tg struct` | **`267.05 tok/s`** (`267.8, 264.6; 268.4, 267.4`) · `T=8 ver 26.29 ms` | `265.75 tok/s` (`265.4, 267.5; 264.6, 265.5`) · `T=8 ver 26.50 ms` | **−0.49% tok/s · +0.21 ms `T=8 ver`** | `7230` tokens identical all 8 runs; all 4 B `T=8 ver` (`26.41–26.60`) slower than A (`26.17–26.52`) |
+| `tg prose` | `122.20 tok/s` (`123.5, 121.6; 123.6, 120.1`) | `120.83 tok/s` (`119.2, 122.3; 119.8, 122.0`) | flat / noisy open-ended `mean_T` | — |
+| `pp16384` | `4524.0 tok/s` (`4464, 4566; 4480, 4585`) | `4510.0 tok/s` (`4486, 4583; 4380, 4591`) | −0.31% (flat) | — |
+
+**Conclusion:** Reverted `native_mmvq.cu` and `mmvq_multi_parity.cpp`; `ffn_down_shexp` is closed as non-critical-path on 2-GPU decode.
