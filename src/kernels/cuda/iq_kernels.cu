@@ -1505,6 +1505,12 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
 template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6;
 __host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
 
+// Q8_0's row at n_ff 640 is those same 40 calls (32-value blocks, two of them), so it runs the same 8-lane sub-warp
+// body on 32 rows a block.  Its own gate, not kDown40: Q8_0 also has the 144-call sub-warp row at n_ff 1152 (down_sub8)
+// and takes the generic path at every other width, and kDown40's PRE preload is not its.
+template<int TD> inline constexpr bool kDown80 = TD == 8;
+__host__ __device__ constexpr bool kDown80Type(int t) { return t == 8; }
+
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
 // summed in the same order, then the same warp_sum.  Only the weight side moves out of the per-activation loop.
@@ -1535,7 +1541,7 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
 }
 
-// 8-lane sub-warp row dot for K = nb * ipb == 40 (IQ4_NL or NVFP4 down with n_ff == 640):
+// 8-lane sub-warp row dot for K = nb * ipb == 40 (kDown40's formats or Q8_0 down with n_ff == 640):
 // 4 rows per warp (32 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 template<int TY, int NC, bool EXACT_N = false, bool PRE = false>
 __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
@@ -2405,7 +2411,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         }
     }
     if constexpr (DEP) {
-        const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
+        const int rows = L.n_ff == 640 ? (kDown40<TD> || kDown80<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
@@ -2415,7 +2421,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     }
     __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
     const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
-    if constexpr (kDown40<TD>) {   // K = 40 calls per row either way: 8 lanes a row
+    if constexpr (kDown40<TD> || kDown80<TD>) {   // K = 40 calls per row either way: 8 lanes a row
         if (hb == 20) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
             const int t = threadIdx.x & 7;
@@ -3856,7 +3862,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
-    const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+    const int d_rows = (!g_old_kernels && L.n_ff == 640)
+                           ? ((kDown40Type(L.d_type) || kDown80Type(L.d_type)) ? 32 : (L.d_type == 42 ? 16 : 8))
+                           : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     if (!v1 && !g_old_kernels && kStreamUsable && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 &&
         L.n_embd % 32 == 0) {

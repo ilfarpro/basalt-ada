@@ -16,7 +16,7 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and benc
 ## Open work
 
 1. **Ada (`sm_89`) main-GPU decode optimizations** (2026-12-11 `nsys` audit on 4080 SUPER; closed: GDN `k_mid`, QSA `dense_tc`, LM head `q80p_vhead`, `gdn_commit_lazy`, `ffn_down_shexp` — hidden off critical path):
-   - **`Q8_0` routed `down` (`iq_kernels.cu`, `TD == 8`, `n_ff = 640`):** Add 8-lane sub-warp `kDown80` (`32 rows/block`, `gridX = 80` vs current `320`) for `native_down_multi_kernel<8>` (~0.20–0.25 ms/w on `Q4_K_XL`, ~2.0–2.5 ms/w on `Q5_K_XL`/`Q6_K_XL`).
+   - **`Q8_0` routed `down` (`iq_kernels.cu`, `TD == 8`, `n_ff = 640`):** Implemented 2026-12-11 (compile-verified only — GPUs busy) — 8-lane sub-warp `kDown80` (`32` rows/block, `gridX = 80` vs `320`) for `native_down_multi_kernel<8>` alone; fused DEC kernels keep the 8-row item (32-row body spills `dm_vram_kernel<12/13/23, 8>`). Pending GPU: parity suites, greedy identity, `nsys`, 4-arm ABBA (expect ~0.20–0.25 ms/w `Q4_K_XL`, ~2.0–2.5 ms/w `Q5_K_XL`/`Q6_K_XL`).
 2. **FP8 HC decode/prefill (`hc_fp8_mix.cu`, `fp8_gemm.cu`):** Gated `#if BASALT_CUDA_CC >= 120` (Ada uses native `hc8` int8 and refuses FP8 HC packs). Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` path (only affects 2048-wide `A3B` packs; Flash Next uses `hc8`).
 3. **Deferred:** Multi-chunk cache-plan width alignment (remainder of `hc_down` width-invariance; low priority vs decode speedups).
 
