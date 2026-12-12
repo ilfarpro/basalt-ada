@@ -741,6 +741,7 @@ int main(int argc, char** argv) {
     check_grouped(18, 39, 1024, 512, s, rng);                               // and the generic down path
     check_grouped(18, 39, 5120, 2304, s, rng);
     // the UD file's real pairs at its real expert shape: bitwise, and against the double reference
+    check_grouped_ref(12, 8, 2560, 640, s, rng);                             // Q8_0 down at n_ff = 640 vs double ref
     for (auto [gu, dt] : {std::pair<int, int>{16, 39}, {17, 39}, {22, 39}, {18, 21}, {22, 21}})
         check_grouped_ref(gu, dt, 5120, 2304, s, rng);
     check_grouped(39, 39, 2048, 2048, s, rng);                               // ERNIE 5.5 MXFP4 gate/up + down

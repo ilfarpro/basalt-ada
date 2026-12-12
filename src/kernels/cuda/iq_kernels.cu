@@ -1505,11 +1505,13 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
 template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6;
 __host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
 
-// Q8_0's row at n_ff 640 is those same 40 calls (32-value blocks, two of them), so it runs the same 8-lane sub-warp
-// body on 32 rows a block.  Its own gate, not kDown40: Q8_0 also has the 144-call sub-warp row at n_ff 1152 (down_sub8)
-// and takes the generic path at every other width, and kDown40's PRE preload is not its.
+// Q8_0's row at n_ff 640 is K = 80 calls (20 blocks * 4 parts), so 16 lanes run 5 calls each (16 rows/block)
+// through row_dot_80_sub16.  Its own gate: Q8_0 keeps down_sub8 at n_ff 1152 and the generic path elsewhere.
 template<int TD> inline constexpr bool kDown80 = TD == 8;
 __host__ __device__ constexpr bool kDown80Type(int t) { return t == 8; }
+__host__ __device__ constexpr int down_multi_rows(int t, int64_t n_ff) {
+    return n_ff == 640 ? (kDown40Type(t) ? 32 : (kDown80Type(t) || t == 42) ? 16 : 8) : 8;
+}
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
@@ -1541,7 +1543,7 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
 }
 
-// 8-lane sub-warp row dot for K = nb * ipb == 40 (kDown40's formats or Q8_0 down with n_ff == 640):
+// 8-lane sub-warp row dot for K = nb * ipb == 40 (IQ4_NL or NVFP4 down with n_ff == 640):
 // 4 rows per warp (32 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 template<int TY, int NC, bool EXACT_N = false, bool PRE = false>
 __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
@@ -1597,6 +1599,44 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
         if (EXACT_N || c < n) {
 #pragma unroll
             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
+// 16-lane sub-warp row dot for K = nb * ipb == 80 (Q8_0 down with n_ff == 640):
+// 2 rows per warp (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
+template<int TY, int NC, bool EXACT_N = false>
+__device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+                                                 int t, float (&s)[NC]) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int k = t + 32 * i, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = S::load(row, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+    }
+    float s16[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s16[c] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int k = t + 16 + 32 * i, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = S::load(row, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            s[c] = __fadd_rn(s[c], s16[c]);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
         }
     }
 }
@@ -2411,7 +2451,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         }
     }
     if constexpr (DEP) {
-        const int rows = L.n_ff == 640 ? (kDown40<TD> || kDown80<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
+        const int rows = down_multi_rows(TD, L.n_ff);
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
@@ -2421,7 +2461,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     }
     __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
     const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
-    if constexpr (kDown40<TD> || kDown80<TD>) {   // K = 40 calls per row either way: 8 lanes a row
+    if constexpr (kDown40<TD>) {   // K = 40 calls per row: 8 lanes a row
         if (hb == 20) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
             const int t = threadIdx.x & 7;
@@ -2478,7 +2518,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             }
             return;
         }
-    } else if constexpr (TD == 42) {
+    } else if constexpr (kDown80<TD> || TD == 42) {   // 16 lanes a row, 16 rows per block
         if (hb == 20) {
             const int r = blockIdx.x * 16 + (threadIdx.x >> 4);
             const int t = threadIdx.x & 15;
@@ -2488,6 +2528,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             for (int g = blockIdx.y; g < ng; g += gridDim.y) {
                 const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
@@ -2499,19 +2540,25 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         if (n == 1) {
                             const int off1[1] = { 0 };
                             float s1[1];
-                            row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                            if constexpr (kDown80<TD>) row_dot_80_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                            else row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                            tail_scale<TD>(s1, sc);
                             if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
                         } else if (n == 2) {
                             const int off2[2] = { 0, 20 };
                             float s2[2];
-                            row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                            if constexpr (kDown80<TD>) row_dot_80_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                            else row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                            tail_scale<TD>(s2, sc);
                             if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
                         } else {
                             int off[GRP_NC];
 #pragma unroll
                             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
                             float s[GRP_NC];
-                            row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                            if constexpr (kDown80<TD>) row_dot_80_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                            else row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                            tail_scale<TD>(s, sc);
 #pragma unroll
                             for (int c = 0; c < GRP_NC; ++c)
                                 if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
@@ -3862,9 +3909,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
-    const int d_rows = (!g_old_kernels && L.n_ff == 640)
-                           ? ((kDown40Type(L.d_type) || kDown80Type(L.d_type)) ? 32 : (L.d_type == 42 ? 16 : 8))
-                           : 8;
+    const int d_rows = g_old_kernels ? 8 : down_multi_rows(L.d_type, L.n_ff);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     if (!v1 && !g_old_kernels && kStreamUsable && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 &&
         L.n_embd % 32 == 0) {

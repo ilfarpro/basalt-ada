@@ -743,11 +743,7 @@ template<int TG> int dm_glue1_blocks() {
     return b[dev];
 }
 
-// rows per down work item: native_down_multi_kernel's block rows at n_ff == 640.  Q8_0 runs the generic 8-row item
-// here even though its n_ff 640 row is kDown40's 40 calls: sub-warp rows cost the fused kernels registers -
-// dm_vram_kernel's <12/13/23, 8> spilled 40 B at their 80-register budget with the 32-row row_dot_40_sub8 body.
-// native_down_multi_kernel<8> takes 32 rows (its own budget fits them spill-free); the fused kernels follow only
-// once a GPU microbench says the sub-warp row pays for those spills.
+// rows per down work item (Q8_0 stays 8 here to avoid register spills in fused DEC kernels)
 template<int TD> __host__ __device__ constexpr int dm_down_rows() { return kDown40<TD> ? 32 : TD == 42 ? 16 : 8; }
 
 // The SwiGLU product and its q8_1 blocks for entries [e0, e1) into shared memory (swiglu_q8_1_entries_kernel's values).
