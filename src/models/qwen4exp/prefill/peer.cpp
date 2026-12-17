@@ -14,6 +14,7 @@
 #include <cmath>
 #include <string>
 #include <utility>
+#include <vector>
 #include <memory>
 
 namespace basalt::prefill {
@@ -76,6 +77,34 @@ uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev) {
     if (!mmq_plan().any) return 0;
     const int64_t Tp = peer_tokens(chunk, peer_dev);
     return PeerShare::peer_bytes(share_dims(Tp, Tp, mmq_plan()));
+}
+
+void Prefill::prepare_peer_mmq(int peer_dev) {
+    const MmqPlan& mp = mmq_plan();
+    if (!mp.any || peer_dev < 0) return;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& sh = basalt::models::qwen4exp::active_shape();
+    const int64_t plan_n = sh.embd;
+    const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
+    std::vector<std::pair<int, int64_t>> tiles;
+    auto add = [&](int t, int64_t rows) {
+        if (std::find(tiles.begin(), tiles.end(), std::make_pair(t, rows)) == tiles.end()) tiles.emplace_back(t, rows);
+    };
+    for (size_t l = 0; l < mp.layer.size(); ++l) {
+        if (!mp.layer[l]) continue;
+        const int gt = lay.native ? lay.fmt[l].gu_type : 42;
+        const int ut = lay.native ? lay.fmt[l].up_type : 42;
+        const int dt = lay.native ? lay.fmt[l].d_type : 42;
+        if (ut >= 0 && ut != gt) {
+            add(gt, plan_ff);
+            add(ut, plan_ff);
+        } else {
+            add(gt, 2 * plan_ff);
+        }
+        add(dt, plan_n);
+    }
+    const core::OnDevice od(peer_dev);
+    for (const auto& [t, rows] : tiles) mmq::load(t, rows);
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {

@@ -36,6 +36,7 @@ public:
         int64_t n_layers = 0, n_expert = 0, n_embd = 0, n_ff = 0;
         uint64_t reserve = 0;           ///< what every peer leaves free past its experts (--peer-reserve-mib, 128 MiB at least)
         std::function<uint64_t(size_t card)> keep;   ///< what a card keeps free besides: its prompt buffers and splits
+        bool peer_prompt = false;       ///< card 1 runs the peer MMQ prompt share: preload its kernels before sizing
         bool stages = false;            ///< a long prompt's chunk is read in stages over the cards
         const basalt::model::GpuCards* gpus = nullptr;   ///< card table for multi-peer bandwidth balancing (optional)
         int32_t routed_k = 10;          ///< routed experts per token

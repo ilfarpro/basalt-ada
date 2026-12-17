@@ -152,6 +152,7 @@ int resident_plan(Context& context) {
         in.keep = [pin_map, first_keep, dm_b](size_t card) -> uint64_t {
             return ((card == 1 ? first_keep : 0) + dm_b + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
         };
+        in.peer_prompt = pf_b > 0;
         // the prompt stages, when the split is still wanted with its stages laid out (prompt_split cuts their layers)
         in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
         in.gpus = &o.gpus;

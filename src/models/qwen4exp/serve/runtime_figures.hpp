@@ -41,8 +41,8 @@ inline constexpr uint64_t kStartRuntimeBytes = 32ull << 20;
 /// The device memory the first prompt read leaves allocated (the prompt path's MMQ scratch and its streams).
 inline constexpr uint64_t kPromptLateBytes = 16ull << 20;
 /// The device memory a peer card's prompt share takes beyond its buffer sizes: streams, events, allocator rounding, and
-/// the peer MMQ kernels/scratch loaded on the first routed chunk.
-inline constexpr uint64_t kPeerPromptRuntimeBytes = 24ull << 20;
+/// the peer MMQ stream-k fixup scratch allocated on the first routed chunks.
+inline constexpr uint64_t kPeerPromptRuntimeBytes = 32ull << 20;
 /// The device memory one batch-window row count's graphs take as the start captures them (Engine::warm_batch_graphs), as
 /// measured on Qwen4-35B-A3B: 164 MiB for the 32 counts of 32 rows, 206 MiB for the 40 of 128 rows. The driver sizes a
 /// graph's memory from its nodes, which no shape gives; the dry run counts this figure for each count the budget covers.
