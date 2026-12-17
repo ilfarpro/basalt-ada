@@ -1,7 +1,8 @@
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
-// Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
-// - Large shapes (>= 12 waves at 128x128): 16-warp unified 128x128 double-buffered TMA kernel (70 KiB SMEM, 128 regs, 0 spills).
-// - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
+// int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
+// - TMA + mbarrier pipeline: a 16-warp unified 128x128 double-buffered kernel for large shapes (70 KiB SMEM, 128 regs,
+//   0 spills) and a 2-CTA/SM warp-specialized 64x64 kernel for the smaller / narrower ones (35 KiB SMEM, ldmatrix.x4 A & B).
+// - cp.async pipeline: cooperative multi-stage tiles with swizzled shared memory, where TMA does not exist.
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
 
@@ -16,21 +17,10 @@
 
 #include "basalt/log.hpp"
 
-#if BASALT_CUDA_CC >= 120
-// sm_90 and up throughout: the TMA / mbarrier pipeline beside the int8 MMA.  an sm_89 build compiles the portable
-// section at the end of the file instead; see docs/building.md (this path belongs to another model's prompt path, out of
-// the Ada scope).
-
 namespace basalt::prefill::q8 {
 namespace {
 
-constexpr int BK = 128, ST = 2;
 constexpr int MAX_SEG = 3;
-
-template <int BT, int BR>
-constexpr int smem_bytes() {
-    return ST * BT * BK + ST * BR * BK + ST * 4 * BT * (int) sizeof(float) + ST * 4 * BR * (int) sizeof(__half) + 3 * ST * 8;
-}
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -38,6 +28,134 @@ void ck(const char* what) {
         basalt::log::error("basalt", "prefill q8: %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+__device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+
+__global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
+                                               int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
+    const int lane = (int) (threadIdx.x & 31);
+    const int sub = lane >> 3, idx = (lane & 7) * 4;
+    const int64_t b = b0 + sub;
+    if (b >= rows * nb) return;
+    const int64_t r = b / nb, k = b - r * nb;
+    const float4 v = *reinterpret_cast<const float4*>(x + r * ld + (k << 5) + idx);
+    const unsigned mask = 0xffu << (sub * 8);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
+            (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
+    *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
+    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+}
+
+__global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
+                                                 int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const float v = x[r * ld + (k << 5) + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
+    if (lane == 0) scales[k * sc_ld + r] = d;
+}
+
+// quantize_q8_planes_vec4_kernel over 16-bit rows: a warp takes four blocks of 32, a lane four values (8 bytes)
+__global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
+                                             int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
+                                             float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
+    const int lane = (int) (threadIdx.x & 31);
+    const int sub = lane >> 3, idx = (lane & 7) * 4;
+    const int64_t b = b0 + sub;
+    if (b >= rows * nb) return;
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint2 u = *reinterpret_cast<const uint2*>(x + r * ld + (k << 5) + idx);
+    const auto wide = [bf16](uint32_t h) {
+        return bf16 ? __uint_as_float(h << 16) : __half2float(__ushort_as_half((unsigned short) h));
+    };
+    const float v0 = wide(u.x & 0xffffu), v1 = wide(u.x >> 16), v2 = wide(u.y & 0xffffu), v3 = wide(u.y >> 16);
+    const unsigned mask = 0xffu << (sub * 8);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    char4 q{(signed char) __float2int_rn(v0 * id), (signed char) __float2int_rn(v1 * id),
+            (signed char) __float2int_rn(v2 * id), (signed char) __float2int_rn(v3 * id)};
+    *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
+    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+}
+
+// quantize_q8_planes_scalar_kernel over 16-bit rows (one warp a block of 32)
+__global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
+                                            int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
+                                            float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint16_t u = x[r * ld + (k << 5) + lane];
+    const float v = bf16 ? __uint_as_float((uint32_t) u << 16) : __half2float(__ushort_as_half(u));
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
+    if (lane == 0) scales[k * sc_ld + r] = d;
+}
+
+// one Q8_0 block a warp: lane l moves code l; lane 0 the scale, into the transposed plane (row r's block k at
+// k * sc_ld + r)
+__global__ void from_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row0, int64_t rows, int64_t nb,
+                                 int64_t sc_ld, int8_t* __restrict__ codes, uint16_t* __restrict__ scales_t) {
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint8_t* bp = blocks + ((row0 + r) * nb + k) * 34;
+    codes[(r * nb + k) * 32 + lane] = (int8_t) bp[2 + lane];
+    if (lane == 0) scales_t[k * sc_ld + r] = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+}
+
+__global__ void zero_scale_tail_kernel(int64_t rows, int64_t nb, int64_t sc_ld, uint16_t* __restrict__ scales_t) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t pad = sc_ld - rows;
+    if (i >= nb * pad) return;
+    scales_t[(i / pad) * sc_ld + rows + i % pad] = 0;
+}
+
+__global__ void transpose_scales_kernel(const uint16_t* __restrict__ src, int64_t rows, int64_t nb, int64_t dst_ld,
+                                        uint16_t* __restrict__ dst) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t kb = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
+    if (col >= dst_ld || kb >= nb) return;
+    dst[kb * dst_ld + col] = col < rows ? src[col * nb + kb] : (uint16_t) 0;
+}
+
+size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~size_t(15); }
+
+#if BASALT_CUDA_CC >= 120
+
+constexpr int BK = 128, ST = 2;
+
+template <int BT, int BR>
+constexpr int smem_bytes() {
+    return ST * BT * BK + ST * BR * BK + ST * 4 * BT * (int) sizeof(float) + ST * 4 * BR * (int) sizeof(__half) + 3 * ST * 8;
 }
 
 struct alignas(64) TmaDesc {
@@ -62,13 +180,8 @@ struct Args {
     int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
 };
 
-__device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
-}
-__device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned a2,
                                        unsigned a3, unsigned b0, unsigned b1) {
@@ -97,6 +210,7 @@ __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
 }
+
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r, unsigned long long* b) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
@@ -434,119 +548,6 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     }
 }
 
-__global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
-                                               int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
-    const int64_t nb = cols >> 5;
-    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
-    const int lane = (int) (threadIdx.x & 31);
-    const int sub = lane >> 3, idx = (lane & 7) * 4;
-    const int64_t b = b0 + sub;
-    if (b >= rows * nb) return;
-    const int64_t r = b / nb, k = b - r * nb;
-    const float4 v = *reinterpret_cast<const float4*>(x + r * ld + (k << 5) + idx);
-    const unsigned mask = 0xffu << (sub * 8);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
-    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
-            (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
-    *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
-    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
-}
-
-__global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
-                                                 int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
-    const int64_t nb = cols >> 5;
-    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (b >= rows * nb) return;
-    const int lane = (int) (threadIdx.x & 31);
-    const int64_t r = b / nb, k = b - r * nb;
-    const float v = x[r * ld + (k << 5) + lane];
-    float amax = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
-    if (lane == 0) scales[k * sc_ld + r] = d;
-}
-
-// quantize_q8_planes_vec4_kernel over 16-bit rows: a warp takes four blocks of 32, a lane four values (8 bytes)
-__global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
-                                             int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
-                                             float* __restrict__ scales) {
-    const int64_t nb = cols >> 5;
-    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
-    const int lane = (int) (threadIdx.x & 31);
-    const int sub = lane >> 3, idx = (lane & 7) * 4;
-    const int64_t b = b0 + sub;
-    if (b >= rows * nb) return;
-    const int64_t r = b / nb, k = b - r * nb;
-    const uint2 u = *reinterpret_cast<const uint2*>(x + r * ld + (k << 5) + idx);
-    const auto wide = [bf16](uint32_t h) {
-        return bf16 ? __uint_as_float(h << 16) : __half2float(__ushort_as_half((unsigned short) h));
-    };
-    const float v0 = wide(u.x & 0xffffu), v1 = wide(u.x >> 16), v2 = wide(u.y & 0xffffu), v3 = wide(u.y >> 16);
-    const unsigned mask = 0xffu << (sub * 8);
-    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-#pragma unroll
-    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
-    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    char4 q{(signed char) __float2int_rn(v0 * id), (signed char) __float2int_rn(v1 * id),
-            (signed char) __float2int_rn(v2 * id), (signed char) __float2int_rn(v3 * id)};
-    *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
-    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
-}
-
-// quantize_q8_planes_scalar_kernel over 16-bit rows (one warp a block of 32)
-__global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
-                                            int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
-                                            float* __restrict__ scales) {
-    const int64_t nb = cols >> 5;
-    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (b >= rows * nb) return;
-    const int lane = (int) (threadIdx.x & 31);
-    const int64_t r = b / nb, k = b - r * nb;
-    const uint16_t u = x[r * ld + (k << 5) + lane];
-    const float v = bf16 ? __uint_as_float((uint32_t) u << 16) : __half2float(__ushort_as_half(u));
-    float amax = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
-    if (lane == 0) scales[k * sc_ld + r] = d;
-}
-
-// one Q8_0 block a warp: lane l moves code l; lane 0 the scale, into the transposed plane (row r's block k at
-// k * sc_ld + r)
-__global__ void from_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row0, int64_t rows, int64_t nb,
-                                 int64_t sc_ld, int8_t* __restrict__ codes, uint16_t* __restrict__ scales_t) {
-    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (b >= rows * nb) return;
-    const int lane = (int) (threadIdx.x & 31);
-    const int64_t r = b / nb, k = b - r * nb;
-    const uint8_t* bp = blocks + ((row0 + r) * nb + k) * 34;
-    codes[(r * nb + k) * 32 + lane] = (int8_t) bp[2 + lane];
-    if (lane == 0) scales_t[k * sc_ld + r] = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
-}
-
-__global__ void zero_scale_tail_kernel(int64_t rows, int64_t nb, int64_t sc_ld, uint16_t* __restrict__ scales_t) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t pad = sc_ld - rows;
-    if (i >= nb * pad) return;
-    scales_t[(i / pad) * sc_ld + rows + i % pad] = 0;
-}
-
-__global__ void transpose_scales_kernel(const uint16_t* __restrict__ src, int64_t rows, int64_t nb, int64_t dst_ld,
-                                        uint16_t* __restrict__ dst) {
-    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t kb = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
-    if (col >= dst_ld || kb >= nb) return;
-    dst[kb * dst_ld + col] = col < rows ? src[col * nb + kb] : (uint16_t) 0;
-}
-
-size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~size_t(15); }
-
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -580,6 +581,389 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     }
     std::memcpy(out, &m, sizeof m);
 }
+
+#else  // BASALT_CUDA_CC < 120
+
+// The cp.async path: every warp stages the tiles of codes and scales and runs the int8 MMA. A k32 step's integer sum
+// is exact, converted to float exactly, scaled by the activation block scale times the weight block scale and added
+// in K order, so a value's bits do not depend on the tile shape, the chunk's length or the segment grouping.
+__device__ __forceinline__ void cp16_cg(unsigned dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+// 16-byte chunk swizzle of a [rows][BK] byte tile: ldmatrix's eight rows and cp.async's rows hit distinct banks
+template <int BK>
+__device__ __forceinline__ int sw_k(int row, int byte) {
+    if constexpr (BK == 128) return row * 128 + (byte ^ ((row & 7) << 4));
+    else return row * 64 + (byte ^ (((row >> 1) & 3) << 4));
+}
+// a quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q
+__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
+#pragma unroll
+    for (int x = 2; x >= 1; x >>= 1)
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a & x) continue;
+            const bool hi = (q & x) != 0;
+            const unsigned got = __shfl_xor_sync(0xffffffffu, hi ? w[a] : w[a | x], x);
+            if (hi) w[a] = got;
+            else w[a | x] = got;
+        }
+}
+// one m16n8k32 step: exact int32 dot products converted to float (same arithmetic as the TMA path)
+__device__ __forceinline__ void mma_s8_f32(float (&f)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                           unsigned b1) {
+    int c0, c1, c2, c3;
+    const int z = 0;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+    f[0] = (float) c0;
+    f[1] = (float) c1;
+    f[2] = (float) c2;
+    f[3] = (float) c3;
+}
+
+struct Seg {
+    const int8_t* w;
+    const __half* w_scale;
+    float* dst;
+    int64_t ld;
+    int rows, w_sc_ld, tile0, wide;
+};
+
+struct Args {
+    Seg seg[MAX_SEG];
+    const int8_t* act;
+    const float* a_scale;
+    int64_t w_cols;
+    int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
+};
+
+// A BT x BR output tile a CTA, WT x WR warps, BK values of K a stage, ST stages in flight, MB CTAs an SM
+template <int BT_, int BR_, int BK_, int WT_, int WR_, int ST_, int MB_>
+struct Cfg {
+    static constexpr int BT = BT_, BR = BR_, BK = BK_, WT = WT_, WR = WR_, ST = ST_, MB = MB_;
+    static constexpr int NT = WT * WR * 32;
+    static constexpr int KS = BK / 32;                          // k32 steps (and block scales) a stage
+    static constexpr int WTOK = BT / WT, WROW = BR / WR;
+    static constexpr int MT = WTOK / 16, MR = WROW / 8;
+    static constexpr int CH = BK / 16;                          // 16-byte chunks of a code row
+    static constexpr int ROW_STEP = NT / CH;
+    static constexpr int ASC_VEC = KS * BT / 4, WSC_VEC = KS * BR / 8;   // 16-byte chunks of a stage's scales
+    static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
+    static constexpr int ASC = ST * KS * BT * 4, WSC = ST * KS * BR * 2;
+    static constexpr int SMEM = ACT + WGT + ASC + WSC;
+    static_assert(BK == 64 || BK == 128);
+    static_assert(ST >= 2);
+    static_assert(WTOK % 16 == 0 && WROW % 32 == 0, "whole ldmatrix pairs, and the wide stores' runs");
+    static_assert(NT % CH == 0 && ROW_STEP % 16 == 0 && BT % ROW_STEP == 0 && BR % ROW_STEP == 0);
+    static_assert(ASC_VEC + WSC_VEC <= NT && SMEM <= 99 * 1024);
+};
+
+template <class C>
+__device__ __forceinline__ void gemm_tile(const Args& p, int blk) {
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* const act_sm = raw;
+    unsigned char* const wt_sm = raw + C::ACT;
+    const float* const asc_sm = reinterpret_cast<const float*>(raw + C::ACT + C::WGT);
+    const __half* const wsc_sm = reinterpret_cast<const __half*>(raw + C::ACT + C::WGT + C::ASC);
+
+    // the tile: C::BR rows of a segment (G row tiles a group, every token tile of a group in turn)
+    constexpr int G = 8;
+    const int gsz = G * p.tok_tiles;
+    const int grp = blk / gsz;
+    const int rem = blk - grp * gsz;
+    const int rg = (grp + 1) * G <= p.total_tiles ? G : p.total_tiles - grp * G;
+    const int rt = grp * G + rem % rg;
+    const int tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (rt >= p.seg[i].tile0) si = i;
+    const Seg& sg = p.seg[si];
+    const int row0 = (rt - sg.tile0) * C::BR;
+    const int tok0 = tt * C::BT;
+
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wtk = warp / C::WR, wrw = warp % C::WR;
+    const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
+
+    // staging: a thread's 16-byte chunk of every ROW_STEP-th row of the code tiles, and one chunk of the scales
+    const int ch = tid % C::CH, r_ld = tid / C::CH;
+    const unsigned act_s0 = su(act_sm), wt_s0 = su(wt_sm);
+    const unsigned a_st = act_s0 + (unsigned) sw_k<C::BK>(r_ld, ch * 16);
+    const unsigned w_st = wt_s0 + (unsigned) sw_k<C::BK>(r_ld, ch * 16);
+    constexpr int A_ITERS = C::BT / C::ROW_STEP, W_ITERS = C::BR / C::ROW_STEP;
+    const int8_t* a_g = p.act + (int64_t) (tok0 + r_ld) * p.w_cols + ch * 16;
+    const int8_t* w_g = sg.w + (int64_t) (row0 + r_ld) * p.w_cols + ch * 16;
+    const int64_t row_stride = (int64_t) C::ROW_STEP * p.w_cols;
+    unsigned a_mask = 0, w_mask = 0;
+#pragma unroll
+    for (int i = 0; i < A_ITERS; ++i)
+        if (tok0 + r_ld + i * C::ROW_STEP < p.ntok) a_mask |= 1u << i;
+#pragma unroll
+    for (int i = 0; i < W_ITERS; ++i)
+        if (row0 + r_ld + i * C::ROW_STEP < sg.rows) w_mask |= 1u << i;
+    // threads [0, ASC_VEC) copy the activation scales [ks][token], the next WSC_VEC the weight scales [ks][row]
+    const unsigned asc_s0 = su(asc_sm), wsc_s0 = su(wsc_sm);
+    const bool sc_a = tid < C::ASC_VEC, sc_w = !sc_a && tid < C::ASC_VEC + C::WSC_VEC;
+    int sc_ks = 0;
+    unsigned sc_s = 0;
+    unsigned sc_stage = 0;   // bytes between a stage's scales and the next's
+    int64_t sc_step = 0;     // bytes a stage advances in global memory
+    const char* sc_g = nullptr;
+    bool sc_ok = false;
+    if (sc_a) {
+        sc_ks = tid / (C::BT / 4);
+        const int off = (tid % (C::BT / 4)) * 4;
+        sc_g = reinterpret_cast<const char*>(p.a_scale + (int64_t) sc_ks * p.a_sc_ld + tok0 + off);
+        sc_s = asc_s0 + (unsigned) tid * 16;
+        sc_stage = C::KS * C::BT * 4;
+        sc_step = (int64_t) C::KS * p.a_sc_ld * 4;
+        sc_ok = tok0 + off < p.a_sc_ld;
+    } else if (sc_w) {
+        const int j = tid - C::ASC_VEC;
+        sc_ks = j / (C::BR / 8);
+        const int off = (j % (C::BR / 8)) * 8;
+        sc_g = reinterpret_cast<const char*>(sg.w_scale + (int64_t) sc_ks * sg.w_sc_ld + row0 + off);
+        sc_s = wsc_s0 + (unsigned) j * 16;
+        sc_stage = C::KS * C::BR * 2;
+        sc_step = (int64_t) C::KS * sg.w_sc_ld * 2;
+        sc_ok = row0 + off < sg.w_sc_ld;
+    }
+    const bool sc_on = (sc_a || sc_w) && sc_ok;
+
+    const auto issue_stage = [&](int st, int kt) {
+        if (kt < p.k_tiles) {
+            bool codes = true;
+            if constexpr (C::BK == 128) codes = (int64_t) kt * C::BK + ch * 16 < p.w_cols;   // a stage past the K tail
+            if (codes) {
+                const unsigned as_s = a_st + (unsigned) (st * C::BT * C::BK);
+                const unsigned ws_s = w_st + (unsigned) (st * C::BR * C::BK);
+#pragma unroll
+                for (int i = 0; i < A_ITERS; ++i)
+                    if (a_mask & (1u << i)) cp16_cg(as_s + (unsigned) (i * C::ROW_STEP * C::BK), a_g + i * row_stride);
+#pragma unroll
+                for (int i = 0; i < W_ITERS; ++i)
+                    if (w_mask & (1u << i)) cp16_cg(ws_s + (unsigned) (i * C::ROW_STEP * C::BK), w_g + i * row_stride);
+            }
+            if (sc_on && kt * C::KS + sc_ks < p.k_blocks) cp16_cg(sc_s + (unsigned) st * sc_stage, sc_g);
+            a_g += C::BK;
+            w_g += C::BK;
+            sc_g += sc_step;
+        }
+        cp_commit();
+    };
+
+    // ldmatrix addressing: A rows are tokens, B rows weight rows; a k32 step's byte offset folds in by xor
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    const unsigned a_ld_off = (unsigned) sw_k<C::BK>(wtk * C::WTOK + a_row, a_col);
+    const unsigned b_ld_off = (unsigned) sw_k<C::BK>(wrw * C::WROW + b_row, b_col);
+    const auto load_k = [&](unsigned a_stg, unsigned b_stg, int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+        const unsigned a0 = a_stg + (a_ld_off ^ (unsigned) (ks * 32));
+        const unsigned b0 = b_stg + (b_ld_off ^ (unsigned) (ks * 32));
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt) ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], a0 + (unsigned) (mt * 16 * C::BK));
+#pragma unroll
+        for (int mr = 0; mr < C::MR; mr += 2)
+            ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], b0 + (unsigned) (mr * 8 * C::BK));
+    };
+
+    float acc[C::MT][C::MR][4] = {};
+    unsigned af[2][C::MT][4], bf[2][C::MR][2];
+    int cur_st = 0, wr_st = C::ST - 1;
+
+#pragma unroll
+    for (int s = 0; s < C::ST - 1; ++s) issue_stage(s, s);
+    cp_wait<C::ST - 2>();
+    __syncthreads();
+    load_k(act_s0, wt_s0, 0, af[0], bf[0]);
+
+    // one stage's NKS k32 steps. The stage's scale reads come before the barrier that retires it; the next stage's first
+    // fragments load under this stage's last MMAs
+    const auto step = [&]<int NKS>(int kt) {
+#pragma unroll
+        for (int ks = 0; ks < NKS; ++ks) {
+            const int slot = ks & 1;
+            if (ks == 0) {
+                issue_stage(wr_st, kt + C::ST - 1);
+                if (++wr_st == C::ST) wr_st = 0;
+            }
+            float2 db[C::MR];
+            const __half* wr = wsc_sm + (cur_st * C::KS + ks) * C::BR + wrw * C::WROW + c2;
+#pragma unroll
+            for (int mr = 0; mr < C::MR; ++mr) db[mr] = __half22float2(*reinterpret_cast<const __half2*>(wr + mr * 8));
+            float da0[C::MT], da1[C::MT];
+            const float* ar = asc_sm + (cur_st * C::KS + ks) * C::BT + wtk * C::WTOK + g;
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt) {
+                da0[mt] = ar[mt * 16];
+                da1[mt] = ar[mt * 16 + 8];
+            }
+            if (ks + 1 < NKS) {
+                load_k(act_s0 + (unsigned) (cur_st * C::BT * C::BK), wt_s0 + (unsigned) (cur_st * C::BR * C::BK), ks + 1,
+                       af[slot ^ 1], bf[slot ^ 1]);
+            } else if (kt + 1 < p.k_tiles) {
+                if (++cur_st == C::ST) cur_st = 0;
+                cp_wait<C::ST - 2>();
+                __syncthreads();
+                load_k(act_s0 + (unsigned) (cur_st * C::BT * C::BK), wt_s0 + (unsigned) (cur_st * C::BR * C::BK), 0,
+                       af[slot ^ 1], bf[slot ^ 1]);
+            }
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    float f[4];
+                    mma_s8_f32(f, af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                               bf[slot][mr][1]);
+                    acc[mt][mr][0] = fmaf(f[0], da0[mt] * db[mr].x, acc[mt][mr][0]);
+                    acc[mt][mr][1] = fmaf(f[1], da0[mt] * db[mr].y, acc[mt][mr][1]);
+                    acc[mt][mr][2] = fmaf(f[2], da1[mt] * db[mr].x, acc[mt][mr][2]);
+                    acc[mt][mr][3] = fmaf(f[3], da1[mt] * db[mr].y, acc[mt][mr][3]);
+                }
+        }
+    };
+    const int full_kt = p.k_blocks / C::KS;
+    for (int kt = 0; kt < full_kt; ++kt) step.template operator()<C::KS>(kt);
+    if constexpr (C::KS == 4) {
+        if (full_kt < p.k_tiles) step.template operator()<2>(full_kt);   // the last stage holds two blocks
+    }
+    cp_wait<0>();
+
+    // the epilogue
+    const bool bf16 = p.epi == (int) Epilogue::StoreBF16;
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+            const int rw = row0 + wrw * C::WROW;
+            if (sg.wide) {
+                // 16-byte runs: the quad's pairs transposed so a lane stores 8 BF16 or 4 FP32 contiguous columns
+                if (bf16) {
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 4) {
+                        unsigned w[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const __nv_bfloat162 b = __floats2bfloat162_rn(acc[mt][j + i][2 * h], acc[mt][j + i][2 * h + 1]);
+                            w[i] = *reinterpret_cast<const unsigned*>(&b);
+                        }
+                        quad_transpose(w, q);
+                        const int r = rw + (j + q) * 8;
+                        if (tk >= p.ntok || r >= sg.rows) continue;
+                        *reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(sg.dst) + (int64_t) tk * sg.ld + r) =
+                            make_uint4(w[0], w[1], w[2], w[3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 2) {
+                        const bool odd = (q & 1) != 0;
+                        const float2 v0 = make_float2(acc[mt][j][2 * h], acc[mt][j][2 * h + 1]);
+                        const float2 v1 = make_float2(acc[mt][j + 1][2 * h], acc[mt][j + 1][2 * h + 1]);
+                        const float2 send = odd ? v0 : v1;
+                        const float2 got = make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1),
+                                                       __shfl_xor_sync(0xffffffffu, send.y, 1));
+                        const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
+                        const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
+                        if (tk >= p.ntok || r >= sg.rows) continue;
+                        *reinterpret_cast<float4*>(sg.dst + (int64_t) tk * sg.ld + r) = o;
+                    }
+                }
+                continue;
+            }
+            if (tk >= p.ntok) continue;
+#pragma unroll
+            for (int mr = 0; mr < C::MR; ++mr) {
+                const int r = rw + mr * 8 + c2;
+                if (r >= sg.rows) continue;
+                const float x = acc[mt][mr][2 * h], y = acc[mt][mr][2 * h + 1];
+                if (bf16) {
+                    // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
+                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(sg.dst) + (int64_t) tk * sg.ld + r) =
+                        __floats2bfloat162_rn(x, y);
+                    continue;
+                }
+                float2* d = reinterpret_cast<float2*>(sg.dst + (int64_t) tk * sg.ld + r);
+                if (p.epi == (int) Epilogue::Add) {
+                    float2 v = *d;
+                    v.x += x;
+                    v.y += y;
+                    *d = v;
+                } else {
+                    *d = make_float2(x, y);
+                }
+            }
+        }
+}
+
+template <class C>
+__global__ void __launch_bounds__(C::NT, C::MB) gemm_kernel(const __grid_constant__ Args p) {
+    gemm_tile<C>(p, (int) blockIdx.x);
+}
+
+// Two zero-spill Ada schedules: 128x128x128 (16 warps/SM, 70 KiB SMEM) for large products and 64x64x64 (3 CTAs/SM,
+// 78.75 KiB SMEM) for short chunks and small matrices.
+using Tile128 = Cfg<128, 128, 128, 4, 4, 2, 1>;
+using Tile64 = Cfg<64, 64, 64, 2, 2, 3, 3>;
+
+// the epilogue stores 16-byte runs: a Store or StoreBF16 output whose rows start 16-byte aligned and fill whole runs
+bool wide_stores(const Segment& s, Epilogue epi) {
+    const int64_t esz = epi == Epilogue::StoreBF16 ? 2 : 4;
+    return epi != Epilogue::Add && ((uintptr_t) s.dst & 15) == 0 && (s.ld_dst * esz) % 16 == 0 && (s.rows * esz) % 16 == 0;
+}
+
+template <class C>
+void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, cudaStream_t stream) {
+    static std::atomic<bool> ready[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) {
+        basalt::log::error("basalt", "prefill q8: device %d out of range", dev);
+        std::exit(1);
+    }
+    if (!ready[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+            basalt::log::error("basalt", "prefill q8: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        if constexpr (C::MB * C::SMEM > 65536) {   // CTAs an SM need the larger shared-memory carveout
+            cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaGetLastError();
+        }
+        ready[dev].store(true, std::memory_order_release);
+    }
+    Args p{};
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.seg[i] = {s.w, reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
+                    (int) scale_plane_ld(s.rows), tiles, wide_stores(s, epi) ? 1 : 0};
+        tiles += (int) ((s.rows + C::BR - 1) / C::BR);
+    }
+    p.act = static_cast<const int8_t*>(act);
+    p.a_scale = act_scales(const_cast<void*>(act), rows, w_cols);
+    p.w_cols = w_cols;
+    p.nseg = nseg;
+    p.ntok = (int) rows;
+    p.tok_tiles = (int) ((rows + C::BT - 1) / C::BT);
+    p.total_tiles = tiles;
+    p.k_tiles = (int) ((w_cols + C::BK - 1) / C::BK);
+    p.k_blocks = (int) (w_cols >> 5);
+    p.a_sc_ld = (int) act_scale_ld(rows);
+    p.epi = (int) epi;
+    gemm_kernel<C><<<(unsigned) (p.tok_tiles * tiles), C::NT, C::SMEM, stream>>>(p);
+    ck("gemm");
+}
+
+#endif  // BASALT_CUDA_CC >= 120
 
 }  // namespace
 
@@ -663,6 +1047,8 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
     ck("from_q8_0");
 }
 
+#if BASALT_CUDA_CC >= 120
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
@@ -723,6 +1109,38 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     ck("gemm");
 }
 
+#else  // BASALT_CUDA_CC < 120
+
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
+                    void* stream) {
+    if (rows <= 0 || nseg < 1) return;
+    if (nseg > MAX_SEG || w_cols % 64 != 0 || ((uintptr_t) act & 15) != 0) {
+        basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
+        std::exit(1);
+    }
+    int tiles_128 = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
+            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & (epi == Epilogue::StoreBF16 ? 3 : 7)) != 0 ||
+            s.ld_dst % 2 != 0 || s.ld_dst < s.rows) {
+            basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
+                               (long long) w_cols, (long long) s.ld_dst);
+            std::exit(1);
+        }
+        tiles_128 += (int) ((s.rows + 127) / 128);
+    }
+    const int tok_128 = (int) ((rows + 127) / 128);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rows >= 256 && tok_128 * tiles_128 >= 64) {
+        launch<Tile128>(seg, nseg, w_cols, act, rows, epi, st);
+    } else {
+        launch<Tile64>(seg, nseg, w_cols, act, rows, epi, st);
+    }
+}
+
+#endif  // BASALT_CUDA_CC >= 120
+
 void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
           float* dst, int64_t ld_dst, Epilogue epi, void* stream) {
     const Segment s{w, w_rows, w_scales_t, dst, ld_dst};
@@ -730,37 +1148,3 @@ void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w
 }
 
 }  // namespace basalt::prefill::q8
-
-#else  // BASALT_CUDA_CC < 120
-
-// Ada's build: the byte counts and the scale-plane locator are live (pure arithmetic), the launches refuse (fp8_gemm.cu's note).
-namespace basalt::prefill::q8 {
-namespace {
-[[noreturn]] void not_built() {
-    basalt::log::error("basalt", "q8 prefill: the TMA pipeline is not built for sm_%d; this path needs the Blackwell card", BASALT_CUDA_CC);
-    std::exit(1);
-}
-}  // namespace
-
-size_t act_bytes(int64_t rows, int64_t cols) {   // the form above, scale_off written out
-    return (((size_t) rows * (size_t) cols + 15) & ~size_t(15)) + (size_t) (cols >> 5) * (size_t) act_scale_ld(rows) * sizeof(float);
-}
-
-float* act_scales(void* act, int64_t rows, int64_t cols) {
-    return reinterpret_cast<float*>(static_cast<uint8_t*>(act) + (((size_t) rows * (size_t) cols + 15) & ~size_t(15)));
-}
-
-size_t scale_plane_bytes(int64_t rows, int64_t cols) {
-    return (size_t) (cols >> 5) * (size_t) scale_plane_ld(rows) * sizeof(uint16_t);
-}
-
-void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) { not_built(); }
-void quantize(const float*, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
-void quantize_h(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
-void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) { not_built(); }
-void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { not_built(); }
-void gemm(const int8_t*, const uint16_t*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*) { not_built(); }
-}  // namespace basalt::prefill::q8
-
-#endif  // BASALT_CUDA_CC >= 120
-

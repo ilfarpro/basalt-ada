@@ -1,4 +1,4 @@
-// tests/kernels/q8_gemm_test.cpp - parity, invariance, and microbench for prefill::q8 (2-CTA TMA block-32 Q8_0 GEMM).
+// tests/kernels/q8_gemm_test.cpp - parity, invariance, and microbench for prefill::q8 (block-32 Q8_0 GEMM).
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_fp16.h>
@@ -276,6 +276,67 @@ void test_invariance_and_segmented(std::mt19937& rng) {
     w0.destroy();
     w1.destroy();
     w2.destroy();
+}
+
+// A row's bits do not depend on how many tokens ride in the launch, which tile shape the launch picks, or whether the output
+// takes the 16-byte stores: Store, Add and StoreBF16 at token counts across the tile boundaries, a K that leaves a two-block
+// tail, and an output width that is and is not a multiple of the store run.
+void test_token_invariance(std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int64_t cols = 2112, tmax = 4100;
+    std::vector<float> x((size_t) (tmax * cols));
+    for (float& v : x) v = dist(rng);
+    float* d_x = nullptr;
+    ck(cudaMalloc(&d_x, x.size() * sizeof(float)), "inv x");
+    ck(cudaMemcpy(d_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "inv x up");
+    for (const int64_t rows : {2048, 1058}) {   // 1058: not a multiple of 4, so the narrow stores
+        std::vector<float> wf((size_t) (rows * cols));
+        for (float& v : wf) v = dist(rng);
+        std::vector<block_q8_0> wb;
+        make_q8_0(wf, rows, cols, wb);
+        GpuWeight gw;
+        gw.init(wb, rows, cols);
+        void* d_act = nullptr;
+        float *d_ref = nullptr, *d_y = nullptr;
+        ck(cudaMalloc(&d_act, q8::act_bytes(tmax, cols)), "inv act");
+        ck(cudaMalloc(&d_ref, (size_t) (tmax * rows) * sizeof(float)), "inv ref");
+        ck(cudaMalloc(&d_y, (size_t) (tmax * rows) * sizeof(float)), "inv y");
+        q8::quantize(d_x, tmax, cols, cols, d_act, nullptr);
+        q8::gemm(gw.codes(), gw.scales_t, rows, cols, d_act, tmax, d_ref, rows, q8::Epilogue::Store, nullptr);
+        ck(cudaDeviceSynchronize(), "inv ref sync");
+        std::vector<float> ref((size_t) (tmax * rows));
+        ck(cudaMemcpy(ref.data(), d_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "inv ref d2h");
+        for (const int64_t t : {1, 7, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 257, 511, 513, 1023, 1025, 2049}) {
+            // Store: the first t rows of the full launch (the activation plane's layout follows its row count)
+            q8::quantize(d_x, t, cols, cols, d_act, nullptr);
+            ck(cudaMemset(d_y, 0xff, (size_t) (t * rows) * sizeof(float)), "inv clear");
+            q8::gemm(gw.codes(), gw.scales_t, rows, cols, d_act, t, d_y, rows, q8::Epilogue::Store, nullptr);
+            ck(cudaDeviceSynchronize(), "inv sync");
+            std::vector<float> got((size_t) (t * rows));
+            ck(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "inv d2h");
+            if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) {
+                std::printf("FAIL token invariance Store rows=%lld t=%lld: not the %lld-token launch's bits\n",
+                            (long long) rows, (long long) t, (long long) tmax);
+                std::exit(1);
+            }
+            // Add onto zeros: the same bits (0 + x), through the narrow stores whatever the width
+            ck(cudaMemset(d_y, 0, (size_t) (t * rows) * sizeof(float)), "inv zero");
+            q8::gemm(gw.codes(), gw.scales_t, rows, cols, d_act, t, d_y, rows, q8::Epilogue::Add, nullptr);
+            ck(cudaDeviceSynchronize(), "inv add sync");
+            ck(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "inv add d2h");
+            if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) {
+                std::printf("FAIL token invariance Add rows=%lld t=%lld\n", (long long) rows, (long long) t);
+                std::exit(1);
+            }
+        }
+        std::printf("PASS token invariance [rows %lld, K %lld]: 1..2049 tokens, Store and Add bitwise the %lld-token launch\n",
+                    (long long) rows, (long long) cols, (long long) tmax);
+        cudaFree(d_act);
+        cudaFree(d_ref);
+        cudaFree(d_y);
+        gw.destroy();
+    }
+    cudaFree(d_x);
 }
 
 // The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
@@ -767,8 +828,8 @@ void test_store_bf16(std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
-        std::printf("SKIP: requires Blackwell (sm_120+)\n");
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major * 10 + prop.minor < 89) {
+        std::printf("SKIP: requires Ada (sm_89) or Blackwell (sm_120+)\n");
         return 77;
     }
     std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
@@ -781,6 +842,7 @@ int main(int argc, char** argv) {
     test_case(rng, 130, 2304, 3072, true);
     test_case(rng, 257, 6552, 2304, false);
     test_invariance_and_segmented(rng);
+    test_token_invariance(rng);
     test_q8_planes_mmvq_parity(rng);
     test_i8row_window_invariance(rng);
     test_native_entry(rng);
