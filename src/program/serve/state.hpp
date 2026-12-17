@@ -137,7 +137,9 @@ public:
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
-    void prefault_during_decode(int64_t positions);
+    void prefault_during_decode(int64_t positions, int slot = 0);
+    void prefault_during_prefill(int64_t positions, int slot);
+    size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.
     void finish_park_prefault(bool keep);
@@ -166,6 +168,11 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
+    /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
+    /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
+    /// writer.  The disk tier's index may change.  `verdict` gets the last check, as capture_admit's.
+    bool admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
@@ -186,9 +193,15 @@ public:
     virtual LookupCounts lookup_counts() { return {}; }
     /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
     virtual bool slot_logit_bias() { return false; }
-    /// The expert map's sample: the pairs of all, each one's home and its lookups since the last call. False for a model
+    /// The expert map's sample: the 576 cells over all pairs, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+        (void) total; (void) homes; (void) routed;
+        return false;
+    }
+    /// A dense model's weights as the map: `total` bytes of its layers in `kExpertMapCells` equal slices, each one's home
+    /// (where most of its bytes live), the counts all 0 (core/expert_map.hpp). False for a model with experts.
+    virtual bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
         (void) total; (void) homes; (void) routed;
         return false;
     }
@@ -304,14 +317,15 @@ public:
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
     std::thread park_prefault_worker_;
     std::atomic<uint64_t> park_prefault_wake_{0};
-    std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
+    std::atomic<bool> park_prefault_stop_{false}, park_prefault_disabled_{false};
+    std::atomic<size_t> park_prefault_inflight_{0};
     int64_t park_prefault_pos_ = -1;
     size_t park_pool_reported_segments_ = 0;
     std::optional<uint64_t> park_shed_drop_;
     bool park_prefault_idle_ = false;
     bool park_pool_active() const;
     bool check_park_pool_ram();
-    void set_park_prefault_target(int64_t positions, bool exact);
+    void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;
@@ -493,7 +507,7 @@ public:
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     int64_t dc_rounds_ = 0;
-    DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
+    DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);

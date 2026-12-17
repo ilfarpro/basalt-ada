@@ -39,7 +39,7 @@ public:
         q2 = f.gu_type == 42;
         kq = K::dec_moe_peer_kq_layer_ok(f.gu_type, f.d_type, f.up_type);
         core::OnDevice od(dev);
-        blocks_ = K::dec_moe_peer_blocks(q2, kq);
+        blocks_ = K::dec_moe_peer_blocks(q2, false, kq);
         if (blocks_ <= 0) { why = "no_peer_kernel"; return false; }
         const size_t nexp = (size_t) env.n_expert;
         xq_stride = (size_t) f.n_embd / 32 * 36 * kTok + 64;
@@ -98,7 +98,7 @@ public:
             pa.n_expert = n_expert;
             pa.k = k; pa.n_embd = (int) f.n_embd; pa.n_ff = (int) f.n_ff; pa.steps = kRings;
             pa.scratch = scr.p; pa.arrive = (unsigned int*) arr.p; pa.diag_m = (uint32_t*) diag.p;
-            if (!K::dec_moe_peer_launch(pa, blocks_, st.s, q2, kq)) { err = "peer launch failed"; return false; }
+            if (!K::dec_moe_peer_launch(pa, blocks_, st.s, q2, false, kq)) { err = "peer launch failed"; return false; }
         }
         rt.clear();
         bool ok = true;

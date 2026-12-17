@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -12,6 +13,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+inline constexpr float kPeerHeldWeight = 0.35f;   // what an expert a peer holds is worth to the main card, against one nothing holds
 inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert needs before moving to the main tier
 
 struct Swap { float gain; int32_t layer, in, out, lout; bool lag_promo = false; };
@@ -30,6 +32,37 @@ struct SwapRankInput {
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
+};
+
+// A copy of the tables a ranking read: the ranking holds for as long as they still match it bit for bit.
+class SwapRankSnapshot {
+public:
+    void take(const SwapRankInput& input) {
+        layers_ = input.layers;
+        experts_ = input.experts;
+        usage_.assign(input.usage.begin(), input.usage.end());
+        res_.assign(input.res.begin(), input.res.end());
+        profile_.assign(input.profile.begin(), input.profile.end());
+        peer_.assign(input.peer.begin(), input.peer.end());
+        protected_.assign(input.protected_experts.begin(), input.protected_experts.end());
+    }
+
+    bool matches(const SwapRankInput& input) const {
+        return layers_ == input.layers && experts_ == input.experts && same(usage_, input.usage) &&
+               same(res_, input.res) && same(profile_, input.profile) && same(peer_, input.peer) &&
+               same(protected_, input.protected_experts);
+    }
+
+private:
+    int64_t layers_ = -1, experts_ = -1;
+    std::vector<float> usage_;
+    std::vector<int32_t> res_, profile_, peer_;
+    std::vector<uint8_t> protected_;
+
+    template <class T>
+    static bool same(const std::vector<T>& a, std::span<const T> b) {
+        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+    }
 };
 
 class SwapRanker {
@@ -452,13 +485,19 @@ inline std::vector<std::array<int32_t, 3>> plan_peer_take(
     int64_t n_layers, int64_t n_expert,
     std::span<const int32_t> off, std::span<const int32_t> pres,
     std::span<const float> usage, std::span<const int32_t> prof_rank,
-    bool across, std::span<const int32_t> layer_class = {}) {
+    bool across, std::span<const int32_t> layer_class = {},
+    std::span<const int32_t> host_res = {}) {
     std::vector<std::array<int32_t, 3>> due;
     if (off.empty() || n_layers <= 0 || n_expert <= 0 || pres.size() < (size_t) (n_layers * n_expert)) return due;
     auto used = [&](int32_t i) { return usage.empty() ? 0.0f : usage[(size_t) i]; };
     auto rank = [&](int32_t i) { return prof_rank.empty() ? 0 : prof_rank[(size_t) i]; };
     auto better = [&](int32_t a, int32_t b) {
         const float ua = used(a), ub = used(b);
+        return ua != ub ? ua > ub : rank(a) < rank(b);
+    };
+    auto worth = [&](int32_t i) { return (size_t) i < host_res.size() && host_res[(size_t) i] >= 0 ? -1.0f : used(i); };
+    auto outranks = [&](int32_t a, int32_t b) {
+        const float ua = worth(a), ub = worth(b);
         return ua != ub ? ua > ub : rank(a) < rank(b);
     };
     const bool by_class = across && layer_class.size() == (size_t) n_layers;
@@ -493,8 +532,8 @@ inline std::vector<std::array<int32_t, 3>> plan_peer_take(
         if (n == 0) continue;
         std::sort(a.begin(), a.end(), [&](int32_t x, int32_t y) { return better(x, y) || (!better(y, x) && x < y); });
         std::partial_sort(b.begin(), b.begin() + (ptrdiff_t) n, b.end(),
-                          [&](int32_t x, int32_t y) { return better(y, x) || (!better(x, y) && x > y); });
-        for (size_t k = 0; k < n && better(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
+                          [&](int32_t x, int32_t y) { return outranks(y, x) || (!outranks(x, y) && x > y); });
+        for (size_t k = 0; k < n && outranks(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
     }
     return due;
 }

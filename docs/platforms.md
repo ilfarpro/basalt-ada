@@ -2,33 +2,38 @@
 
 Linux x64 and Windows x64 with an NVIDIA Blackwell (sm_120) or Ada Lovelace (sm_89) GPU, and Arm64 with the integrated Blackwell
 GPU (sm_121): Linux on the DGX Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is
-where the engine is tested and benchmarked. CI builds all but Windows on Arm and runs the CPU tests on each. The GPU tests and the
+where the engine is tested and benchmarked. CI builds all four and runs the CPU tests on each. The GPU tests and the
 quality suite need a card.
 
-The main card is sm_120 (Blackwell) or sm_89 (Ada Lovelace). In the multi-GPU tier a second card of the other discrete capability
+The main card is sm_120 (Blackwell, or sm_121 on Arm64) or sm_89 (Ada Lovelace). In the multi-GPU tier a second card of the other discrete capability
 can be a peer that holds and computes experts for the main card: sm_89 (Ada) beside a Blackwell main card, for Flash-Next,
 GLM-5.3-Flash, DeepSeek and Hy4-flash, when built with `-DPEER_ADA=ON`, or sm_120 (Blackwell) beside an Ada main card, for
 Flash-Next alone, when built with `-DPEER_BLACKWELL=ON` (`gpu-mode peer`,
 [GPUs](configuration/gpus.md#a-peer-card-of-the-other-capability)). No other NVIDIA architecture runs any path.
 
-| | Linux | Windows | Linux Arm64 |
-| --- | --- | --- | --- |
-| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
-| Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
+| | Linux | Windows | Linux Arm64 | Windows Arm64 |
+| --- | --- | --- | --- | --- |
+| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU | Windows 11 Arm64, the same integrated sm_121 GPU |
+| Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.24+, Ninja |
+| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ | 13.4+, 3.12+ |
 
 ## Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1) and
-`basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
+Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
+`basalt-vX.Y.Z-windows-x64.zip` and `basalt-vX.Y.Z-windows-arm64.zip` (the RTX Spark's, likewise built for 12.1):
+`bin/` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`,
+`docs/`, `requirements.txt` and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
-- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
-  publishes no Windows minimum since 13.0, so use a current driver there.
+- An NVIDIA driver of the R580 branch or newer. The x64 and Linux Arm64 archives are built with CUDA 13.0.2, whose Linux minimum is
+  580.95.05; NVIDIA publishes no Windows minimum since 13.0, so use a current driver there. The `windows-arm64` archive is built
+  with CUDA 13.5.0 and needs a Windows-on-Arm driver of the R616 branch or newer (616.41 is what CUDA 13.4 names), the first with
+  CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
+- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows, where a Windows-on-Arm toolkit keeps
+  them in its `bin\arm64` and a CUDA 13.5 x64 toolkit in its `bin\x64`). Without them `basalt.exe` exits at once with no
+  message and exit code -1073741515 (0xC0000135, a DLL not found).
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
@@ -112,16 +117,31 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
+- CI has no card, so it never runs a `gpu`-labelled test and sees none of the ones that fail everywhere. On the Windows-on-Arm machine
+  the archive is built for, the CPU suite passes in full, and the GPU suite's failures are these: three tests weigh output against
+  hashes recorded on another machine from inputs drawn with `std::normal_distribution`, whose numbers belong to the standard
+  library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
+  re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
+  one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
+  that read the fp16 cache do not. What looked like an engine failure here was the check's own: `dense_tc_parity`'s
+  swiglu-down uploaded its weights and its gate and up with `cudaMemcpy`, which is the legacy stream, and launched them on
+  the non-blocking stream the file uses everywhere else, so a pageable copy still in flight raced the launch; the file's
+  other two launch sites put a device synchronize first for that reason. #2085 queued the three copies on the launch's own
+  stream and the check passes; no engine path was involved.
 
 ## Building on Windows
 
-From a Developer command prompt (or after `vcvarsall.bat x64`):
+From a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`, `vcvarsall.bat arm64` on an Arm64
+machine):
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
 cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
+
+On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
+([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
 
 The executables land in `bin/` whatever the generator is (a Visual Studio generator would otherwise put them in `bin/Release`, away from `data/`).
 
@@ -133,7 +153,7 @@ passes it to nvcc's host compiler.
 
 ## Numerics across the two builds
 
-The CPU expert kernel is compiled by MSVC on Windows and GCC on Linux. On one commit, `expert_parity` and `pool_test` give 0 failures
-on both, and the pool output matches the serial run bit for bit.
+The CPU expert kernels are compiled by MSVC on Windows and GCC on Linux, AVX2 and AVX-512 on x86-64 and NEON on Arm64. On one
+commit, `expert_parity` and `pool_test` give 0 failures on both, and the pool output matches the serial run bit for bit.
 
 Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code. Quality of the Windows build has not been run ([quality](precision/quality-suite.md)).
