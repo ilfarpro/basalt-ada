@@ -193,7 +193,7 @@ public:
     /// them (tag 20) and once when its last group has run (tag 22): a slot whose bytes hash differently on the card
     /// while both ends of the arena still agree puts the difference in the copy or the card, not in what the engine
     /// held in memory.  Seconds of reading; the ladder calls it off the copy schedule.
-    virtual void debug_hash_arena(int tag) {}
+    virtual void debug_hash_arena(int /*tag*/) {}
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;

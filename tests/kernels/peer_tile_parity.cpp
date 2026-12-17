@@ -145,9 +145,13 @@ void check(const char* what, bool ok) {
 }  // namespace
 
 int main() {
-    int ndev = 0;
+    int ndev = 0, maj = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
+        return 77;
+    }
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess || maj < 9) {
+        std::printf("peer_tile_parity: tile kernels require sm_90+ (device 0 major=%d): skipped\n", maj);
         return 77;
     }
     struct Shape { int type, n_embd, n_ff; const char* name; };

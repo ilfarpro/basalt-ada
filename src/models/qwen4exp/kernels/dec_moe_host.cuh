@@ -303,6 +303,12 @@ static bool dm_peer_tile_prepare(const void* fn) {
 }
 
 bool dec_moe_peer_tile_ok() {
+    int dev = 0, maj = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 9) {
+        cudaGetLastError();
+        return false;
+    }
     cudaFuncAttributes at;
     const bool ok = cudaFuncGetAttributes(&at, dm_peer_fn_t_m0()) == cudaSuccess;
     cudaGetLastError();

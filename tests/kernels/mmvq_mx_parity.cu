@@ -364,6 +364,7 @@ int main(int argc, char** argv) {
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
     }
+#if BASALT_CUDA_CC >= 120
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);
     mmq_case(512, 2304, 77, false);
@@ -372,6 +373,7 @@ int main(int argc, char** argv) {
         mmq_case(5120, 8192, 4096, true);
         mmq_case(32768, 1280, 4096, true);
     }
+#endif
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

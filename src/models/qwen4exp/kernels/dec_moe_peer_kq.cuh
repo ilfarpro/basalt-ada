@@ -27,7 +27,7 @@ struct alignas(16) DmKqShared {
             int32_t first[kDmPredExperts];
             int32_t ids[kDmCap];
         } warm;
-        float out[kDmMaxEnt * kDmSpan];
+        float out[kDmTileEnt * kDmSpan];
         uint8_t warm_pad[6368];   // stages 4 warm-up tokens at n_embd=2560 (5 at 2048) within 48 KB / 4 blocks
     } u;
 };
@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
         bool bad = false, big = false;
         for (int g = 0; g < sm.ng; ++g) {
             bad |= sm.gptr[g] == 0ull;
-            big |= sm.start[g + 1] - sm.start[g] > kDmMaxEnt;
+            big |= sm.start[g + 1] - sm.start[g] > kDmTileEnt;
         }
         if (big && tid == 0) {
             const DmWatch w = make_watch(ring, layer, n_tok, n);

@@ -593,6 +593,10 @@ size_t act_bytes(int64_t rows, int64_t cols) {   // the form above, scale_off wr
 void plan_blocks(const int32_t*, int, int32_t*, void*) { not_built(); }
 void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
 void quantize_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
+void quantize_rows(const float*, const int32_t*, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
+void swiglu_clamped_quantize(const float*, const float*, int64_t, int64_t, float, void*, void*) { not_built(); }
+void quantize_range(const float*, int64_t, int64_t, void*, int64_t, const int32_t*, const int32_t*, int64_t, void*) { not_built(); }
+void write_table(const BlobTable&, unsigned long long*, void*) { not_built(); }
 void run(const Product&, void*) { not_built(); }
 }  // namespace basalt::prefill::mxfp8
 

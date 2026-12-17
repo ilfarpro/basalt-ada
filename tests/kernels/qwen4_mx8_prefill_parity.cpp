@@ -178,6 +178,11 @@ int bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 120
+    (void) argc; (void) argv;
+    std::printf("qwen4_mx8_prefill_parity: MXFP8 prefill requires sm_120 (built for sm_%d): skipped\n", BASALT_CUDA_CC);
+    return 77;
+#else
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
@@ -339,4 +344,5 @@ int main(int argc, char** argv) {
     }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
+#endif
 }

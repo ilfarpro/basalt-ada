@@ -230,7 +230,7 @@ Result Engine::solo_kept(int keep) {
     }
     if (logit_hash)   // the same accepted-row hashes the batch windows print (concur9_logit_hash)
         for (int r = 0; r < keep; ++r) {
-            const uint64_t h = (uint64_t) row_hash(r);
+            const uint64_t h = (uint64_t) row_hash(0, r);
             if (logit_hash_lvl >= 2)
                 basalt::log::raw("LH %d %lld %016llx T %d/%.9g %d/%.9g %d/%.9g\n", solo_b_, (long long) (solo_pos_ + r),
                                  (unsigned long long) h, lh_i3_[0], lh_v3_[0], lh_i3_[1], lh_v3_[1], lh_i3_[2], lh_v3_[2]);

@@ -233,7 +233,9 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
     for (const int64_t T : {int64_t{1000}, int64_t{8192}}) {
+#if BASALT_CUDA_CC >= 120
         check_case(true, T, bench && T == 8192);
+#endif
         check_case(false, T, bench && T == 8192);
     }
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }

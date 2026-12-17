@@ -725,7 +725,7 @@ void window_checks(LayerCase& c, int T) {
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 for (int kind : {1, 2, 3}) {
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
-                    if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    if (kind == 1 && (basalt::core::kCudaCC < 90 || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     // its shared rows hold 12 entries of a group: a wider window's group has no such kernel
                     if (kind == 1 && T > 12) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");

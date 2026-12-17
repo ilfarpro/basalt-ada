@@ -756,6 +756,8 @@ size_t scale_plane_bytes(int64_t rows, int64_t cols) {
 
 void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) { not_built(); }
 void quantize(const float*, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
+void quantize_h(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) { not_built(); }
+void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) { not_built(); }
 void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { not_built(); }
 void gemm(const int8_t*, const uint16_t*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*) { not_built(); }
 }  // namespace basalt::prefill::q8

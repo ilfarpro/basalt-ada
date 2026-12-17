@@ -120,8 +120,10 @@ struct PrefillFusedRefusalTest {
                 };
                 const Path paths[] = {
                     {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }},
+#if BASALT_CUDA_CC >= 120
                     {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }},
                     {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
+#endif
                 };
                 for (const Path& path : paths) {
                     err.clear();

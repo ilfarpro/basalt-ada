@@ -101,9 +101,13 @@ float bf(uint16_t b) {
 }  // namespace
 
 int main() {
-    int ndev = 0;
+    int ndev = 0, maj = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
+        return 77;
+    }
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess || maj < 9) {
+        std::printf("moe_mxfp8_tile_parity: tile kernels require sm_90+ (device 0 major=%d): skipped\n", maj);
         return 77;
     }
     const size_t mat_gu = (size_t) F * (H / 128) * 132, mat_d = (size_t) H * (F / 128) * 132;

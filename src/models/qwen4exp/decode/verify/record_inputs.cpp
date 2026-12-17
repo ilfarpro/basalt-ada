@@ -54,7 +54,7 @@ bool Verifier::WindowRecorder::inputs() {
     // zero-doorbell graph too, where ar_handoff raises the rows' flag with its own
     const bool ple_key_ok = ss.ple.w.key_bf16 != nullptr ||
                             (ss.ple.w.key_native_data != nullptr && v_.ple_q8_ != nullptr && native_mmvq_multi_exact());
-    ple_side = ple_on && !v_.batch_rec_ && (dm || (v_.ar_on() && ple_side_ar())) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
+    ple_side = ple_on && !v_.batch_rec_ && (dm || v_.ar_on()) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ple_s2_ != nullptr && v_.ev_ple_val_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
                           ple_key_ok && ss.ple.w.value_bf16 != nullptr;
     if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0] = ple_side;
