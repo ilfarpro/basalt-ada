@@ -153,6 +153,36 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err) {
     return false;
 }
 
+bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, std::string& err) {
+    out.clear();
+    const std::string t = trim(text);
+    if (t.empty()) return true;
+    for (const std::string& w : split_commas(t)) {
+        const size_t colon = w.find(':');
+        const std::string card = colon == std::string::npos ? std::string() : trim(w.substr(0, colon));
+        const std::string mib = colon == std::string::npos ? std::string() : trim(w.substr(colon + 1));
+        const bool mib_digits = !mib.empty() && mib.size() <= 9 && mib.find_first_not_of("0123456789") == std::string::npos;
+        if (!all_digits(card) || !mib_digits) {
+            err = "plan-reclaim-mib \"" + t + "\": expected CARD:MIB pairs like 0:21504,1:3100, the cards as --gpu numbers them";
+            return false;
+        }
+        const int c = std::atoi(card.c_str());
+        for (const GpuReclaim& r : out)
+            if (r.card == c) {
+                err = "plan-reclaim-mib " + t + ": GPU " + card + " is listed twice";
+                return false;
+            }
+        out.push_back({c, (uint64_t) std::strtoull(mib.c_str(), nullptr, 10) << 20});
+    }
+    return true;
+}
+
+uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card) {
+    for (const GpuReclaim& r : reclaim)
+        if (r.card == card) return r.bytes;
+    return 0;
+}
+
 namespace {
 
 // "3,1" as numbers, one per card; false when any is not a positive finite number or the count is not `n`.
@@ -173,20 +203,24 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 
 // The main GPU runs the model's decode kernels (NVFP4 tensor cores, Blackwell instructions) — this build's compute capability only.
 // A peer GPU runs only the expert tier's standard CUDA kernels (Q8_1/Q2_0 rows, shared-memory rings,
-// doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada) and an sm_89 build with
-// -DPEER_BLACKWELL=ON also compiles for sm_120 (Blackwell).
+// doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada).
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
-// sm_89 and sm_120 are the cross-capability peer arches the peer kernels can be compiled for, each in the other
-// capability's build; a peer card of any other capability (or one whose flag is off) is rejected here
+// sm_89 (Ada, -DPEER_ADA=ON) and sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON) are the older architectures the peer
+// kernels can be compiled for; a peer card of any other pre-Blackwell arch, or one whose option is off,
+// is rejected here
 // rather than failing later with 'no kernel image' at the first peer launch.
 bool gpu_peer_supported(const GpuCard& c) {
+    if (c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor)) return true;
 #if defined(BASALT_PEER_ADA)
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor) || (c.cc_major == 8 && c.cc_minor == 9);
-#elif defined(BASALT_PEER_BLACKWELL)
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor) || (c.cc_major == 12 && c.cc_minor == 0);
-#else
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor);
+    if (c.cc_major == 8 && c.cc_minor == 9) return true;
 #endif
+#if defined(BASALT_PEER_BLACKWELL)
+    if (c.cc_major == 12 && c.cc_minor == 0) return true;
+#endif
+#if defined(BASALT_PEER_AMPERE)
+    if (c.cc_major == 8 && (c.cc_minor == 6 || c.cc_minor == 0)) return true;
+#endif
+    return false;
 }
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
@@ -227,9 +261,12 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         return c;
     };
     // the main card runs the model's own kernels: this build's compute capability only
-    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]]))
-        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
-                      "; the main card must be " + core::cuda_cc_name());
+    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]])) {
+        const GpuCard& g = visible[(size_t) c.cards[0]];
+        const std::string hint = core::cuda_cc_package_hint(g.cc_major, g.cc_minor, core::kCudaCC);
+        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " +
+                      (hint.empty() ? arch_name(g) + "; the main card must be " + core::cuda_cc_name() : hint));
+    }
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);
@@ -263,22 +300,27 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) sum += v;
         for (double v : shares) c.shares.push_back(v / sum);
     }
-    // the cards after the main one: a peer takes this build's capability, sm_89 in a -DPEER_ADA=ON build or sm_120 in a
-    // -DPEER_BLACKWELL=ON Ada build; split and tensor this capability only
+    // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
+    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split and tensor this capability only
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
-        const bool ada = g.cc_major == 8 && g.cc_minor == 9 && !core::cuda_cc_is_ours(8, 9);   // sm_89 as a foreign arch
-        const bool bw = g.cc_major == 12 && g.cc_minor == 0 && !core::cuda_cc_is_ours(12, 0) && core::kCudaCCMajor == 8;   // sm_120 as a foreign arch
-        const std::string peer_hint = ada ? "peer takes sm_89 in a -DPEER_ADA=ON build"
-                                          : bw ? "peer takes sm_120 in a -DPEER_BLACKWELL=ON build" : "";
+        // the build flag that would cover this card as a peer, if one would
+        const bool foreign_ada = g.cc_major == 8 && g.cc_minor == 9 && !core::cuda_cc_is_ours(8, 9);
+        const bool foreign_bw = g.cc_major == 12 && g.cc_minor == 0 && !core::cuda_cc_is_ours(12, 0) && core::kCudaCCMajor == 8;
+        const bool foreign_ampere = g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0);
+        const std::string flag = foreign_ada ? "-DPEER_ADA=ON"
+                               : foreign_bw ? "-DPEER_BLACKWELL=ON"
+                               : foreign_ampere ? "-DPEER_AMPERE=ON"
+                                                : std::string();
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
-                              (peer_hint.empty() ? "; peer runs on " + core::cuda_cc_name() + " cards" : "; " + peer_hint));
+                              (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
+                                             : "; peer runs on " + core::cuda_cc_name() + " cards"));
         } else if (!gpu_main_supported(g)) {
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
-                          (peer_hint.empty() ? "" : " (" + peer_hint + ")"));
+                          (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
         }
     }
     return c;
@@ -301,15 +343,15 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         return head + " takes at most " + std::to_string(most) + " cards" +
                (c.mode == GpuMode::Peer ? " (the main card and " + std::to_string(most - 1) + (most == 2 ? " peer)" : " peers)") : std::string()) +
                "; gpu names " + std::to_string(c.cards.size());
-    // a cross-capability peer - sm_89 in a -DPEER_ADA=ON build, sm_120 in a -DPEER_BLACKWELL=ON Ada build - runs
-    // only the peer kernels that build compiles for it, so a model whose peers' kernels are not in that set refuses it
+    // a cross-capability peer (sm_89 in -DPEER_ADA=ON, sm_86/sm_80 in -DPEER_AMPERE=ON, sm_120 in -DPEER_BLACKWELL=ON)
+    // runs only the peer kernels those builds compile for it
     for (size_t i = 1; c.mode == GpuMode::Peer && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
         if (k < 0 || (size_t) k >= visible.size()) continue;
         const GpuCard& g = visible[(size_t) k];
-        const bool foreign_ada = g.cc_major == 8 && g.cc_minor == 9 && !core::cuda_cc_is_ours(8, 9);
-        const bool foreign_bw = g.cc_major == 12 && g.cc_minor == 0 && !core::cuda_cc_is_ours(12, 0);
-        if ((foreign_ada && !m.peer_ada) || (foreign_bw && !m.peer_blackwell))
+        if (g.cc_major == 0 || core::cuda_cc_is_ours(g.cc_major, g.cc_minor)) continue;
+        const bool foreign_bw = g.cc_major == 12 && g.cc_minor == 0;
+        if (foreign_bw ? !m.peer_blackwell : !m.peer_ada)
             return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(g) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
     }
     return {};
@@ -373,7 +415,8 @@ std::string gpu_identity(size_t n) {
 
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const std::string& arch,
                           const std::string& quality_flags, int quality_window, int spec, int64_t max_context,
-                          const std::string& model_name, const std::string& lossy, const std::string& community_kv) {
+                          const std::string& model_name, const std::string& lossy, const std::string& community_kv,
+                          const std::string& kv, const std::string& memory) {
     std::string devices, cards;
     for (int i : c.cards) {
         const GpuCard g = (size_t) i < visible.size() ? visible[(size_t) i] : unknown_card(i);
@@ -389,10 +432,10 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
         shares += (shares.empty() ? "" : ",") + std::string(b);
     }
     return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
-                                     ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + ",\"spec\":" +
+                                     ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + (kv.empty() ? std::string() : ",\"kv\":" + kv) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
            "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) +
-           ",\"visible_count\":" + std::to_string(visible.size()) + "}";
+           ",\"visible_count\":" + std::to_string(visible.size()) + (memory.empty() ? std::string() : ",\"memory\":" + memory) + "}";
 }
 
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,

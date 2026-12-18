@@ -1,7 +1,10 @@
 // src/models/qwen4exp/load/peers.cpp - see peers.hpp.
 #include "peers.hpp"
 
+#include "basalt/core/card_link.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "engine_local.hpp"
 #include "tier_balance.hpp"
 
@@ -12,14 +15,23 @@ namespace basalt::models::qwen4exp::engine_local {
 
 void TierPeers::set_open(const Open& in) {
     in_ = in;
-    outside_.clear();
-    for (const auto& pr : *in.profile)
-        if (in.main->slot_of(pr.first, pr.second) < 0) outside_.push_back(pr);
+    // the experts the main card lacks, then the copies, dealt only from the room those leave: the main card's
+    // experts, coldest first, which are the slots the elastic KV takes first.  Beside a main card that holds every
+    // expert the peer holds copies alone
+    deal_ = peer_deal_list(*in.profile, [&](int32_t l, int32_t e) { return in.main->slot_of(l, e) >= 0; }, in.copies);
 }
 
 bool TierPeers::peer_card(size_t card, int device, std::string& err) {
     while (more_.size() + 2 <= card) more_.push_back(std::make_unique<basalt::core::PeerExperts>());
-    return tier(card).prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err);
+    if (!tier(card).prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err)) return false;
+    if (card == 1 && in_.peer_prompt) basalt::prefill::Prefill::prepare_peer_mmq(device);
+    if (link_gbps_.size() <= card) link_gbps_.resize(card + 1, 0.0);
+    const basalt::core::OnDevice on(device);
+    std::string bursts;
+    link_gbps_[card] = basalt::core::probe_h2d_gbps(&bursts);
+    basalt::log::info("basalt generate", "peer CUDA%d link %.1f GB/s (best of %s)", device, link_gbps_[card],
+                      bursts.c_str());
+    return true;
 }
 
 uint64_t TierPeers::peer_room(size_t card) const {
@@ -30,8 +42,9 @@ uint64_t TierPeers::peer_room(size_t card) const {
 basalt::model::PeerSpec TierPeers::peer_spec() const {
     basalt::model::PeerSpec s;
     s.deal = basalt::model::PeerDeal::Experts;
-    for (const auto& pr : outside_) s.unit.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
+    for (const auto& pr : deal_.experts) s.unit.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
     s.reserve = in_.reserve;
+    s.link_gbps = link_gbps_;
     if (in_.stages) {
         s.stage_layers = (int) in_.n_layers;
         s.stage_lo = 2;   // the first two layers stay on the main card
@@ -42,11 +55,12 @@ basalt::model::PeerSpec TierPeers::peer_spec() const {
 bool TierPeers::peer_place(const basalt::model::PeerPlacement& p, std::string& err) {
     int64_t held = in_.main->slots();
     const size_t n = p.held.size();
-    std::vector<int32_t> owner(outside_.size(), -1);
-    for (size_t j = 0; j < outside_.size() && j < p.owner.size(); ++j)
+    std::vector<int> eff_owner = p.owner;
+    std::vector<int32_t> owner(deal_.own, -1);
+    for (size_t j = 0; j < deal_.own && j < p.owner.size(); ++j)
         if (p.owner[j] >= 1 && (size_t) p.owner[j] < n) owner[j] = (int32_t) (p.owner[j] - 1);
     bool rebalanced = false;
-    if (n >= 3 && in_.gpus != nullptr && in_.gpus->given.empty() && in_.gpus->cards.size() == n) {
+    if (n >= 3 && in_.gpus != nullptr && in_.gpus->given.empty() && in_.gpus->cards.size() == n && deal_.own > 0) {
         std::vector<uint64_t> lbytes((size_t) in_.n_layers, 0);
         for (int64_t l = 0; l < in_.n_layers; ++l) lbytes[(size_t) l] = basalt::core::PeerExperts::slot_bytes(l);
         std::vector<uint64_t> proom(n - 1, 0);
@@ -56,24 +70,33 @@ bool TierPeers::peer_place(const basalt::model::PeerPlacement& p, std::string& e
             proom[card - 1] = r > in_.reserve ? r - in_.reserve : 0;
             pbw[card - 1] = card_bandwidth_gbps(in_.gpus->cards[card].info.mem_gbps, in_.gpus->cards[card].device);
         }
-        rebalanced = balance_peer_cards(in_.n_layers, in_.n_expert, outside_, lbytes, proom, pbw, owner,
+        std::vector<std::pair<int32_t, int32_t>> own_list(deal_.experts.begin(), deal_.experts.begin() + (ptrdiff_t) deal_.own);
+        rebalanced = balance_peer_cards(in_.n_layers, in_.n_expert, own_list, lbytes, proom, pbw, owner,
                                         in_.routed_k, in_.window_tokens);
+        if (rebalanced) {
+            for (size_t j = 0; j < deal_.own && j < eff_owner.size(); ++j)
+                eff_owner[j] = owner[j] >= 0 ? (int) owner[j] + 1 : 0;
+        }
     }
     for (size_t card = 1; card < n; ++card) {
-        std::vector<std::pair<int32_t, int32_t>> pick;
-        uint64_t bytes = 0;
-        for (size_t j = 0; j < outside_.size(); ++j)
-            if (owner[j] == (int32_t) (card - 1)) {
-                pick.push_back(outside_[j]);
-                bytes += basalt::core::PeerExperts::slot_bytes(outside_[j].first);
-            }
+        const PeerPick pick = peer_pick(deal_, eff_owner, (int) card);
+        const int64_t copies = pick.copies;
         basalt::core::PeerExperts& t = tier(card);
-        if (!t.fill(pick, *in_.reads, err)) return false;
+        if (!t.fill(pick.experts, *in_.reads, err)) return false;
         in_.after->push_back([&t](std::string& e) { return t.verify_fill(e); });
-        if (rebalanced) peer_update_card(card, t.resident(), bytes);
-        held += t.resident();
-        basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (read in the start's pass)", t.device(),
-                          (long long) t.resident(), t.gib());
+        if (rebalanced) {
+            uint64_t bytes = 0;
+            for (const auto& pr : pick.experts) bytes += basalt::core::PeerExperts::slot_bytes(pr.first);
+            peer_update_card(card, t.resident(), bytes);
+        }
+        held += t.resident() - copies;
+        if (copies > 0)
+            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (read in the start's pass), %lld of them "
+                              "copies of the main card's coldest for the elastic KV to leave on a GPU", t.device(),
+                              (long long) t.resident(), t.gib(), (long long) copies);
+        else
+            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (read in the start's pass)", t.device(),
+                              (long long) t.resident(), t.gib());
     }
     basalt::log::info("basalt generate", "with the main card's %lld experts that is %lld of %lld on the GPUs",
                       (long long) in_.main->slots(), (long long) held, (long long) (in_.n_layers * in_.n_expert));

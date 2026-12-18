@@ -1,6 +1,7 @@
 """Tests for checkpoint.py on small synthetic safetensors files.
 
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint.py'"""
+import hashlib
 import json
 import struct
 import sys
@@ -19,8 +20,8 @@ try:
     import regex  # noqa: F401
 except ImportError:      # the converter's tokenizer (tools/tokenizer.py) needs the regex package
     regex = None
-# a conversion that writes the pack's tokenizer needs regex (requirements.txt): skipped without it
-needs_regex = unittest.skipUnless(regex is not None, "needs the regex package (the converter's tokenizer; requirements.txt)")
+# a conversion that writes the pack's tokenizer needs regex (uv.lock): skipped without it
+needs_regex = unittest.skipUnless(regex is not None, "needs the regex package (the converter's tokenizer; uv.lock)")
 
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
 
@@ -112,6 +113,38 @@ class Nvfp4RepackTest(unittest.TestCase):
 
 
 GDN = 2 * S.GDN_K_HEADS * S.GDN_HEAD + S.GDN_V_HEADS * S.GDN_HEAD      # q, k, then the value channels
+
+
+class CheckpointMtpHashTest(unittest.TestCase):
+    def test_hash_tracks_tensor_bytes_and_matches_the_manifest_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text(json.dumps({
+                "text_config": {"hidden_size": 8, "moe_intermediate_size": 4, "num_experts": 1},
+            }), encoding="utf-8")
+            shard = root / "model-00001-of-00001.safetensors"
+            norm = "mtp.hyper_connection_mixer.hc_norm.weight"
+            tensors = {
+                norm: ("BF16", (8,), b"\0" * 16),
+                "mtp.layers.0.mlp.experts.gate_up_proj": ("BF16", (1, 8, 8), b"\0" * 128),
+                "mtp.layers.0.mlp.experts.down_proj": ("BF16", (1, 8, 4), b"\0" * 64),
+                "model.norm.weight": ("BF16", (8,), b"\0" * 16),
+            }
+            write_safetensors(shard, tensors)
+            before = C.CheckpointMtp(C.Checkpoint(root)).source_sha256()
+            tensors[norm] = ("BF16", (8,), bytes(range(16)))
+            write_safetensors(shard, tensors)
+            updated = C.CheckpointMtp(C.Checkpoint(root)).source_sha256()
+            self.assertNotEqual(before, updated)
+
+            manifest = [{"name": name, "sha256": hashlib.sha256(raw).hexdigest()}
+                        for name, (_, _, raw) in tensors.items() if name.startswith("mtp.")]
+            (root / "mtp-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(updated, S.Mtp(root).source_sha256())
+
+            tensors["model.norm.weight"] = ("BF16", (8,), b"\1" * 16)
+            write_safetensors(shard, dict(reversed(list(tensors.items()))))
+            self.assertEqual(updated, C.CheckpointMtp(C.Checkpoint(root)).source_sha256())
 
 
 class CheckpointDenseTest(unittest.TestCase):

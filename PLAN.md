@@ -9,7 +9,7 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and benc
 
 ## Baseline
 
-- **Upstream:** Synced with `upstream/main` through `4d6b72839` (post-`v0.7.1`).
+- **Upstream:** Synced with upstream `v0.8.0` (`bb70ebecd`, 598 commits since `v0.7.3`) on branch `sync/v0.8.0`; pending `sm_89` build and `ctest` verification on `10.128.1.23`.
 - **2-GPU perf (`UD-Q4_K_XL`, 4080 SUPER 320 W + 5060 Ti 180 W):** `conv` `126.5 tok/s` (`18.55 ms/w` `ver+dr`), `struct` `271.1 tok/s` (`28.32 ms/w` `ver+dr`), `prose` `122.9 tok/s` (`17.73 ms/w` `ver+dr`), `pp16384` `4531 tok/s`.
 - **Tests (`sm_89` + `5060 Ti` peer):** `-L gpu` green (`CUDA_VISIBLE_DEVICES=0`); peer suite 6/7 green (`window_gemm_two_gpu` skips on mixed CC); `-L cpu` green except `platform_cpu_test` (won't fix) and `pdl_order` (skips on `sm_89`).
 

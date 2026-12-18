@@ -738,6 +738,8 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 
 }  // namespace
 
+constexpr int kGlueBenchRows = 12;   // the window rows the glue bench times (1 .. this)
+
 int main(int argc, char** argv) {
     bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
@@ -788,10 +790,10 @@ int main(int argc, char** argv) {
         } else {   // every format pair the launches cover, every window width
             for (int gu : {16, 17, 18, 21, 22, 42})
                 for (int dt : {20, 42, 6})
-                    for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
-            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
+                    for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
+            for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
-            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+            for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
             for (int T : {1, 3, 8, 12}) glue_bench(s, rng, 40, 40, 512, T, glue_pool, 20, false, -1, 2048);
             for (int dt : {7, 8})
                 for (int T : {1, 3, 8}) glue_bench(s, rng, 12, dt, 640, T, glue_pool, 20);
@@ -808,8 +810,13 @@ int main(int argc, char** argv) {
     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(40, 40, 2560, 640, s, rng);
-    for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
-        for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
+    {
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && maj >= 9) {
+            for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
+                for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
+        }
+    }
     check(21, 23, 2560, 768, s, rng);
     check(18, 20, 2560, 640, s, rng);
     check(18, 20, 512, 256, s, rng, 12);                                // groups of more than 8 entries

@@ -6,10 +6,9 @@
 set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next)
 
 # The default follows the card: an Ada (89) build starts from qwen4exp alone, the one model an Ada main card serves;
-# name one on the command line to build it and take responsibility for it.  Everywhere else the default is "all", which
-# follows BASALT_BUILTIN_MODELS, so a build folder picks up a model added later.  The cache keeps the word, not the
-# list: a list written as the default would stay in the folder and leave every newer model out.  A folder that already
-# holds a value keeps it.
+# name one on the command line to build it and take responsibility for it. Everywhere else the default is "all", which
+# follows BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The cache keeps the word, not the
+# list: a list would stay in the folder and leave every newer model out. A folder that already holds a value keeps it.
 if(BASALT_CUDA_CC STREQUAL "89")
   set(_basalt_models_default "qwen4exp")
 else()
@@ -19,12 +18,8 @@ set(BASALT_MODELS "${_basalt_models_default}" CACHE STRING
     "Models to build: all, or a semicolon list from: ${BASALT_BUILTIN_MODELS}")
 string(REPLACE ";" ", " _basalt_valid "${BASALT_BUILTIN_MODELS}")
 if(NOT BASALT_MODELS)
-  message(FATAL_ERROR "BASALT_MODELS is empty: say all or name at least one of ${_basalt_valid}")
-endif()
-# A folder configured before "all" holds the list that was then the default (0.4.x): it meant every model.
-if(BASALT_MODELS STREQUAL "qwen4exp;deepseek41;qwen35")
-  message(STATUS "basalt: BASALT_MODELS held 0.4's default list (every model then); it is now 'all'")
-  set(BASALT_MODELS "all" CACHE STRING "Models to build: all, or a semicolon list from: ${BASALT_BUILTIN_MODELS}" FORCE)
+  message(FATAL_ERROR "BASALT_MODELS is empty: leave it out to build every model, or give a semicolon list from: "
+                      "${_basalt_valid} (quote the list, as in \"-DBASALT_MODELS=qwen4exp;deepseek41\")")
 endif()
 # The resolved list, as a normal variable over the cache entry for the rest of the configure.
 if(BASALT_MODELS STREQUAL "all")

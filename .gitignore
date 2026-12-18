@@ -17,6 +17,7 @@ __pycache__/
 # the engine's own run configs are written where its binary ran
 /config/
 /.ccache/
+/data/profiles/qwen4exp-dq6k.prof
 .DS_Store
 
 # cmake or ctest run from the checkout itself (the builds live in their own directories)

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 
+#include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::i8 {
@@ -43,9 +44,9 @@ struct Seg {
     void* dst;            // FP32, or BF16 (StoreBF16)
     int64_t ld;
     int rows, tile0;
-    const int32_t* ids;   // the few-token form's row map, or null
     int part_off;         // split K: the segment's first row in a split's sums
     int wide;             // the tile epilogue stores 16-byte runs (wide_stores)
+    int planes;           // the weights are the int8 head's bit planes (i8p.cuh): each stage decoded before its reads
 #if BASALT_CUDA_CC < 90
     const int8_t* w;      // int8 weight codes [rows][w_cols]
 #endif
@@ -122,6 +123,9 @@ using Big = Cfg<128, 256, 128, 2, 4, 2, 1>;
 using Mid = Cfg<128, 128, 128, 4, 2, 3, 1>;
 using Small = Cfg<64, 128, 64, 2, 4, 4, 2>;
 using Tiny = Cfg<32, 128, 64, 1, 4, 3, 3>;
+// Bit-plane head segments (128-value tiles) decode in place in shared memory, which needs BK == 128.
+using SmallP = Cfg<64, 128, 128, 2, 4, 2, 2>;
+using TinyP = Cfg<32, 128, 128, 1, 4, 2, 2>;
 #else
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
 constexpr int kPlanBK = BK;
@@ -195,6 +199,24 @@ template <int BK_TILE>
 __device__ __forceinline__ int sw_k(int row, int byte) {
     if constexpr (BK_TILE == 128) return row * 128 + (byte ^ ((row & 7) << 4));
     else return row * 64 + (byte ^ (((row >> 1) & 3) << 4));
+}
+// A stage's [BR][128] weight tile of the int8 head's bit planes decoded in place into int8 codes:
+// four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
+template <class C>
+__device__ __forceinline__ void decode_planes_cpasync(unsigned char* ws, int tid) {
+    static_assert(C::BK == 128 && (C::BR * 4) % C::NT == 0, "every lane runs the same rounds");
+    for (int it = tid; it < C::BR * 4; it += C::NT) {
+        const int row = it >> 2, j = it & 3;
+        basalt::kernels::i8p::Block b;
+        b.nib = *reinterpret_cast<const uint4*>(ws + sw_k<128>(row, 16 * j));
+        b.top = *reinterpret_cast<const uint2*>(ws + sw_k<128>(row, 64 + 8 * j));
+        b.low = *reinterpret_cast<const uint2*>(ws + sw_k<128>(row, 96 + 8 * j));
+        uint32_t q[8];
+        basalt::kernels::i8p::codes(b, q);
+        __syncwarp();
+        *reinterpret_cast<uint4*>(ws + sw_k<128>(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<uint4*>(ws + sw_k<128>(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
+    }
 }
 #else
 // the barrier's arrival once every cp.async this thread issued has landed
@@ -346,6 +368,12 @@ __device__ __forceinline__ void gemm_block_cpasync(const Args& p, int blk, int n
             __syncthreads();
             int cur_st = 0, wr_st = C::ST - 1;
             unsigned a_stg = act_s0, b_stg = wt_s0;
+            if constexpr (C::BK == 128) {
+                if (sg.planes) {
+                    decode_planes_cpasync<C>(wt, tid);
+                    __syncthreads();
+                }
+            }
             load_k(a_stg, b_stg, 0, af[0], bf[0]);
             for (int kt = 0; kt < pc.kn; ++kt) {
 #pragma unroll
@@ -364,6 +392,12 @@ __device__ __forceinline__ void gemm_block_cpasync(const Args& p, int blk, int n
                         b_stg = wt_s0 + (unsigned) (cur_st * C::BR * C::BK);
                         cp_async_wait<C::ST - 2>();
                         __syncthreads();
+                        if constexpr (C::BK == 128) {
+                            if (sg.planes) {
+                                decode_planes_cpasync<C>(wt + cur_st * C::BR * 128, tid);
+                                __syncthreads();
+                            }
+                        }
                         load_k(a_stg, b_stg, 0, af[slot ^ 1], bf[slot ^ 1]);
                     }
 #pragma unroll
@@ -468,6 +502,25 @@ __global__ void __launch_bounds__(C::NT, C::MB) gemm_kernel(const __grid_constan
     gemm_block_cpasync<C>(p, (int) blockIdx.x, (int) gridDim.x);
 }
 #else
+// A stage's [BR][128] weight tile of the int8 head's bit planes (a 128-value tile of a row keeps its 128 bytes) decoded in
+// place into the int8 codes: four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
+template <class C>
+__device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
+    static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
+    for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
+        const int row = it >> 2, j = it & 3;
+        basalt::kernels::i8p::Block b;
+        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
+        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
+        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
+        uint32_t q[8];
+        basalt::kernels::i8p::codes(b, q);
+        __syncwarp();
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
+    }
+}
+
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
 
@@ -586,6 +639,10 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
+            if (p.seg[pc.si].planes) {   // every consumer decodes its share of the stage, then all of them read it
+                decode_planes<C>(wt + st * C::BR * BK, tid);
+                consumers_sync<C>();
+            }
             unsigned af[2][C::MT][4], bf[2][C::MR][2];
             auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
@@ -739,11 +796,10 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     while (si + 1 < p.nseg && row >= p.seg[si].rows) { row -= p.seg[si].rows; ++si; }
     const Seg sg = p.seg[si];
     if (row >= sg.rows) return;
-    const int64_t wrow = sg.ids != nullptr ? (int64_t) max(__ldg(sg.ids + row), 0) : row;
 #if BASALT_CUDA_CC >= 90
-    const int8_t* wr = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]) + wrow * K;
+    const int8_t* wr = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]) + row * K;
 #else
-    const int8_t* wr = sg.w + wrow * K;
+    const int8_t* wr = sg.w + row * K;
 #endif
     const int8_t* a = static_cast<const int8_t*>(act);
     int sum[T];
@@ -769,7 +825,7 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
-        const float v = i8_value(s, p.a_scale[lane], sg.scale[wrow]);
+        const float v = i8_value(s, p.a_scale[lane], sg.scale[row]);
         if (p.epi == (int) Epilogue::StoreBF16) {
             static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
         } else {
@@ -951,10 +1007,10 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
 #if BASALT_CUDA_CC >= 90
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, nullptr, p.part_ld, wide_stores(s, epi)};
+                    tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
 #else
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, nullptr, p.part_ld, wide_stores(s, epi), static_cast<const int8_t*>(s.w)};
+                    tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0, static_cast<const int8_t*>(s.w)};
 #endif
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
@@ -1115,11 +1171,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
     if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
-    for (int i = 0; i < nseg; ++i)
-        if (seg[i].row_ids != nullptr) {
-            basalt::log::error("basalt", "i8 gemm: a row map over %lld tokens (the few-token form only)", (long long) tokens);
-            std::exit(1);
-        }
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
@@ -1129,8 +1180,19 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         pl.sk.sums = part;
         return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, pl.sk);
     }
+#if BASALT_CUDA_CC < 90
+    bool has_planes = false;
+    for (int i = 0; i < nseg; ++i) has_planes = has_planes || seg[i].planes;
+    if (pl.bt == Tiny::BT)
+        return has_planes ? launch<TinyP>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part)
+                          : launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
+    if (pl.bt == Small::BT)
+        return has_planes ? launch<SmallP>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part)
+                          : launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
+#else
     if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
     if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
+#endif
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
     launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
 }
@@ -1149,16 +1211,15 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 #if BASALT_CUDA_CC >= 90
         p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;   // the row pointers ride in the unused descriptors
 #endif
-        if (s.row_ids != nullptr && s.scales == nullptr) {
-            basalt::log::error("basalt", "i8 gemv: a row map takes the weight's own scales");
+        if (s.planes) {
+            basalt::log::error("basalt", "i8 gemv: bit planes take the head's own kernels (i8p_head)");
             std::exit(1);
         }
 #if BASALT_CUDA_CC >= 90
-        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0,
-                    s.row_ids};
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0};
 #else
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0,
-                    s.row_ids, 0, 0, static_cast<const int8_t*>(s.w)};
+                    0, 0, 0, static_cast<const int8_t*>(s.w)};
 #endif
         rows += s.rows;
     }

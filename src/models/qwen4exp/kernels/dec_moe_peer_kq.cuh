@@ -27,7 +27,7 @@ struct alignas(16) DmKqShared {
             int32_t first[kDmPredExperts];
             int32_t ids[kDmCap];
         } warm;
-        float out[kDmMaxEnt * kDmSpan];
+        float out[kDmTileEnt * kDmSpan];
         uint8_t warm_pad[6368];   // stages 4 warm-up tokens at n_embd=2560 (5 at 2048) within 48 KB / 4 blocks
     } u;
 };
@@ -113,8 +113,8 @@ __device__ __forceinline__ void dm_kq_down(DmKqShared& sm, const NativeExpertLay
 __device__ __forceinline__ void dm_warm_kq(const DmPeerArgs& a, DmKqShared& sm, const block_q8_1* xq, int n_tok,
                                            int layer, uint32_t next, float* logits, unsigned long long* list,
                                            unsigned int ring_arrivals) {
-    dm_warm_impl(a.arrive, a.rq, a.rs, a.ptr, a.lay, a.n_expert, a.n_embd, a.k, &sm, (int) sizeof(sm),
-                 sm.u.warm.first, sm.u.warm.ids, sm.gptr, xq, n_tok, layer, next, logits, list, ring_arrivals);
+    dm_warm_impl<false>(a.arrive, a.rq, a.rs, a.ptr, a.lay, a.n_expert, a.n_embd, a.k, &sm, (int) sizeof(sm),
+                        sm.u.warm.first, sm.u.warm.ids, sm.gptr, (const uint8_t*) xq, n_tok, layer, next, logits, list, ring_arrivals);
 }
 
 // Dedicated K-quant peer window kernel (Q4_K / Q5_K / Q6_K / Q8_0 gate/up; Q5_0 / Q5_1 / Q8_0 / Q5_K / Q6_K down).
@@ -125,18 +125,18 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
     DmKqShared& sm = su.d;
     __shared__ uint32_t s_seq;
     __shared__ int32_t s_ok;
-    __shared__ float s_part[MIX ? kVerifyDmMaxT : 1][kDmThreads / 32];
+    __shared__ float s_part[MIX ? kDmMixMaxT : 1][kDmThreads / 32];
     const int tid = threadIdx.x;
     const int nb = gridDim.x;
     // Derive scratch pointers on demand from constant-memory `a` so they do not stay live in registers across the ring loop.
     auto p_gate = [&]() -> float* { return (float*) a.scratch; };
     auto p_up = [&]() -> float* { return p_gate() + (size_t) kDmCap * a.n_ff; };
     auto p_xq0 = [&]() -> block_q8_1* { return (block_q8_1*) (p_up() + (size_t) kDmCap * a.n_ff); };
-    auto p_hdr = [&]() -> DmRing* { return (DmRing*) (p_xq0() + (size_t) kVerifyDmMaxT * (a.n_embd / 32)); };
+    auto p_hdr = [&]() -> DmRing* { return (DmRing*) (p_xq0() + (size_t) kVerifyDmMaxRows * (a.n_embd / 32)); };
     auto p_wlog = [&]() -> float* { return (float*) ((unsigned int*) (p_hdr() + 1) + kDmCap + 4); };
-    auto p_wlist = [&]() -> unsigned long long* { return (unsigned long long*) (p_wlog() + kVerifyDmMaxT * kDmPredExperts); };
+    auto p_wlist = [&]() -> unsigned long long* { return (unsigned long long*) (p_wlog() + kVerifyDmMaxRows * kDmPredExperts); };
     auto p_xq2 = [&]() -> block_q8_1* { return (block_q8_1*) (p_wlist() + kDmCap); };
-    auto p_hq = [&]() -> block_q8_1* { return p_xq2() + (size_t) kVerifyDmMaxT * (a.n_embd / 32); };
+    auto p_hq = [&]() -> block_q8_1* { return p_xq2() + (size_t) kVerifyDmMaxRows * (a.n_embd / 32); };
     const bool warm = a.rq != nullptr && a.rs != nullptr && nb > 1;
     auto make_watch = [&](uint32_t ring, int layer, int n_tok, int n) {
         DmWatch w;
@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
                 if (v == 0xffffffffu) {
                     if (tid == 0) p_hdr()->n_tok = -1;
                 } else {
-                    const int nt = min((int) ((v >> 16) & 0xffu), kVerifyDmMaxT);
+                    const int nt = min((int) ((v >> 16) & 0xffu), kDmMixMaxT);
                     if (MIX && ((v >> 30) & 1u)) {
                         const uint4* xs = (const uint4*) (a.mxq_m + (size_t) s * a.xq_stride);
                         const int n16 = nt * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
                 if (tid < 128)
                     for (int it = blockIdx.x; it < 4 * R.h_v; it += nb) {
                         if (it != (int) blockIdx.x) rec_sync<true>();
-                        rec_block<kVerifyDmMaxT, 10, true, true>(R, mt, it >> 2, it & 3, su.r, nullptr);
+                        rec_block<kDmMixMaxT, 10, true, true>(R, mt, it >> 2, it & 3, su.r, nullptr);
                     }
                 if (!grid_sync(ring, -1, 0, 0, bars)) return;
                 stamp(a.steps + s, 2);
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
                 const uint4* src = (const uint4*) (a.rings_m + s);
                 const uint4* xs = (const uint4*) (a.xq_m + (size_t) s * a.xq_stride);
                 constexpr int h16 = (int) (sizeof(DmRing) / 16);
-                const int n16 = h16 + min(nt, kVerifyDmMaxT) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
+                const int n16 = h16 + min(nt, kVerifyDmMaxRows) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
                 constexpr int kLd = 4;
                 for (int i0 = tid; i0 < n16; i0 += kLd * kDmThreads) {
                     uint4 t[kLd];
@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
         const DmRing* hdr = p_hdr();
         if (hdr->n_tok < 0) return;
         const bool warm_next = warm && s + 1 < a.steps && blockIdx.x != 0;
-        const int w_tok = min(hdr->n_tok, kVerifyDmMaxT), w_layer = hdr->layer;
+        const int w_tok = min(hdr->n_tok, kVerifyDmMaxRows), w_layer = hdr->layer;
         if (hdr->n_peer == 0) {
             if (!grid_sync(ring, -1, 0, 0, bars)) return;
             if (warm_next) dm_warm_kq(a, sm, xq, w_tok, w_layer, ring + 1u, p_wlog(), p_wlist(), 0u);
@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
         bool bad = false, big = false;
         for (int g = 0; g < sm.ng; ++g) {
             bad |= sm.gptr[g] == 0ull;
-            big |= sm.start[g + 1] - sm.start[g] > kDmMaxEnt;
+            big |= sm.start[g + 1] - sm.start[g] > kDmTileEnt;
         }
         if (big && tid == 0) {
             const DmWatch w = make_watch(ring, layer, n_tok, n);

@@ -55,7 +55,7 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
         if (bl == nullptr) continue;
         dbg_ahead_src(bl, (size_t) lay0.blob_bytes(L), L, e, sl);
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], bl, (size_t) lay0.blob_bytes(L), cudaMemcpyHostToDevice, m.copy);
+        cudaMemcpyAsync(m.stage_dev[sl], bl, (size_t) lay0.blob_size(L, e), cudaMemcpyHostToDevice, m.copy);
         cudaEventRecord(m.copied[sl], m.copy);
         m.stage_live[sl] = true;
         if (p0 == 0) dbg_slot_copy_hash(m.stage_dev[sl], (size_t) lay0.blob_bytes(L), L, e, sl, m.copy);

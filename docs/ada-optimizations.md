@@ -792,3 +792,33 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg struct` | `269.78 tok/s` (`269.50, 269.94; 268.03, 271.63`) · `T=8 ver 24.516 ms` | `270.09 tok/s` (`268.17, 271.87; 269.51, 270.79`) · `T=8 ver 24.419 ms` | +0.12% tok/s · **−0.40% `T=8 ver`** | `7230` tokens identical; `ms/w 28.77 → 28.79` (flat) |
 | `tg prose` | `122.69 tok/s` (`122.29, 121.16; 120.92, 126.39`) · `18.06 ms/w` | `123.26 tok/s` (`123.61, 125.55; 123.09, 120.80`) · `17.85 ms/w` | +0.47% tok/s · −1.16% ms/w | `mix_ver 15.75 → 15.60 ms` (−0.96%) |
 | `pp16384` | `4533.4 tok/s` (`4468, 4580; 4491, 4594`) | `4527.9 tok/s` (`4467, 4589; 4478, 4578`) | −0.12% (flat) | — |
+
+## Native `sm_89` block-32 `Q8_0` prefill GEMM (`q8_gemm.cu`, 2026-12-17)
+
+Upstream `v0.8.0` (`27e02db1b`) moved `qwen4exp` native `Q8_0` dense prefill projections onto `prefill::q8`, which previously had `not_built()` stubs under `BASALT_CUDA_CC < 120`. Replaced the refusal stubs in `src/prefill/q8_gemm.cu` with a native Ada `cp.async.cg` + bank-conflict-free swizzled SMEM + software-pipelined `ldmatrix.x4` / `mma.sync.aligned.m16n8k32.s8` path (all 7 helper kernels `quantize*`, `from_q8_0`, `transpose_scales` shared across `sm_89` and `sm_120+`; wide 16-byte `Store`/`StoreBF16` epilogue when `dst`/`ld`/`rows` align; exact K-order `(float)c` + `fmaf` matching Blackwell). Re-enabled `prefill_q8` in `cmake/model_libs.cmake` kernel stack scan (largest stack unchanged at `1104 B`).
+
+- **Compile & static checks (CUDA `13.5`, `sm_89` + `sm_120a`):**
+  - `Tile128` (`128×128×128`, `4×4` warps, `ST=2`, `1` CTA/SM, `70 KiB` SMEM): **`128` regs, `0 B` stack, `0` spills**.
+  - `Tile64` (`64×64×64`, `2×2` warps, `ST=3`, `3` CTAs/SM, `78.75 KiB` SMEM): **`155` regs, `0 B` stack, `0` spills**.
+  - All 7 helper kernels: `12–27` regs, `0` spills. `nvcc --time` total **`2.93 s`**. Standalone `sm_120a` (`-DBASALT_CUDA_CC=120`) compile clean. `tools/check_stderr_logging.sh` and `tools/check_cu_includes.sh` pass.
+- **Parity & GPU tests (RTX 4080 SUPER `320 W`, `CUDA_VISIBLE_DEVICES=0`):**
+  - `q8_gemm_test`: all CPU double-precision parity checks (`rel <= 3.77e-07`), row-count invariance (`1..2049` tokens across `Tile64`/`Tile128` boundary, wide & narrow `rows=1058`, `K=2112` 2-block tail), 3-segment bitwise equality, `from_q8_0`, `quantize_h`, and `StoreBF16` pass.
+  - `ctest -L gpu -R "q8_gemm_test|prefill|qwen4exp"`: `22/22` passed (`20` passed, `2` designed Blackwell skips).
+- **Microbench (`q8_gemm_test --bench`, RTX 4080 SUPER `320 W`, `CUDA_VISIBLE_DEVICES=0`):**
+  - On `sm_89`, each `IMMA.16832` (`8192` ops) is followed by `4× I2FP` + `4× FMUL` + `4× FFMA` (`~209–213 TOP/s` XU/FP32 ceiling at `2.55–2.60 GHz`):
+
+| shape | `q8` `sm_89` | `mmq` `sm_89` | speedup |
+|---|---|---|---|
+| `q4 GDN qkv / attn q [8192×2048] T=4096` | **651.2 µs (211.1 TOP/s)** | 853.1 µs (161.1 TOP/s) | **1.31×** |
+| `q4 GDN z [4096×2048] T=4096` | **329.2 µs (208.7 TOP/s)** | 430.1 µs (159.8 TOP/s) | **1.31×** |
+| `w.proj Q [6552×2304] T=4096` | **595.1 µs (207.8 TOP/s)** | 791.2 µs (156.3 TOP/s) | **1.33×** |
+| `w.proj fused [8664×2304] T=2048` | **393.5 µs (207.8 TOP/s)** | 546.4 µs (149.7 TOP/s) | **1.39×** |
+| `q4 GDN out / attn o [2048×4096] T=4096` | **332.4 µs (206.7 TOP/s)** | 423.1 µs (162.4 TOP/s) | **1.27×** |
+| `w.proj fused [8664×2304] T=4096` | **797.3 µs (205.1 TOP/s)** | 1089.3 µs (150.1 TOP/s) | **1.37×** |
+| `w.out [2304×3072] T=4096` | **290.4 µs (199.7 TOP/s)** | 366.9 µs (158.0 TOP/s) | **1.26×** |
+| `q4 hc down [256×8192] T=4096` | **93.8 µs (183.2 TOP/s)** | 110.2 µs (155.9 TOP/s) | **1.18×** |
+| `w.proj K/V [1056×2304] T=4096` | **111.6 µs (178.7 TOP/s)** | 148.9 µs (133.8 TOP/s) | **1.33×** |
+| `q4 attn k, v [512×2048] T=4096` | **51.7 µs (166.0 TOP/s)** | 64.1 µs (134.0 TOP/s) | **1.24×** |
+
+- **End-to-end verification (`Qwen3.8-FN-UD-Q6_K_XL.basalt`, RTX 4080 SUPER `320 W` solo, `--kv int8`, VRAM `8.9 GiB` + RAM `92.8 GiB`, `0` SSD):**
+  - `basalt-bench -p 16384 -t conv -r 1 --seed 7 -- --kv int8`: `pp16384` **`1890 tok/s`** (`16676` tokens in `8823 ms`), `tg conv` **`66.3 tok/s`** (`1055` tokens, accept `72.9%`, draft len `1.86`).

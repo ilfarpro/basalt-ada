@@ -53,8 +53,8 @@ public:
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
     /// device, too little scratch), the caller runs the drafter's own pass.  Not bit-identical to that pass: the
     /// drafts may differ, never the target's tokens' logits.
-    bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                  std::string& err);
+    bool draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed, const float* R_rows,
+                  const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;
@@ -86,6 +86,10 @@ public:
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+    }
+    /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
+    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        set_dflash2_taps(taps, ld, rows, std::move(layers));
     }
     /// The rows of a chunk of T the taps hold (its last ones).
     int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
@@ -152,6 +156,9 @@ public:
     /// The bytes `set_peer` takes on peer card `peer_dev` for chunks of up to `chunk` tokens (0: no peer share); the
     /// peer tier leaves them free when it sizes itself.
     static uint64_t peer_bytes(int64_t chunk, int peer_dev);
+    /// Preloads every MMQ kernel the peer prompt share may launch on `peer_dev` and raises its dynamic shared memory
+    /// limit, before the peer expert tier sizes itself from free VRAM.
+    static void prepare_peer_mmq(int peer_dev);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
@@ -224,6 +231,7 @@ public:
 
 private:
     struct Run;
+    friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
