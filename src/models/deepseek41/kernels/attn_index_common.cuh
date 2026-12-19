@@ -28,14 +28,18 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#if BASALT_CUDA_CC >= 90
 #include <cooperative_groups.h>
+#endif
 
 #include <cstdint>
 
 namespace basalt::models::deepseek41 {
 namespace {
 
+#if BASALT_CUDA_CC >= 90
 namespace cg = cooperative_groups;
+#endif
 
 constexpr int kNoRow = -1;
 

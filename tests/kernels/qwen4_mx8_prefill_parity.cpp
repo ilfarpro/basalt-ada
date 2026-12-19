@@ -178,9 +178,9 @@ int bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if BASALT_CUDA_CC < 120
+#if BASALT_CUDA_CC < 89
     (void) argc; (void) argv;
-    std::printf("qwen4_mx8_prefill_parity: MXFP8 prefill requires sm_120 (built for sm_%d): skipped\n", BASALT_CUDA_CC);
+    std::printf("qwen4_mx8_prefill_parity: MXFP8 prefill requires sm_89+ (built for sm_%d): skipped\n", BASALT_CUDA_CC);
     return 77;
 #else
     int ndev = 0;
@@ -300,7 +300,12 @@ int main(int argc, char** argv) {
     int dm_touched = 0;
     uint32_t sentinel;
     std::memset(&sentinel, 0x7F, 4);
+#if BASALT_CUDA_CC >= 120
     const double ulp_adds = (32.0 + F / 32.0) * std::ldexp(1.0, -23);
+#else
+    // Ada sm_89 mma.m16n8k32.f32.e4m3 accumulates internally at ~13-bit mantissa precision (FP22).
+    const double ulp_adds = std::ldexp(1.0, -11);
+#endif
     for (int j = 0; j < n; ++j) {
         const uint8_t* w = hw.data() + (size_t) j * (kBlob + gap) + (j % 2) * 16 + kGu;
         for (int r = bounds[j]; r < bounds[j + 1]; r += 2)

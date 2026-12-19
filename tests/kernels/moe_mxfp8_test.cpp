@@ -63,7 +63,7 @@ void fill_blocks(std::vector<uint8_t>& buf, uint64_t seed) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
-    if (basalt::core::kCudaCC < 120) {   // moe_mxfp8.cu: the block-scaled MMA path is Blackwell's
+    if (basalt::core::kCudaCC < 89) {   // moe_mxfp8.cu: Blackwell mxf8f6f4 or Ada sm_89 e4m3 m16n8k32
         std::printf("moe_mxfp8_test: the MXFP8 expert prefill is not built for an sm_%d target\n", basalt::core::kCudaCC);
         return 77;
     }
@@ -193,21 +193,27 @@ int main(int argc, char** argv) {
 
     const size_t ax_soff = ((size_t) tokens * E + 15) & ~(size_t) 15;
     const size_t ah_soff = ((size_t) pairs * F + 15) & ~(size_t) 15;
-    auto dot_row = [](const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols) {
-        double sum = 0.0;
+    auto dot_row = [](const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols, double* mag_out = nullptr) {
+        double sum = 0.0, mag = 0.0;
         for (int b = 0; b < cols / 128; ++b) {
             for (int sb = 0; sb < 4; ++sb) {
                 double d_a = ue8m0_d(as[b * 4 + sb]);
                 double d_w = ue8m0_d(wb[b].d[sb]);
-                double part = 0.0;
-                for (int k = 0; k < 32; ++k) part += e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+                double part = 0.0, pmag = 0.0;
+                for (int k = 0; k < 32; ++k) {
+                    const double prod = e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+                    part += prod;
+                    pmag += std::abs(prod);
+                }
                 sum += part * d_a * d_w;
+                mag += pmag * d_a * d_w;
             }
         }
+        if (mag_out) *mag_out = mag;
         return sum;
     };
 
-    double max_h_err = 0.0, max_d_err = 0.0;
+    double max_h_err = 0.0, max_d_err = 0.0, max_d_mag_err = 0.0;
     int non_finite = 0;
     for (int j = 0; j < n; ++j) {
         const uint8_t* w_gu = hw.data() + j * stride;
@@ -228,18 +234,26 @@ int main(int argc, char** argv) {
             }
             const int out_r = hdst[i];
             for (int r = 0; r < E; ++r) {
+                double mag = 0.0;
                 const double ref_d = dot_row(hah.data() + i * F, hah.data() + ah_soff + i * (F / 32),
-                                             reinterpret_cast<const block_mxfp8*>(w_dn) + r * row_blks_dn, F);
+                                             reinterpret_cast<const block_mxfp8*>(w_dn) + r * row_blks_dn, F, &mag);
                 const double got_d = (double) hout[(size_t) out_r * E + r];
                 const double err = std::abs(got_d - ref_d) / std::max(1.0, std::abs(ref_d));
+                const double mag_err = std::abs(got_d - ref_d) / std::max(1e-30, mag);
                 if (!std::isfinite(got_d) || !std::isfinite(err)) ++non_finite;
-                else max_d_err = std::max(max_d_err, err);
+                else {
+                    max_d_err = std::max(max_d_err, err);
+                    max_d_mag_err = std::max(max_d_mag_err, mag_err);
+                }
             }
         }
     }
     ck(cudaGetLastError(), "final");
-    std::printf("moe_mxfp8 parity: max_h_rel=%.3e (fp16), max_down_rel=%.3e (fp32), non_finite=%d\n", max_h_err, max_d_err, non_finite);
-    if (non_finite > 0 || !std::isfinite(max_h_err) || !std::isfinite(max_d_err) || max_h_err > 2e-3 || max_d_err > 2e-5) {
+    std::printf("moe_mxfp8 parity: max_h_rel=%.3e (fp16), max_down_rel=%.3e (fp32), max_down_mag_err=%.3e, non_finite=%d\n",
+                max_h_err, max_d_err, max_d_mag_err, non_finite);
+    const bool fail = basalt::core::kCudaCC >= 120 ? (max_h_err > 2e-3 || max_d_err > 2e-5)
+                                                   : (max_h_err > 1e-2 || max_d_mag_err > 5e-4);
+    if (non_finite > 0 || !std::isfinite(max_h_err) || !std::isfinite(max_d_err) || !std::isfinite(max_d_mag_err) || fail) {
         std::printf("FAIL parity!\n");
         return 1;
     }

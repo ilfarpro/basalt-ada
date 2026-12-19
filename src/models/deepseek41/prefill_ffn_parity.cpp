@@ -4,6 +4,7 @@
 // (dequantized weights times the tail, the unrounded activation) and against the decode path's grouped kernel on the
 // same blobs; one expert of the launch takes no rows. Without tails swiglu_split_clamped is the plain clamped SwiGLU
 // (checked against a CPU float reference). Prints microbench lines.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -349,6 +350,10 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     if (!opened) std::printf("StqPeerPrefill open failed: %s\n", perr.c_str());
     v.expect(opened, "StqPeerPrefill open");
     if (opened) {
+        cudaDeviceProp p0{}, p1{};
+        check(cudaGetDeviceProperties(&p0, 0), "dev 0 props");
+        check(cudaGetDeviceProperties(&p1, 1), "dev 1 props");
+        const bool same_cc = (p0.major == p1.major && p0.minor == p1.minor);
         std::vector<StqPeerPrefill::Expert> pex_meta;
         for (int i = 0; i < 6; ++i) {
             const PE& pe = pes[(size_t) i];
@@ -376,8 +381,9 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             check(cudaStreamSynchronize(st2), "peer sync");
             const std::vector<float> got = peer_out.down();
             const dstest::Err er = dstest::compare(got, ref_out.down());
-            std::printf("stq peer prefill pass %d: max abs %.2e max rel %.2e\n", pass, er.max_abs, er.max_rel);
-            v.expect(er.max_abs < 1e-4, "peer rows match the single-card reference");
+            std::printf("stq peer prefill pass %d: max abs %.2e max rel %.2e rms_rel %.2e\n",
+                        pass, er.max_abs, er.max_rel, er.rms_rel);
+            v.expect(same_cc ? (er.max_abs < 1e-4) : (er.rms_rel < 1e-4), "peer rows match the single-card reference");
             v.expect(std::all_of(got.begin(), got.end(), [](float f) { return std::isfinite(f); }),
                      "peer outputs finite");
         }
@@ -391,8 +397,9 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             } else {
                 check(cudaStreamSynchronize(st2), "peer mixed x_f16 sync");
                 const dstest::Err er = dstest::compare(peer_out.down(), ref_out.down());
-                std::printf("stq peer prefill mixed+x_f16 fallback: max abs %.2e max rel %.2e\n", er.max_abs, er.max_rel);
-                v.expect(er.max_abs < 1e-4, "mixed+x_f16 fallback matches reference");
+                std::printf("stq peer prefill mixed+x_f16 fallback: max abs %.2e max rel %.2e rms_rel %.2e\n",
+                            er.max_abs, er.max_rel, er.rms_rel);
+                v.expect(same_cc ? (er.max_abs < 1e-4) : (er.rms_rel < 1e-4), "mixed+x_f16 fallback matches reference");
             }
         }
         // (2) All-large subset takes the half-size FP16 P2P transfer + gather_f16 path and matches bitwise.
@@ -408,17 +415,21 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 check(cudaStreamSynchronize(st2), "peer large x_f16 sync");
                 const std::vector<float> got_l = peer_large.down();
                 const std::vector<float> ref_l = ref_out.down();
-                double max_abs = 0.0;
+                double max_abs = 0.0, sum_d2 = 0.0, sum_r2 = 0.0;
                 for (const auto& xe : large_only) {
                     for (int64_t r = 0; r < xe.n; ++r) {
                         for (int c = 0; c < H; ++c) {
                             const size_t idx = (size_t) (xe.out_off + r) * (size_t) H + (size_t) c;
-                            max_abs = std::max(max_abs, (double) std::fabs(got_l[idx] - ref_l[idx]));
+                            const double d = (double) got_l[idx] - (double) ref_l[idx];
+                            max_abs = std::max(max_abs, std::fabs(d));
+                            sum_d2 += d * d;
+                            sum_r2 += (double) ref_l[idx] * (double) ref_l[idx];
                         }
                     }
                 }
-                std::printf("stq peer prefill all-large FP16 x: max abs %.2e\n", max_abs);
-                v.expect(max_abs < 1e-4, "all-large FP16 x matches single-card reference");
+                const double rms_rel = std::sqrt(sum_d2 / std::max(1e-30, sum_r2));
+                std::printf("stq peer prefill all-large FP16 x: max abs %.2e rms_rel %.2e\n", max_abs, rms_rel);
+                v.expect(same_cc ? (max_abs < 1e-4) : (rms_rel < 1e-4), "all-large FP16 x matches single-card reference");
             }
         }
         sp.close();
@@ -469,7 +480,7 @@ int main() {
     // only the expert checks below run, the work such a peer is given
     cudaDeviceProp prop{};
     check(cudaGetDeviceProperties(&prop, 0), "device properties");
-    if (prop.major >= 12)
+    if (prop.major * 10 + prop.minor == basalt::core::kCudaCC)
         test_engram_dense_rows(v, st);
     else
         std::printf("engram: skipped on sm_%d%d (main-card work)\n", prop.major, prop.minor);

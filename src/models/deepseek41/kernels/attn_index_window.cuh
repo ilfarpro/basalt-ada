@@ -30,7 +30,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if BASALT_CUDA_CC >= 90
 #include <cooperative_groups.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -219,8 +221,13 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
     }
 }
 
+#if BASALT_CUDA_CC >= 90
 constexpr int kKeyBlocks = 8;                     // a cluster per token
 constexpr int kKeyRows = kIdxDim / kKeyBlocks;     // rows of the key per block, a warp each
+#else
+constexpr int kKeyWarps = 16;                      // single CTA per token on sm_89 (no clusters)
+constexpr int kKeyRowsPerWarp = kIdxDim / kKeyWarps;
+#endif
 
 // Stage: row `o` of the key's projection, one warp; lane l sums the inputs l, l + 32, ... in order.
 __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, const float* x, int o) {
@@ -234,6 +241,7 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
     return warp_sum(acc);
 }
 
+#if BASALT_CUDA_CC >= 90
 // Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position. A cluster
 // of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
 __global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
@@ -276,6 +284,47 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
         put_idx(o, c, comp_ik, (size_t) row, packed);
     }
 }
+#else  // BASALT_CUDA_CC < 90: single-CTA index key kernel for Ada (sm_89) without cluster sync.
+__global__ void __launch_bounds__(32 * kKeyWarps)
+index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
+                 const int32_t* __restrict__ pos, int ratio, float eps,
+                 const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
+                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+    const int t = blockIdx.y;
+    const int row = row_of[t];
+    if (row < 0) return;
+    __shared__ float x[kLatent];
+    __shared__ float y[kIdxDim];
+    __shared__ float red[32];
+    for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = comp_pre[(size_t) t * kLatent + i];
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < kKeyRowsPerWarp; ++r) {
+        const int o = warp * kKeyRowsPerWarp + r;
+        const float p = index_key_row(w, x, o);
+        if (lane == 0) y[o] = p;
+    }
+    __syncthreads();
+    const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
+    const float ss = block_sum(v * v, red);
+    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
+    if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x < kIdxDim) {
+        const int c = threadIdx.x;
+        float o = y[c];
+        if (c >= kIdxDim - kRopeDim) {
+            const int pr = (c - (kIdxDim - kRopeDim)) >> 1;
+            float x0 = y[kIdxDim - kRopeDim + 2 * pr], x1 = y[kIdxDim - kRopeDim + 2 * pr + 1];
+            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[pr]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_idx(o, c, comp_ik, (size_t) row, packed);
+    }
+}
+#endif  // BASALT_CUDA_CC >= 90
 
 }  // namespace
 }  // namespace basalt::models::deepseek41
