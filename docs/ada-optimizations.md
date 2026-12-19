@@ -822,3 +822,74 @@ Upstream `v0.8.0` (`27e02db1b`) moved `qwen4exp` native `Q8_0` dense prefill pro
 
 - **End-to-end verification (`Qwen3.8-FN-UD-Q6_K_XL.basalt`, RTX 4080 SUPER `320 W` solo, `--kv int8`, VRAM `8.9 GiB` + RAM `92.8 GiB`, `0` SSD):**
   - `basalt-bench -p 16384 -t conv -r 1 --seed 7 -- --kv int8`: `pp16384` **`1890 tok/s`** (`16676` tokens in `8823 ms`), `tg conv` **`66.3 tok/s`** (`1055` tokens, accept `72.9%`, draft len `1.86`).
+
+## AVX2 `Q6_K` `bsums[16]` + selective non-VNNI `nt == 1` + `Q8_0` `R=1` sequential streaming (2026-12-19)
+
+Three CPU expert-pool changes targeting `UD-Q6_K_XL` (`Q6_K/Q8_0` layers 0–1 and 3–47, `Q8_0/Q8_0` layer 2, `H=2560`, `FF=640`) on AVX2 CPUs without AVX-512 / AVX-VNNI (`AMD EPYC 7443`, 23 pool workers, ~110 GB/s DDR4, `10.128.1.22`, baseline `17570612a3`):
+
+- **`q6k_dot<NT>` (`src/kernels/cpu/kq_avx2_rows.inc`):** Replaced per-subblock `vpmaddubsw(32, y) + vpsubw` with `block_q8_K::bsums[16]` (`neg_sc32 = -(scales16 << 5)` folded into `kq_acc_i16` in Half 1 for `NT >= 2` and `a0..a3` for `NT == 1`), accumulating into the 8-lane `AccStore<NT, (NT > 2)>`. Added `kq_eval_i256` at the end of Half 1 so GCC evaluates `a0 + a1` before Half 2 instead of spilling `4 × NT` partials across the split (`q6k_dot<4>` stack frame `0x320 → 0x1a0`, eliminating the `nt=3` spill cliff where `q6_K` dropped from `17.2 → 14.2 µs` on 23-thread cold DRAM). Bitwise identical across `NT = 1..8` and `_base` vs `_vnni`; differs from `ggml` only in the last float bits.
+- **Selective non-VNNI `nt == 1` routing (`src/kernels/cpu/native_expert.cpp`):** `kq256_use_type` routes `GGML_TYPE_Q6_K` (and mixed K-quant pairs containing `Q6_K`) for all `nt >= 1` on every AVX2 CPU for width invariance. On non-AVX-512 non-VNNI CPUs it routes `nt == 1` only for measured winners (`Q2_K`, `Q6_K`, `Q5_0`, `Q5_1`, `Q8_0`), leaving `Q3_K` (`0.96×`), `Q4_K` (`0.89×`), and `Q5_K` (`0.93×`) on `ggml`. AVX-VNNI keeps routing all 8 formats at `nt == 1`.
+- **`rows_q8_0<NT>` (`src/kernels/cpu/kq_avx2_rows.inc`):** Replaced `R=2` (`nt=1..2` in baseline) with a single-row `R=1` loop (`q8_0_dot<NT, Packed>`) for all `NT = 1..8`, keeping each worker on one contiguous DRAM stream instead of interleaving strided `680 B` rows. Bit-exact against `ggml`.
+
+**Evaluated and rejected alternatives:**
+1. **`q6k_dot` per-block `hsum_i32_8` + scalar `_mm_fmadd_ss`:** regressed `-4%..-11%` vs baseline on EPYC 7443 (`169.6 → 191.4 µs` at `nt=1`) due to XMM↔GPR round-trips.
+2. **`q8_0` `abs(qy)` sign-flip:** not bit-exact when `qx == -128 && qy < 0` (int8 negation wraparound); rejected.
+3. **`rows_q8_0` `R=2`/`R=3` multi-row striping:** won 1-thread L1/L2-hot microbench (`+4–11%`), but created 46–69 concurrent strided DRAM streams across 23 cores, collapsing DDR4 bandwidth `-26%..-41%` on cold DRAM (`22.6–28.2 µs` vs `17.4–19.9 µs` at `R=1`) and regressing `tg struct` (`179.76 → 177.18 tok/s`, `T=8` `38.90 → 39.80 ms`).
+
+- **Parity & hygiene (`10.128.1.22`):**
+  - `kq_cpu_rows_test --bench`: `0` failures (`memcmp == 0` vs `ggml` for the 7 bit-exact formats; `Q6_K` bitwise width/position/ISA invariant, `error / sum|terms|` vs double `1.83e-8..3.04e-8`, boundary extremes pass).
+  - `ctest --test-dir build -L cpu -j12`: `162/162` passed.
+  - `CUDA_VISIBLE_DEVICES=0 build/native_expert_parity --synthetic q6_K/q8_0 q4_K/q5_1 q5_K/q8_0 q8_0/q8_0`: `0` failures, `0` width-invariance diffs.
+  - `tools/check_stderr_logging.sh` & `tools/check_model_layering.sh`: passed.
+
+### Microbenchmarks (EPYC 7443, non-VNNI AVX2)
+
+**1-thread `kq_cpu_rows_test --bench` (median of 5):**
+
+| shape / format | `nt=1` | `nt=2` | `nt=3` | `nt=4` | `nt=5` | `nt=6` | `nt=7` | `nt=8` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `q6_K 1024×5120` base `17570612a3` (µs) | 169.6 | 258.8 | 337.4 | 415.6 | 494.8 | 573.4 | 656.8 | 791.1 |
+| `q6_K 1024×5120` cand (µs) | **156.0** | **201.9** | **256.9** | **323.9** | **370.8** | **433.4** | **486.8** | **553.5** |
+| `q6_K 1024×5120` cand / base (vs `ggml`) | 1.09× (1.19×) | 1.28× (1.83×) | 1.31× (2.13×) | 1.28× (2.25×) | 1.33× (2.46×) | 1.32× (2.52×) | 1.35× (2.63×) | **1.43× (2.64×)** |
+| `q6_K 640×2560` cand (µs, vs `ggml`) | 49.7 (1.20×) | 64.7 (1.82×) | 82.8 (2.13×) | 104.6 (2.24×) | 120.0 (2.44×) | 135.6 (2.59×) | 150.6 (2.71×) | 174.2 (2.68×) |
+| `q8_0 1024×5120` base `17570612a3` (µs) | 164.4 | 287.9 | 383.8 | 498.1 | 609.6 | 734.7 | 849.4 | 972.1 |
+| `q8_0 1024×5120` cand `R=1` (µs, vs `ggml`) | 168.9 (1.08×) | 275.7 (1.33×) | 381.3 (1.43×) | 497.3 (1.45×) | 613.3 (1.47×) | 737.0 (1.46×) | 848.6 (1.48×) | 969.0 (1.48×) |
+| `q8_0 2560×640` cand `R=1` (µs, vs `ggml`) | 56.0 (1.23×) | 90.8 (1.50×) | 127.2 (1.60×) | 164.2 (1.66×) | 199.3 (1.70×) | 233.5 (1.75×) | 266.7 (1.79×) | 303.0 (1.80×) |
+
+**23-thread cold-DRAM ABBA (`base1, cand1, cand2, base2`, mean of 2 arms per side):**
+
+| bench | `nt=1` | `nt=2` | `nt=3` | `nt=4` | `nt=5` | `nt=6` | `nt=7` | `nt=8` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `split q6_K 640×2560` base (µs) | 13.03 | 14.42 | 14.40 | 14.18 | 14.53 | 15.02 | 15.73 | 17.73 |
+| `split q6_K 640×2560` cand (µs) | 12.22 | 14.53 | 14.17 | 14.52 | 14.80 | 14.92 | 15.24 | **15.97** |
+| `split q8_0 2560×640` base (µs) | 20.27 | **25.71** | 18.54 | 18.14 | 18.54 | 18.86 | 19.04 | 19.80* |
+| `split q8_0 2560×640` cand (µs) | **16.93 (−16.5%)** | **17.28 (−32.8%)** | **17.72 (−4.4%)** | **17.29 (−4.7%)** | 18.08 | 18.66 | 18.77 | 19.69 |
+| `pool_ab 567 MB` base (µs/exp) | 54.78 | **79.26** | 75.79 | 77.50 | 82.01 | 88.89 | 94.13 | 103.78 |
+| `pool_ab 567 MB` cand (µs/exp) | **53.11 (−3.1%)** | **64.99 (−18.0%)** | **71.71 (−5.4%)** | **75.53 (−2.5%)** | **79.18 (−3.5%)** | **84.99 (−4.4%)** | 93.96 (−0.2%) | 102.89 (−0.9%) |
+
+`*` `split_base base1 nt=8` had one outlier (`32.68 µs`); `base2 nt=8` was `19.80 µs`.
+
+### Paired KLD (`Qwen3.8-FN-UD-Q6_K_XL.basalt` vs `flashnext-bf16-base.kld`, `T=3`, no adapt)
+
+100 chunks (`25,500` rows, `2163` main slots, `0.0 GiB` SSD, `--adapt-swaps 0 --peer-adapt-swaps 0`):
+
+| arm | PPL | KLD mean | KLD median | KLD p99 | KLD max | same top-1 | `decode ms/chunk` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| base `17570612a3` | 3.2874 ± 0.0434 | 0.02192 | 0.00457 | 0.2634 | 2.7271 | 95.06% | 3741 |
+| cand (bit-identical `Q6_K`) | 3.2866 ± 0.0433 | 0.02173 | 0.00452 | 0.2434 | 5.1422 | 95.28% | 3760 (first cand `R=3`) / **3656** (final `R=1`, 5-chunk) |
+
+- **Paired (`cand − base`, 25,500 rows, 1.96·SE):** `dKLD = −0.000188 ± 0.000710` (95% CI `[−0.000899, +0.000522]`), `dNLL = −0.000229 ± 0.002608`, `dTop-1 = +0.216% ± 0.243%` — **lossless**. (`cand` vs `base` agrees on `24431/25500` top-1 tokens; `max |dKLD| = 4.53` from ~1-ULP `Q6_K` rounding flipping rare top-10 MoE router ties.)
+- **5-chunk bit-identity check (`kld_check5` vs first 5 chunks of `kld_cand/rows.tsv`):** **0 diffs** (confirms the 100-chunk KLD applies bit-for-bit to the final `R=1` + `kq_eval_i256` binary).
+
+### End-to-end 2-GPU ABBA (`17570612a3` vs final cand)
+
+Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800` (4 arms `A1, B1, B2, A2`, RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, identical placement `2105` main / `8.71 GiB` + `3583` peer / `14.8 GiB` + RAM `78.2 GiB`, `0.0 GiB` SSD, `23` pool workers):
+
+| fixture | A mean (`A1 r1,r2; A2 r1,r2`) | B mean (`B1 r1,r2; B2 r1,r2`) | delta B vs A | notes |
+|---|---|---|---|---|
+| `pp16384` | `3533.0 tok/s` (`3436, 3631; 3431, 3634`) | `3528.4 tok/s` (`3414, 3634; 3431, 3636`) | −0.13% (flat) | — |
+| `tg struct` (`temp=0`, `7230` tok) | `179.76 tok/s` (`181.31, 177.28; 177.74, 182.72`) · `43.15 ms/w` · `mix_v 38.91` | **`183.56 tok/s`** (`182.79, 184.53; 184.59, 182.33`) · **`42.21 ms/w`** · **`mix_v 38.23`** | **+2.11% tok/s · −2.18% ms/w · −1.75% mix_v** | `meanT 7.891 vs 7.883`; `T=8` `39.19 → 38.48 ms` (**−1.80%**, 93–94% share) |
+| `tg prose` (sampled) | `103.61 tok/s` · `21.27 ms/w` · `mix_v 18.62` | `103.12 tok/s` · **`21.09 ms/w`** · **`mix_v 18.32`** | −0.48% tok/s · **−0.87% ms/w · −1.58% mix_v** | `meanT 2.833 vs 2.858`; `verify_ms_by_t`: `T=3` **−2.74%**, `T=4` **−3.99%**, `T=6` **−4.59%**, `T=7` **−9.75%** (`T=1` −0.32%, `T=2` +0.06%) |
+| `tg conv` (sampled)* | `99.11 tok/s` · `22.74 ms/w` · `mix_v 20.00` | `108.36 tok/s` · `24.90 ms/w` · `mix_v 22.19` | +9.33% tok/s · +9.54% ms/w* | *diverged text after 1-ULP `Q6_K` flip: `1195` vs `998` toks, `meanT 3.24 vs 2.77`, `T=1..3` `+2.11/+1.70/+1.61%`, `batch adapt` `8.23` vs `7.92/8.09` CPU experts/layer-window |
+
+`*` The `+9.33%` `tg conv` `tok/s` headline and `+1.6..+2.1%` `T=1..3` `verify_ms_by_t` shift are confounded by the sampled sequence divergence (`meanT 3.24` vs `2.77` and slightly higher CPU-miss share `8.23` vs `7.92/8.09` experts/layer-window in `B1/B2`). Fixed-sequence `T=3` (`kld_check5` vs `kld_base`) improved `3741 → 3656 ms/chunk` (`−2.28%`), and deterministic `tg struct` (`temp=0`, `7230` tokens) improved `+2.11% tok/s` / `−2.18% ms/w`.

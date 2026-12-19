@@ -1,6 +1,7 @@
 // include/basalt/kernels/cpu/kq_avx2.hpp - AVX-2 and AVX-VNNI multi-token dot products for K-quant, Q5_0, Q5_1, and
-// Q8_0 expert rows, bit-exact against ggml-cpu's vec_dot for every token.  See src/kernels/cpu/kq_avx2.cpp and
-// src/kernels/cpu/kq_avx2_vnni.cpp.
+// Q8_0 expert rows, bit-exact against ggml-cpu's vec_dot for every token except Q6_K, whose blocks sum exactly in
+// integers through block_q8_K::bsums and match each other bit for bit at any token count.  See
+// src/kernels/cpu/kq_avx2.cpp and src/kernels/cpu/kq_avx2_vnni.cpp.
 #pragma once
 
 #include <cstddef>

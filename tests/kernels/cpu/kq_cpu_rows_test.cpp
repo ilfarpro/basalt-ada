@@ -86,6 +86,55 @@ std::vector<float> dequant_act(ggml_type act_type, const uint8_t* act, int cols)
     return out;
 }
 
+// Q6_K: replaces `ref` (ggml's single-token dots) by the kernel's own one-token results, after checking both against a
+// double-precision dot of the dequantized weights and the Q8_K activations, normalized by the row's sum of |terms|.
+int rebase_q6k_reference(const char* tag, KqRowsFn fn, const std::vector<uint8_t>& w, size_t rb, int rows, int cols,
+                         const std::vector<std::vector<uint8_t>>& acts, const void* const* ap, int nt,
+                         std::vector<float>& ref) {
+    const auto* qt = ggml_get_type_traits(GGML_TYPE_Q6_K);
+    std::vector<float> ggml_ref = ref;
+    for (int t = 0; t < nt; ++t) {
+        float* o1[1] = {ref.data() + (size_t) t * rows};
+        fn((int) GGML_TYPE_Q6_K, w.data(), rb, cols, ap + t, 1, o1, 0, rows);
+    }
+    std::vector<std::vector<float>> xa((size_t) nt);
+    for (int t = 0; t < nt; ++t) xa[(size_t) t] = dequant_act(GGML_TYPE_Q8_K, acts[(size_t) t].data(), cols);
+    std::vector<float> wf((size_t) cols);
+    double worst_new = 0.0, worst_ggml = 0.0, worst_diff = 0.0, max_abs = 0.0, max_rel = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        qt->to_float(w.data() + (size_t) r * rb, wf.data(), cols);
+        for (int t = 0; t < nt; ++t) {
+            double acc = 0.0, mass = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                const double term = (double) wf[(size_t) c] * (double) xa[(size_t) t][(size_t) c];
+                acc += term;
+                mass += std::fabs(term);
+            }
+            const size_t idx = (size_t) t * rows + r;
+            const double e_new = std::fabs((double) ref[idx] - acc), e_ggml = std::fabs((double) ggml_ref[idx] - acc);
+            const double e_diff = std::fabs((double) ref[idx] - (double) ggml_ref[idx]);
+            const double m = mass > 0.0 ? mass : 1.0;
+            worst_new = std::max(worst_new, e_new / m);
+            worst_ggml = std::max(worst_ggml, e_ggml / m);
+            worst_diff = std::max(worst_diff, e_diff / m);
+            max_abs = std::max(max_abs, e_diff);
+            max_rel = std::max(max_rel, e_diff / std::max(1.0, std::fabs(acc)));
+        }
+    }
+    const bool ok = worst_new <= 1e-6 && worst_diff <= 1e-6;
+    if (cols != 256) {
+        std::printf("  Q6_K   [%-4s] cols=%d: kernel vs ggml dot max_abs=%.3e max_rel=%.3e; error / sum|terms| vs double: "
+                    "kernel %.2e, ggml %.2e  %s\n",
+                    tag, cols, max_abs, max_rel, worst_new, worst_ggml, ok ? "ok" : "FAIL");
+    }
+    if (!ok) {
+        std::printf("FAIL Q6_K[%s] rows=%d cols=%d: kernel %.3e / diff %.3e of sum|terms| exceeds 1e-6\n", tag, rows, cols,
+                    worst_new, worst_diff);
+        return 1;
+    }
+    return 0;
+}
+
 int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int cols, uint32_t seed) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const auto* qt = ggml_get_type_traits(type);
@@ -104,6 +153,9 @@ int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int c
     }
 
     int failures = 0;
+    // Q6_K sums every block's integer dot exactly and rounds once per block and token, so its bits are the kernel's own
+    // one-token bits at every width; ggml's lane-wise float order differs in the last bits only.
+    if (type == GGML_TYPE_Q6_K) failures += rebase_q6k_reference(tag, fn, w, rb, rows, cols, acts, ap, kMaxNt, ref);
     constexpr float kSentinel = -9876.5f;
     const int nts[] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13};
     for (int nt : nts) {
@@ -215,8 +267,8 @@ int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int c
         }
     }
 
-    if (cols == 2304) {
-        std::printf("  %-6s [%-4s] cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref "
+    if (cols != 256) {
+        std::printf("  %-6s [%-4s] cols=%d: width+position invariant, bit-exact vs reference (ggml, Q6_K: own 1-token); vs double ref "
                     "max_abs=%.3e max_rel=%.3e\n",
                     ggml_type_name(type), tag, cols, max_abs, max_rel);
     }
@@ -263,6 +315,202 @@ int test_q8_0_extremes(const char* tag, KqRowsFn fn) {
     return 0;
 }
 
+// Q6_K boundary blocks built byte by byte: block_q6_K = {ql[128], qh[64], int8 scales[16], half d} (210 B), block_q8_K =
+// {float d, int8 qs[256], int16 bsums[16]} (292 B).  The kernel folds the -32 weight bias through bsums, so the cases
+// that matter are the largest products and sums (6-bit codes 0 and 63, scales -128 / 127, activations -128 / +-127) and
+// weights that are exactly zero against maximal biased activations, where the folded terms must cancel to exact 0.
+constexpr size_t kQ6Bytes = 210, kQ8kBytes = 292;
+
+void q6_block(uint8_t* b, uint8_t ql, uint8_t qh, const int8_t* scales, float d) {
+    std::memset(b, ql, 128);
+    std::memset(b + 128, qh, 64);
+    std::memcpy(b + 192, scales, 16);
+    const uint16_t h = ggml_fp32_to_fp16(d);
+    std::memcpy(b + 208, &h, 2);
+}
+
+void q8k_block(uint8_t* b, const int8_t* qs, float d) {
+    std::memcpy(b, &d, 4);
+    std::memcpy(b + 4, qs, 256);
+    int16_t bsums[16];
+    for (int s = 0; s < 16; ++s) {
+        int sum = 0;
+        for (int j = 0; j < 16; ++j) sum += qs[16 * s + j];
+        bsums[s] = (int16_t) sum;
+    }
+    std::memcpy(b + 4 + 256, bsums, sizeof bsums);
+}
+
+double q6_block_ref(const uint8_t* w, const uint8_t* a) {
+    uint16_t hh;
+    std::memcpy(&hh, w + 208, 2);
+    float dy;
+    std::memcpy(&dy, a, 4);
+    long long isum = 0;
+    for (int half = 0; half < 2; ++half)
+        for (int l = 0; l < 32; ++l)
+            for (int g = 0; g < 4; ++g) {
+                const int ql = w[64 * half + 32 * (g & 1) + l] >> (4 * (g >> 1)) & 0xF;
+                const int qh = w[128 + 32 * half + l] >> (2 * g) & 3;
+                const int q = (ql | (qh << 4)) - 32;
+                const int idx = 128 * half + 32 * g + l;
+                const int sc = (int8_t) w[192 + 8 * half + 2 * g + l / 16];
+                isum += (long long) sc * q * (int8_t) a[4 + idx];
+            }
+    return (double) ggml_fp16_to_fp32(hh) * (double) dy * (double) isum;
+}
+
+int test_q6k_extremes(const char* tag, KqRowsFn fn) {
+    constexpr int nb = 8, cols = nb * 256, rows = 6, kTok = 8;
+    int failures = 0;
+    int8_t sc_lo[16], sc_hi[16], sc_alt[16];
+    for (int i = 0; i < 16; ++i) {
+        sc_lo[i] = -128;
+        sc_hi[i] = 127;
+        sc_alt[i] = (i & 1) ? 127 : -128;
+    }
+    const float dys[nb] = {1.0f, 0.5f, 1e-3f, 3.0f, 0.25f, 7.0f, 1e-2f, 0.125f};
+    auto make_acts = [&](int pattern, std::vector<uint8_t>& a) {
+        a.assign((size_t) nb * kQ8kBytes, 0);
+        for (int i = 0; i < nb; ++i) {
+            int8_t qs[256];
+            for (int j = 0; j < 256; ++j) {
+                switch (pattern) {
+                    case 0: qs[j] = 127; break;
+                    case 1: qs[j] = -127; break;
+                    case 2: qs[j] = -128; break;
+                    default: qs[j] = (j & 1) ? 127 : -128; break;
+                }
+                if (pattern == 4) qs[j] = (i & 1) ? 127 : -127;
+            }
+            q8k_block(a.data() + (size_t) i * kQ8kBytes, qs, dys[i]);
+        }
+    };
+    const int kPatterns = 5;
+    std::vector<std::vector<uint8_t>> acts((size_t) kPatterns);
+    for (int p = 0; p < kPatterns; ++p) make_acts(p, acts[(size_t) p]);
+
+    struct Case { const char* name; uint8_t ql, qh; bool zero_weights; };
+    const Case cases[] = {{"all-zero weights (code 32)", 0x00, 0xAA, true},
+                          {"max code 63", 0xFF, 0xFF, false},
+                          {"min code 0", 0x00, 0x00, false}};
+    const int8_t* scs[3] = {sc_lo, sc_hi, sc_alt};
+    for (const Case& cs : cases) {
+        std::vector<uint8_t> w((size_t) rows * nb * kQ6Bytes);
+        for (int r = 0; r < rows; ++r)
+            for (int i = 0; i < nb; ++i)
+                q6_block(w.data() + ((size_t) r * nb + i) * kQ6Bytes, cs.ql, cs.qh, scs[r % 3], (r < 3) ? 1.0f : 0.0625f);
+        const void* ap[kTok];
+        for (int t = 0; t < kTok; ++t) ap[t] = acts[(size_t) (t % kPatterns)].data();
+        std::vector<float> one((size_t) kTok * rows), wide((size_t) kTok * rows);
+        for (int t = 0; t < kTok; ++t) {
+            float* o1[1] = {one.data() + (size_t) t * rows};
+            fn((int) GGML_TYPE_Q6_K, w.data(), (size_t) nb * kQ6Bytes, cols, ap + t, 1, o1, 0, rows);
+        }
+        for (int nt : {2, 4, 8}) {
+            std::fill(wide.begin(), wide.end(), -1.f);
+            float* op[kTok];
+            for (int t = 0; t < kTok; ++t) op[t] = wide.data() + (size_t) t * rows;
+            fn((int) GGML_TYPE_Q6_K, w.data(), (size_t) nb * kQ6Bytes, cols, ap, nt, op, 0, rows);
+            for (int t = 0; t < nt; ++t)
+                if (std::memcmp(op[t], one.data() + (size_t) t * rows, rows * sizeof(float)) != 0) {
+                    std::printf("FAIL Q6_K[%s] extremes '%s': nt=%d token %d differs from the one-token result\n", tag,
+                                cs.name, nt, t);
+                    ++failures;
+                }
+        }
+        double worst = 0.0;
+        for (int t = 0; t < kTok; ++t)
+            for (int r = 0; r < rows; ++r) {
+                double ref = 0.0;
+                for (int i = 0; i < nb; ++i)
+                    ref += q6_block_ref(w.data() + ((size_t) r * nb + i) * kQ6Bytes,
+                                        acts[(size_t) (t % kPatterns)].data() + (size_t) i * kQ8kBytes);
+                const float got = one[(size_t) t * rows + r];
+                if (cs.zero_weights) {
+                    if (r % 3 != 2) {
+                        if (got != 0.0f) {
+                            std::printf("FAIL Q6_K[%s] extremes '%s': token %d row %d = %g, want exact 0\n", tag,
+                                        cs.name, t, r, (double) got);
+                            ++failures;
+                        }
+                    } else {
+                        // Alternating sub-block scales fold opposite-sign bias into separate int32 lanes, leaving
+                        // float cancellation rounding bounded by the summed bias magnitude.
+                        double bias_mass = 0.0;
+                        const float xd_r = (r < 3) ? 1.0f : 0.0625f;
+                        for (int i = 0; i < nb; ++i)
+                            bias_mass += (double) xd_r * (double) dys[i] * 16.0 * 128.0 * 32.0 * 16.0 * 128.0;
+                        if (std::fabs((double) got) > 1e-6 * bias_mass) {
+                            std::printf("FAIL Q6_K[%s] extremes '%s': token %d row %d = %g (mass %g)\n", tag,
+                                        cs.name, t, r, (double) got, bias_mass);
+                            ++failures;
+                        }
+                    }
+                } else {
+                    double mass = 0.0;
+                    const float xd_r = (r < 3) ? 1.0f : 0.0625f;
+                    const double qmag = cs.ql == 0xFF ? 31.0 : 32.0;
+                    for (int i = 0; i < nb; ++i)
+                        mass += (double) xd_r * (double) dys[i] * 16.0 * 128.0 * qmag * 16.0 * 128.0;
+                    worst = std::max(worst, std::fabs((double) got - ref) / std::max(mass, std::fabs(ref)));
+                }
+            }
+        if (!cs.zero_weights && worst > 1e-6) {
+            std::printf("FAIL Q6_K[%s] extremes '%s': max rel vs double %.3e\n", tag, cs.name, worst);
+            ++failures;
+        }
+    }
+    // an all-zero activation block (d = 0, codes and sums 0) contributes exactly nothing
+    {
+        std::vector<uint8_t> w((size_t) rows * nb * kQ6Bytes), a((size_t) nb * kQ8kBytes, 0);
+        std::mt19937 rng(5);
+        for (uint8_t& v : w) v = (uint8_t) rng();
+        for (int r = 0; r < rows; ++r)
+            for (int i = 0; i < nb; ++i) {
+                const uint16_t h = ggml_fp32_to_fp16(0.5f);
+                std::memcpy(w.data() + ((size_t) r * nb + i) * kQ6Bytes + 208, &h, 2);
+            }
+        const void* ap[4] = {a.data(), a.data(), a.data(), a.data()};
+        std::vector<float> got((size_t) 4 * rows, -1.f);
+        float* op[4];
+        for (int t = 0; t < 4; ++t) op[t] = got.data() + (size_t) t * rows;
+        fn((int) GGML_TYPE_Q6_K, w.data(), (size_t) nb * kQ6Bytes, cols, ap, 4, op, 0, rows);
+        for (float v : got)
+            if (v != 0.0f) {
+                std::printf("FAIL Q6_K[%s] all-zero activation blocks: %g, want exact 0\n", tag, (double) v);
+                ++failures;
+                break;
+            }
+    }
+    return failures;
+}
+
+// The AVX2 and AVX-VNNI builds of a Q6_K row kernel must agree bit for bit at every width.
+int test_q6k_isa_equal(int rows, int cols, uint32_t seed) {
+    const size_t rb = ggml_row_size(GGML_TYPE_Q6_K, cols);
+    const auto w = quantize_rows(GGML_TYPE_Q6_K, rows, cols, seed);
+    const auto acts = quantize_acts(GGML_TYPE_Q8_K, 8, cols, seed + 1);
+    const void* ap[8];
+    for (int t = 0; t < 8; ++t) ap[t] = acts[(size_t) t].data();
+    int failures = 0;
+    for (int nt = 1; nt <= 8; ++nt) {
+        std::vector<float> a((size_t) 8 * rows), b((size_t) 8 * rows);
+        float *pa[8], *pb[8];
+        for (int t = 0; t < 8; ++t) {
+            pa[t] = a.data() + (size_t) t * rows;
+            pb[t] = b.data() + (size_t) t * rows;
+        }
+        kq256_rows_base((int) GGML_TYPE_Q6_K, w.data(), rb, cols, ap, nt, pa, 0, rows);
+        kq256_rows_vnni((int) GGML_TYPE_Q6_K, w.data(), rb, cols, ap, nt, pb, 0, rows);
+        if (std::memcmp(a.data(), b.data(), (size_t) nt * rows * sizeof(float)) != 0) {
+            std::printf("FAIL Q6_K base vs vnni rows=%d cols=%d nt=%d\n", rows, cols, nt);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 int test_kq256_gu(const char* tag, KqGuFn fn, ggml_type type, int rows, int cols, uint32_t seed) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const size_t rb = ggml_row_size(type, cols);
@@ -288,6 +536,22 @@ int test_kq256_gu(const char* tag, KqGuFn fn, ggml_type type, int rows, int cols
     }
 
     int failures = 0;
+    if (type == GGML_TYPE_Q6_K) {
+        // Q6_K: bitwise equal to the kernel's own one-token results at every width, and within float rounding of ggml's
+        std::vector<float> one((size_t) kMaxNt * rows);
+        for (int t = 0; t < kMaxNt; ++t) {
+            float* o1[1] = {one.data() + (size_t) t * rows};
+            fn((int) type, blob.data(), rb, wg.size(), cols, ap + t, 1, o1, 0, rows);
+        }
+        double worst = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i)
+            worst = std::max(worst, std::fabs((double) one[i] - (double) ref[i]) / std::max(1.0, std::fabs((double) ref[i])));
+        if (worst > 1e-3) {
+            std::printf("FAIL kq256_gu_rows[%s] Q6_K one-token vs ggml: max rel %.3e\n", tag, worst);
+            ++failures;
+        }
+        ref = one;
+    }
     constexpr float kSentinel = -4321.25f;
     for (int nt : {0, 1, 2, 4, 5, 7, 8, 10}) {
         std::vector<float> got((size_t) kMaxNt * rows, kSentinel);
@@ -362,6 +626,34 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
     }
 
     int failures = 0;
+    if (gu_type == GGML_TYPE_Q6_K || up_type == GGML_TYPE_Q6_K || d_type == GGML_TYPE_Q6_K) {
+        // A Q6_K layer: the reference is the dispatch's own one-token output (every width must reproduce it bit for bit),
+        // checked against ggml's single-token dots within float rounding.
+        double worst = 0.0;
+        for (int t = 0; t < kNT; ++t) {
+            std::vector<float> ff1((size_t) n_ff), out1((size_t) n_embd);
+            float* ffp1[1] = {ff1.data()};
+            float* outp1[1] = {out1.data()};
+            native_gu_rows(f, blob.data(), ap + t, 1, ffp1, 0, n_ff);
+            native_down_rows(f, blob.data(), hp + t, 1, outp1, 0, n_embd);
+            for (int r = 0; r < n_ff; ++r) {
+                const float want = ref_ff[(size_t) t * n_ff + r];
+                worst = std::max(worst, std::fabs((double) ff1[(size_t) r] - want) / std::max(1.0, std::fabs((double) want)));
+            }
+            for (int r = 0; r < n_embd; ++r) {
+                const float want = ref_out[(size_t) t * n_embd + r];
+                worst = std::max(worst,
+                                 std::fabs((double) out1[(size_t) r] - want) / std::max(1.0, std::fabs((double) want)));
+            }
+            std::memcpy(ref_ff.data() + (size_t) t * n_ff, ff1.data(), (size_t) n_ff * sizeof(float));
+            std::memcpy(ref_out.data() + (size_t) t * n_embd, out1.data(), (size_t) n_embd * sizeof(float));
+        }
+        if (worst > 1e-3) {
+            std::printf("FAIL native Q6_K layer %s/%s/%s one-token vs ggml: max rel %.3e\n", ggml_type_name(gu_type),
+                        ggml_type_name(up_type), ggml_type_name(d_type), worst);
+            ++failures;
+        }
+    }
     for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
         std::vector<float> got_ff((size_t) nt * n_ff), got_out((size_t) nt * n_embd);
         float* ffp[kNT];
@@ -387,20 +679,15 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
     return failures;
 }
 
-void run_bench() {
+void bench_types(const std::vector<ggml_type>& types, int rows, int cols, const char* title) {
     const bool vnni = cpu_avxvnni_ok();
-    const int rows = 1024;
-    const int cols = 5120;
-    std::printf("\n=== AVX2 / AVX-VNNI Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
-                rows, cols);
+    std::printf("\n=== %s (rows=%d, cols=%d, 1 thread, median of 5) ===\n", title, rows, cols);
     if (vnni) {
         std::printf("%-8s %4s %10s %10s %10s %10s %9s %9s\n", "Format", "nt", "ggml_us", "avx2_base", "avx_vnni",
                     "vnni_GB/s", "vs_ggml", "vs_base");
     } else {
         std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "avx2_base", "base_GB/s", "vs_ggml");
     }
-    const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
-                               GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
     for (ggml_type type : types) {
         const auto* tc = ggml_get_type_traits_cpu(type);
         const size_t rb = ggml_row_size(type, cols);
@@ -414,7 +701,7 @@ void run_bench() {
         for (int t = 0; t < 8; ++t) op[t] = out.data() + (size_t) t * rows;
 
         for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
-            const int reps = nt <= 2 ? 8 : 4;
+            const int reps = std::max(nt <= 2 ? 8 : 4, (int) (32e6 / weight_bytes));
             kq256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
             if (vnni) kq256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
             std::vector<double> g_us, b_us, v_us;
@@ -458,6 +745,15 @@ void run_bench() {
     }
 }
 
+void run_bench() {
+    bench_types({GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0,
+                 GGML_TYPE_Q5_1, GGML_TYPE_Q8_0},
+                1024, 5120, "AVX2 / AVX-VNNI multi-token K-quant / Q5_0 / Q5_1 / Q8_0 microbench");
+    // Flash Next decode geometry: Q6_K gate/up (640 rows of 2560) and Q8_0 down (2560 rows of 640)
+    bench_types({GGML_TYPE_Q6_K}, 640, 2560, "Q6_K gate or up, expert decode geometry");
+    bench_types({GGML_TYPE_Q8_0}, 2560, 640, "Q8_0 down, expert decode geometry");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -485,6 +781,21 @@ int main(int argc, char** argv) {
         }
         failures += test_rows_type("disp", kq256_rows, t, 29, 2304, 70 + (uint32_t) t);
     }
+    // the experts' own decode geometry: Q6_K gate/up rows of 2560, Q8_0 down rows of 640
+    failures += test_rows_type("base", kq256_rows_base, GGML_TYPE_Q6_K, 640, 2560, 80);
+    failures += test_rows_type("disp", kq256_rows, GGML_TYPE_Q6_K, 640, 2560, 81);
+    failures += test_rows_type("base", kq256_rows_base, GGML_TYPE_Q8_0, 2560, 640, 82);
+    failures += test_rows_type("disp", kq256_rows, GGML_TYPE_Q8_0, 2560, 640, 83);
+    if (vnni) {
+        failures += test_rows_type("vnni", kq256_rows_vnni, GGML_TYPE_Q6_K, 640, 2560, 80);
+        failures += test_rows_type("vnni", kq256_rows_vnni, GGML_TYPE_Q8_0, 2560, 640, 82);
+        failures += test_q6k_isa_equal(37, 256, 90);
+        failures += test_q6k_isa_equal(29, 2304, 91);
+        failures += test_q6k_isa_equal(640, 2560, 92);
+    }
+    failures += test_q6k_extremes("base", kq256_rows_base);
+    if (vnni) failures += test_q6k_extremes("vnni", kq256_rows_vnni);
+    failures += test_q6k_extremes("disp", kq256_rows);
 
     failures += test_q8_0_extremes("base", kq256_rows_base);
     if (vnni) failures += test_q8_0_extremes("vnni", kq256_rows_vnni);
