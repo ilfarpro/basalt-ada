@@ -11,13 +11,21 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and benc
 
 - **Upstream:** Synced with upstream `v0.8.0` (`bb70ebecd`, 598 commits since `v0.7.3`) on branch `sync/v0.8.0`; pending `sm_89` build and `ctest` verification on `10.128.1.23`.
 - **2-GPU perf (`UD-Q4_K_XL`, 4080 SUPER 320 W + 5060 Ti 180 W):** `conv` `126.5 tok/s` (`18.55 ms/w` `ver+dr`), `struct` `271.1 tok/s` (`28.32 ms/w` `ver+dr`), `prose` `122.9 tok/s` (`17.73 ms/w` `ver+dr`), `pp16384` `4531 tok/s`.
+- **2-GPU perf (`UD-Q6_K_XL`, 4080 SUPER 320 W + 5060 Ti 180 W, EPYC 7443 110 GB/s RAM, `v0.8.0`):** `conv` `98.5–99.7 tok/s` (`23.2 ms/w`), `struct` `181.4–189.4 tok/s` (`41.1–42.7 ms/w`), `prose` `96.9–99.9 tok/s` (`21.3 ms/w`); `0` SSD spills, 100% 2 MiB huge pages, `CPU-late` = 40–49% of `verify`.
 - **Tests (`sm_89` + `5060 Ti` peer):** `-L gpu` green (`CUDA_VISIBLE_DEVICES=0`); peer suite 6/7 green (`window_gemm_two_gpu` skips on mixed CC); `-L cpu` green except `platform_cpu_test` (won't fix) and `pdl_order` (skips on `sm_89`).
 
 ## Open work
 
-1. **Ada (`sm_89`) main-GPU decode optimizations** (2026-12-11 `nsys` audit on 4080 SUPER; closed: GDN `k_mid`, QSA `dense_tc`, LM head `q80p_vhead`, `gdn_commit_lazy`, `ffn_down_shexp`, `Q8_0` routed `down` `row_dot_80_sub16` — −26.4% kernel / −1.28 ms/w raw on `Q5_K_XL`, hidden off 2-GPU critical path behind peer/CPU).
-2. **FP8 HC decode/prefill (`hc_fp8_mix.cu`, `fp8_gemm.cu`):** Gated `#if BASALT_CUDA_CC >= 120` (Ada uses native `hc8` int8 and refuses FP8 HC packs). Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` path (only affects 2048-wide `A3B` packs; Flash Next uses `hc8`).
-3. **Deferred:** Multi-chunk cache-plan width alignment (remainder of `hc_down` width-invariance; low priority vs decode speedups).
+1. **`UD-Q6_K_XL` 2-GPU decode optimizations (2026-12-19 audit, ranked by impact, lossless):**
+   - **Peer cross-layer adaptation & anti-thrash (`peer_experts.cpp`, `tier_balance.hpp`, `tier_rank.hpp`):** Enable class-safe cross-layer peer swaps so cold late layers (`L44–L47`) donate slots to starving early/mid layers (`L0`, `L15–L23`), price CPU-miss cost + isolated `L2` (`5.22 MB` `Q8_0/Q8_0`) in initial `tier_balance`, and add hysteresis/profile tiebreak in `PeerExperts::adapt` to stop steady-state peer copy ping-pong (~1,400 blobs/2 s).
+   - **L3/CCX-grouped `ExpertPool` (`mode_ = 9`) + `CpuWarm` L3 prefetch (`pool.cpp`, `expert_resources.cpp`, `cpu_warm.cpp`):** Call `split_by_groups(cpu_l3_groups())` in `qwen4exp`, unblock `CpuWarm` for mixed-blob-size packs (per-layer `bytes`/`down_off` instead of `f.bytes == lay.fmt[0].bytes`), and prefetch top-2..4 predicted next-layer CPU experts into local CCX L3 during the `160–220 µs` inter-layer CPU idle window.
+   - **AVX2 `Q6_K` `bsums[16]` + non-VNNI `nt == 1` + `Q8_0` `R=2` (`kq_avx2_rows.inc`, `native_expert.cpp`):** Replace per-subblock `maddubs(32, y) + sub` in `q6k_dot` with `block_q8_K::bsums[16]` (`1.13–1.33×` 1-thread exact integer sum), route `nt == 1` to `kq256_rows` on non-VNNI AVX2 CPUs (`+10–11%` vs `ggml`), and extend `q8_0_dot_r<2, NT>` to `NT = 3..8` (`+4–8%`).
+   - **Eliminate synchronous adaptation stalls (`expert_plan.cpp`, `batch.cpp`, `tiers.cpp`):** Move `d->res1` updates from `copy_small` to `dec_moe_table_put`, and make `xq_advance` non-blocking via `cudaEventQuery` to eliminate `24–32 ms` `cudaEventSynchronize` stalls.
+   - **Trim CPU-dispatch fixed latency (~45 µs/layer) & optional `dm` PCIe miss-assist at `NT = 6..8` (`dec_moe_glue.cuh`, `expert_dispatch.cpp`, `pool.cpp`):** Copy only tokens with CPU misses, parallelize `Q8_K`/`Q8_0` activation quantization, and evaluate `bus_by_rows` PCIe miss-splitting in `dm` mode for wide `NT = 6..8` windows (`+8.6%` aggregate DDR4+PCIe BW at `NT = 8` on EPYC 7443).
+   - **Reclaim unused VRAM headroom (`lifecycle.cpp`, `cache_size.cpp`):** Skip allocating unused `staging_` in `dm` mode and tighten `late_b` (~250 MiB free on GPU 0, ~160 MiB on GPU 1 → ~+40–65 GPU expert slots).
+2. **Ada (`sm_89`) main-GPU decode optimizations** (2026-12-11 `nsys` audit on 4080 SUPER; closed: GDN `k_mid`, QSA `dense_tc`, LM head `q80p_vhead`, `gdn_commit_lazy`, `ffn_down_shexp`, `Q8_0` routed `down` `row_dot_80_sub16` — −26.4% kernel / −1.28 ms/w raw on `Q5_K_XL`, hidden off 2-GPU critical path behind peer/CPU).
+3. **FP8 HC decode/prefill (`hc_fp8_mix.cu`, `fp8_gemm.cu`):** Gated `#if BASALT_CUDA_CC >= 120` (Ada uses native `hc8` int8 and refuses FP8 HC packs). Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` path (only affects 2048-wide `A3B` packs; Flash Next uses `hc8`).
+4. **Deferred:** Multi-chunk cache-plan width alignment (remainder of `hc_down` width-invariance; low priority vs decode speedups).
 
 ## Standing decisions & `sm_89` gates
 
