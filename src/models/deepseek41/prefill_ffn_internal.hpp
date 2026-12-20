@@ -50,6 +50,7 @@ namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
 constexpr int kReadThreads = 8;     // concurrent blob reads
+constexpr size_t kPfBatch = 16;     // publish pf_ready_ per 16 prefetched experts (~30 ms)
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
@@ -165,6 +166,8 @@ private:
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err);
     bool finish_share(Share& s, void* stream, std::string& err);
     void plan_peer();
+    bool start_file_prefetch(int min_ring_pieces);
+    bool record_pf_copy(int64_t end_seq, std::string& err);
     bool start_ahead();
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);

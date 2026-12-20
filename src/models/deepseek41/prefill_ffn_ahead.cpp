@@ -312,12 +312,10 @@ void PrefillFfnImpl::plan_peer() {
     }
 }
 
-// Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into
-// the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
-// out of it is done. The card's layers, in its order: l is the tier's index too.
-bool PrefillFfnImpl::start_ahead() {
+// Brings the experts only the file holds, in ascending layer/expert order, a ring's worth ahead into the pinned ring.
+// Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy out of it is done.
+bool PrefillFfnImpl::start_file_prefetch(int min_ring_pieces) {
     const int nl = run_layers_;
-    plan_peer();
     pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
     pf_list_.assign((size_t) nl, {});
     pf_base_.assign((size_t) nl + 1, 0);
@@ -334,8 +332,8 @@ bool PrefillFfnImpl::start_ahead() {
     const PromptHost& host = m_.prompt_host();
     ring_ = host.ring;
     ring_pieces_ = host.ring_pieces;
-    if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
-    if (!ahead_buffers()) return false;
+    if (pf_base_.back() == 0) return true;
+    if (!ring_ || ring_pieces_ < min_ring_pieces) return false;
     cudaStreamSynchronize(copy_);
     for (const auto& o : pf_out_) pf_events_.push_back(o.first);
     pf_out_.clear();
@@ -343,11 +341,42 @@ bool PrefillFfnImpl::start_ahead() {
     pf_released_ = 0;
     pf_failed_ = false;
     pf_stop_ = false;
-    issued_ = consumed_ = 0;
-    if (pf_base_.back() > 0) {
-        pf_on_ = true;
-        pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+    pf_on_ = true;
+    pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+    return true;
+}
+
+bool PrefillFfnImpl::record_pf_copy(int64_t end_seq, std::string& err) {
+    cudaEvent_t ev = nullptr;
+    if (!pf_events_.empty()) {
+        ev = pf_events_.back();
+        pf_events_.pop_back();
+    } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "deepseek41: cannot create a ring event";
+        return false;
     }
+    cudaEventRecord(ev, copy_);
+    pf_out_.emplace_back(ev, end_seq);
+    return true;
+}
+
+// Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into
+// the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
+// out of it is done. The card's layers, in its order: l is the tier's index too.
+bool PrefillFfnImpl::start_ahead() {
+    plan_peer();
+    if (!ahead_buffers()) return false;
+    if (!start_file_prefetch(kStageExperts)) return false;
+    if (!pf_on_) {
+        cudaStreamSynchronize(copy_);
+        for (const auto& o : pf_out_) pf_events_.push_back(o.first);
+        pf_out_.clear();
+        pf_ready_ = 0;
+        pf_released_ = 0;
+        pf_failed_ = false;
+        pf_stop_ = false;
+    }
+    issued_ = consumed_ = 0;
     prepare_peer(tier_lo_);
     return true;
 }
@@ -463,18 +492,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
         cudaMemcpyAsync(D.w_dn, D.h_w_dn, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(D.copied, copy_);
-    if (last >= 0) {
-        cudaEvent_t ev = nullptr;
-        if (!pf_events_.empty()) {
-            ev = pf_events_.back();
-            pf_events_.pop_back();
-        } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            err = "deepseek41: cannot create a ring event";
-            return false;
-        }
-        cudaEventRecord(ev, copy_);
-        pf_out_.emplace_back(ev, last + 1);
-    }
+    if (last >= 0 && !record_pf_copy(last + 1, err)) return false;
     ++issued_;
     return true;
 }
@@ -664,14 +682,15 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
                 if (pf_stop_) return;
                 room = pf_released_ + ring_pieces_ - s0;
             }
-            const size_t i1 = std::min(list.size(), i0 + (size_t) room);
+            const size_t i1 = std::min(list.size(), i0 + std::min<size_t>((size_t) room, kPfBatch));
             auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
             std::atomic<bool> ok{true};
             std::atomic<size_t> next{i0};
             auto worker = [&] {
                 for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
+                    const int e = list[i];
+                    const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
+                    if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_size(e), off)) ok = false;
                 }
             };
             std::vector<std::thread> th;

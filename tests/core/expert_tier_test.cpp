@@ -938,6 +938,81 @@ int main() {
                 }
                 CHECK(cudaSetDevice(0) == cudaSuccess);
             }
+            // File-backed mode with fetch_scratch: pinned RAM misses stream through non-evicting scratch while
+            // in-flight SSD reads (`lk.reading`) are never fetched and permanent VRAM homes stay intact.
+            {
+                core::ExpertTierSpec sfm;
+                sfm.area = "basalt test";
+                sfm.name = "test-file-mode-fetch";
+                sfm.n_layers = kV8Layers;
+                sfm.n_expert = kExperts;
+                sfm.top_k = 4;
+                sfm.n_embd = kDim;
+                sfm.n_ff = kDim;
+                sfm.layers = v8_layers;
+                sfm.path = v8_path;
+                sfm.fd = v8_fd;
+                sfm.range = core::FileRange(v8_path, 0, v8_data.size());
+                sfm.diag_tier_ram = 20;
+                sfm.diag_tier_vram = 4;
+                sfm.keep_homes = true;
+                sfm.fetch_scratch = 4;
+                sfm.victim_half_life = 64;
+                core::ExpertTier tfm(sfm);
+                core::LoadPlan plf;
+                core::ExpertTier::Reserve resf;
+                std::string ef;
+                bool okf = tfm.open(resf, h_rows, plf, ef);
+                if (okf) {
+                    core::Loader ldf;
+                    okf = ldf.run(plf, ef) && tfm.attach(ef);
+                }
+                if (!okf) std::fprintf(stderr, "file-mode fetch: %s\n", ef.c_str());
+                CHECK(okf);
+                if (okf) {
+                    CHECK(tfm.spill().experts > 0);
+                    const auto& ly0 = v8_layers[0];
+                    std::vector<std::pair<int, const void*>> homes_before;
+                    std::vector<int32_t> pin_misses, file_misses;
+                    for (int e = 0; e < kExperts; ++e) {
+                        const core::ExpertTier::Source s = tfm.locate(0, e);
+                        if (s.dev) homes_before.emplace_back(e, s.dev);
+                        else if (s.pinned && pin_misses.size() < 2) pin_misses.push_back(e);
+                        else if (!s.pinned && file_misses.size() < 2) file_misses.push_back(e);
+                    }
+                    CHECK(homes_before.size() == 4);
+                    CHECK(pin_misses.size() == 2 && file_misses.size() == 2);
+                    if (pin_misses.size() == 2 && file_misses.size() == 2) {
+                        int32_t ids[4] = {pin_misses[0], pin_misses[1], file_misses[0], file_misses[1]};
+                        tfm.begin_token(4);
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tfm.lookup(0, ids, 4, lk, ef));
+                        CHECK(lk.reading[2] || lk.reading[3]);
+                        const int n_f = tfm.fetch(0, lk);
+                        CHECK(n_f > 0);
+                        for (int i = 0; i < 4; ++i) {
+                            if (lk.reading[i]) CHECK(!lk.fetched[i] && lk.dev[i] == nullptr);
+                            if (lk.fetched[i]) CHECK(!lk.reading[i] && lk.dev[i] != nullptr);
+                        }
+                        if (n_f > 0) {
+                            tfm.await_fetch(nullptr);
+                            tfm.release_fetch(nullptr);
+                        }
+                        CHECK(tfm.await_reads(ef));
+                        tfm.settle();
+                        std::vector<uint8_t> buf(L_hi.bytes);
+                        for (const auto& [e, ptr] : homes_before) {
+                            const core::ExpertTier::Source after = tfm.locate(0, e);
+                            CHECK(after.dev == ptr);
+                            const uint64_t sz = ly0.expert_bytes[(size_t) e];
+                            const uint8_t* want = v8_data.data() + ly0.offset + ly0.expert_offset[(size_t) e];
+                            CHECK(cudaMemcpy(buf.data(), ptr, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                        }
+                        std::printf("expert_tier_test: file-mode fetch_scratch ok (fetched=%d, homes=4 untouched)\n", n_f);
+                    }
+                }
+            }
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);
         }

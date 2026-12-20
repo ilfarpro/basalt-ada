@@ -102,10 +102,56 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
   - `moe_mxfp8` reaches ~46% of peak FP8 TC; verify KLD-100 on the real `STQ-2.250bpw` pack (Ada FP22 accumulator) and tune occupancy/tile scheduling if prefill is compute-bound.
   - `ds41_prefill_attn_parity`: `mqa_tc` is `57.9 us` vs scalar `12.1 us` at `T=1` and `58.0 us` vs `22.2 us` at `T=4` (only small-T decode test; check prefill `T >= 64` during real pack benchmarking).
 
-## 4. Next Steps (Once Download Completes — currently `174G` / `311.1 GiB`)
+## 4. End-to-End Verification & Optimization on `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (2026-12-20)
 
-1. **End-to-End on `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`:**
-   - Single-GPU (`4080 SUPER`) and 2-GPU `--gpu-mode peer` (`4080 SUPER` + `5060 Ti`), `--kv fp8`, `--ple-io direct`, `dspark` on.
-   - Quality check (coherence / KLD-100 sanity — specifically checking Ada FP22 `moe_mxfp8` prefill numerics) + `pp` & `tg` (`conv`, `struct`, `prose`) benchmarks.
-   - Tune CPU STQ AVX2 / peer split / `StqPeerPrefill` balance if bottlenecked.
-2. **Vision (`--vision dynamic`):** Smoke-test with a real image on `sm_89` after text+dspark+peer are verified.
+### Hardware Baseline (`basalt-bench --hardware` + microbenches on `10.128.1.22`)
+- **CPU:** AMD EPYC 7443 (24 cores / 48 threads, AVX2 non-VNNI, 128 MiB L3 across 4 CCXs, 1 NUMA node)
+- **RAM:** `125 GiB` total (`109.6 GB/s` measured read bandwidth) — `STQ-2.250bpw` (`~154 GiB` active) spills `3680` experts (`38.7 GiB`) on 2-GPU and `4960–5000` (`52.1–52.6 GiB`) on 1-GPU to NVMe.
+- **GPU 0 (main):** `RTX 4080 SUPER` (`sm_89`, 16 GiB, 320 W, PCIe 4.0 x16, `26.2 GB/s` H2D)
+- **GPU 1 (peer):** `RTX 5060 Ti` (`sm_120`, 16 GiB, 180 W, PCIe 4.0 x8, `14.2 GB/s` H2D)
+- **NVMe (`/mnt/2TB`):** ADATA LEGEND 960 (`pread` 64×10 MiB: `1` thread `2.00 GB/s` / `5.23 ms/exp`, `2` threads `2.31 GB/s`, `4` threads `3.82 GB/s`, `8` threads `5.63 GB/s` / `1.86 ms/exp`).
+- **`stq_pair1_parity --bench` (single-thread EPYC 7443 AVX2 non-VNNI, `n=28` `5120×2304`):** `nt=1` `5.00 ms` (`1.56 GB/s/core` → `~35.9 GB/s` at 23 workers), `nt=2` `6.11 ms` (`1.27 GB/s`), `nt=3` `7.61 ms` (`1.02 GB/s`), `nt=4` `7.92 ms` (`0.98 GB/s`), `nt=6` `9.15 ms` (`0.85 GB/s`), `nt=8` `10.66 ms` (`0.73 GB/s`).
+- **`exl3_gpu_parity --bench`:**
+  - `RTX 4080 SUPER` (`sm_89`): `PAIR1 n24..n64` `10×1t` warm `33.8–36.9 us` (`278–683 GB/s`), `40×2t` warm `103.5–182.5 us` (`364–590 GB/s`), FP16 dequantizer `26.6–27.1 us/exp` (`363–369 GB/s` FP16 written).
+  - `RTX 5060 Ti` (`sm_120`): `PAIR1 n24..n64` `10×1t` warm `52.3–58.6 us` (`180–485 GB/s`), `40×2t` warm `203.5–300.3 us` (`185–330 GB/s`), FP16 dequantizer `43.2–44.2 us/exp` (`223–228 GB/s` FP16 written).
+
+### Smoke, Numerical Consistency & Vision
+- **Smoke test (2-GPU peer, `--kv fp8 --ple-io direct --max-new 64 --temperature 0`):** Passed cleanly (`exit 0`, 64 tokens in `6953 ms`, DSpark `41/125` accepted on baseline `7783d8444`).
+- **Numerical consistency (`--kv fp8` vs `--kv fp16` on 512-token slice of `data/bench/deepseek41/prefill.ids`, 32 greedy tokens):** **Exact `32/32` token match** both on baseline `7783d8444` and after Item 4 optimizations (same `first 8: 9543 24187 200 200 20859 15 21 200`). *Note:* no BF16 DeepSeek `.kld` reference file is present on `10.128.1.22`, so full KLD-100 validation against BF16 is **not** claimed.
+- **Vision (`basalt --serve --vision` `ENC` on `assets/basalt-lockup-dark.png`):** Passed on first try: `ENC OK 184 0 0 844` (`3,768,340 B` = `184 × 5120` f32 + 20 B header, `non_finite=0`, `max_abs=0.742`, `rms=0.0394`). *Minor note:* after `ENC`, engine logged `warning: VRAM expert tier takes back 8 of its 9 slots per layer (4190 MiB free)`. (`basalt-vision` CLI only accepts `qwen3vl_merger`, not `deepseek41v`.)
+
+### Item 4 Optimizations Implemented
+1. **Async 8-thread NVMe ring prefetch for STQ prefill (`src/models/deepseek41/prefill_ffn_ahead.cpp`, `prefill_ffn.cpp`, `prefill_ffn_stq.cpp`, `prefill_ffn_internal.hpp`):**
+   - Extracted `start_file_prefetch(min_ring_pieces)` and `record_pf_copy(end_seq, err)` from `start_ahead()` / `issue_next()` so STQ packs reuse the already-allocated `PromptHost::ring` and 8-thread `prefetch_loop`.
+   - Updated `prefetch_loop` to cap batches at `kPfBatch = 16` experts (~30 ms publication latency) and use per-expert `el.blob_offset(e)` / `el.blob_size(e)` for v8 STQ packs.
+   - Ordered `file_list` after VRAM-large and RAM experts in `routed_stq()` so GPU 0 overlaps them while `prefetch_loop` fills `ring_`, and eliminated synchronous `cudaEventSynchronize(B.copied)` + single-thread `pread_all` stalls.
+2. **Non-evicting PCIe bus fetch in file-backed mode (`src/core/expert_tier_lookup.cpp`, `tests/core/expert_tier_test.cpp`):**
+   - Removed the blanket `if (reads_.is_open()) return 0;` early exit in `ExpertTier::fetch_impl()` when non-evicting `fetch_scratch_` (main) or `PeerExperts` scratch is available.
+   - Strictly excluded in-flight SSD reads (`!lk.reading[i]`), forced `admit = false` in `file_mode` (never evicts permanent VRAM homes or contends with promotions), and cleared `fetch_active_` on `reading == true` CPU passes so SSD wait time never pollutes `bus_share_`.
+   - Added `file-mode fetch_scratch` unit test to `tests/core/expert_tier_test.cpp` (**28/28 `ctest` PASS**, `moe_mxfp8_tile_parity` skipped on `sm_89`, dual-GPU `ds41_prefill_ffn_parity` PASS).
+
+### Paired A/B Benchmark Results (`basalt-bench --fixtures data/bench/deepseek41 -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`)
+
+*Note on commit stamp:* `bin/basalt-bench` printed `build 7783d84444` because the A/B run was built from the working-tree diff applied atop `7783d8444` before committing; baseline logs lived in `/tmp/ds41-base-{2gpu,1gpu}`, optimized logs in `/tmp/ds41-opt-{2gpu,1gpu}`.
+
+| Config | Metric | Baseline (`7783d8444`) | Optimized (Item 4) | Gain |
+| :--- | :--- | --: | --: | --: |
+| **2-GPU peer** (`4080S`+`5060Ti`) | `pp16384` | `292.3 tok/s` (`52.8 s`) | **`559.5 tok/s` (`27.6 s`)** | **`1.91×` (`+91.4%`)** |
+| **2-GPU peer** | `tg conv` | `20.5 tok/s` (`75.0%`, `1.11`) | **`25.6 tok/s`** (`71.3%`, `1.65`) | **`1.25×`** (`W=2: 77.1→66.0 ms`, `W=3: 105.8→81.4 ms`) |
+| **2-GPU peer** | `tg struct` | `40.8 tok/s` (`99.6%`, `4.72`) | **`48.5 tok/s`** (`99.4%`, `5.19`) | **`1.19×`** (`W=6: 131.4→113.5 ms`, `W=7: 163.6→124.9 ms`) |
+| **2-GPU peer** | `tg prose` | `19.5 tok/s` (`77.9%`, `0.70`) | **`24.4 tok/s`** (`63.9%`, `1.09`) | **`1.25×`** (`W=2: 76.7→57.0 ms`, `W=3: 99.1→74.5 ms`) |
+| **2-GPU peer** | `TIER final` | `20.8%` VRAM, `42.1%` peer, **`0.0%` bus**, `37.1%` CPU (`0.5%` file), `promoted 4318` | `14.7%` VRAM, `28.7%` peer, **`28.1%` bus**, `28.5%` CPU (`0.5%` file), `promoted 2264`, `bus 52%/50%` | Bus offload active |
+| **1-GPU** (`4080S`) | `pp16384` | `208.6 tok/s` (`74.0 s`) | **`429.6 tok/s` (`35.9 s`)** | **`2.06×` (`+105.9%`)** |
+| **1-GPU** | `tg conv` | `16.4 tok/s` (`85.3%`, `0.86`) | **`20.7 tok/s`** (`79.7%`, `1.38`) | **`1.26×`** (`W=2: 99.2→83.4 ms`, `W=3: 154.9→103.6 ms`) |
+| **1-GPU** | `tg struct` | `20.4 tok/s` (`98.0%`, `5.47`) | **`29.4 tok/s`** (`99.0%`, `4.79`) | **`1.44×`** (`W=6: 290.3→192.8 ms`, `W=7: 325.3→209.2 ms`) |
+| **1-GPU** | `tg prose` | `16.9 tok/s` (`78.9%`, `0.56`) | **`20.0 tok/s`** (`74.1%`, `0.74`) | **`1.18×`** (`W=2: 89.0→72.1 ms`, `W=3: 145.5→96.2 ms`) |
+| **1-GPU** | `TIER final` | `28.4%` VRAM, **`0.0%` bus**, `71.6%` CPU (`0.8%` file), `promoted 3038` | `24.0%` VRAM, **`30.9%` bus**, `45.1%` CPU (`0.8%` file), `promoted 1907`, `bus 42%/43%` | Bus offload active |
+
+### Sanity Checks & Flagged Follow-ups
+- **Prefill vs NVMe peak:**
+  - 2-GPU chunk 2–3 (20 layers, ~19.35 GB SSD): `4.70–4.72 s` → **`4.12 GB/s` end-to-end** (`73%` of `5.63 GB/s` raw 8-thread NVMe `pread`, incl. H2D + dequant + GEMM + peer sync). Chunk 4 (40 layers, ~38.7 GB SSD): `9.94 s` (`3.89 GB/s`).
+  - 1-GPU chunk 1–3 (20 layers, ~26.3 GB SSD): `6.51–6.59 s` → **`4.02 GB/s` end-to-end** (`71%` of raw peak). Chunk 4 (40 layers, ~52.6 GB SSD): `13.57 s` (`3.88 GB/s`).
+- **Pre-existing warning (unchanged between baseline and optimized):** at `15443` positions, `compressed caches borrowed VRAM tier slots` and `takes back 0.00 of its 0.03 GiB lent (26–28 MiB free)`.
+- **Future upside (not changed here):**
+  - Enabling `fetch_impl` in `file_mode` lowered `promoted` (`4318→2264` 2-GPU, `3038→1907` 1-GPU) and VRAM+peer hit rate (`62.9%→43.4%` 2-GPU) because `ExpertTier::promote()` skips `lk.fetched[i]`. Allowing `promote()` on repeated `lk.fetched[i]` misses in `file_mode` should recover VRAM+peer residency while keeping the PCIe fetch gain.
+  - CPU STQ AVX2 non-VNNI on EPYC 7443 runs `35.9 GB/s` at `nt=1` (33% of `109.6 GB/s` DDR4) and `19.6 GB/s` at `nt=6`; L3/CCX-grouped `ExpertPool` and Zen 3 inner-loop tuning remain headroom for `tg`.
