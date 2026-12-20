@@ -173,3 +173,21 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 | **1-GPU** | `tg struct` tok/s (`W=5/6` ms) | `30.6` (`177.5/189.0`) | **`30.9`** (`150.8/188.8`) | **`30.8`** (`149.0/195.3`) | `27.9` (`171.5/206.6`) | **`+5.5%`** (`-14.1%/-2.9%`) |
 | **1-GPU** | `tg prose` tok/s (`W=2/3` ms) | `19.7` (`74.3/94.1`) | `20.3` (`74.8/99.0`) | `19.3` (`74.3/97.7`) | `20.3` (`74.9/96.4`) | `-1.0%` (`-0.1%/+3.2%`) |
 | **1-GPU** | `VRAM` / `CPU` / `bus` | `23.3% / 46.6% / 30.1%` | **`29.6% / 40.7% / 29.7%`** | **`29.3% / 41.0% / 29.7%`** | `23.9% / 45.2% / 30.9%` | `promoted 2024/1898 → 2978/2637` |
+
+### Task 2: CPU STQ AVX2 Non-VNNI + L3/CCX-Grouped `ExpertPool` (2026-12-20)
+- **Part 2A (`src/kernels/cpu/stq_pair_avx2.cpp`):** `kSplitMaxNT = 2` on non-VNNI (`3` on `BASALT_STQ_VNNI`), 4-op `vpmaddwd(ones)` pair-combine in `decode8_int_i16`, and single-pass `accum_quarter` for `NT <= 5` (two-pass for `NT >= 6`). Bit-exact across all 21 PAIR1 rates and clamped PAIR1 (`stq_pair1_parity: 0 failures`).
+  - `stq_pair1_parity --bench` (1-thread EPYC 7443, `n=28` `5120×2304`, 16 exp): `nt=1` `4873.0→4874.8 us`, `nt=2` `5987.4→5986.1`, `nt=3` **`7479.6→6774.4 (-9.4%, 1.04→1.15 GB/s)`**, `nt=4` `7822.6→7773.9 (-0.6%)`, `nt=5` `8577.1→8426.6 (-1.8%)`, `nt=6` `9141.4→9077.1 (-0.7%)`, `nt=7` `9772.9→9689.4 (-0.9%)`, `nt=8` `10597.2→10673.5 (+0.7%)`.
+- **Part 2B (`pool.hpp`, `pool.cpp`, `deepseek41/ops_kernels_attn.cpp`, `pool_native_test.cpp`):** Shared `part_row_gran(..., tail)` between `mode_ == 8` and `mode_ == 9` for aligned CCX slices (`5120/4=1280` is 128-aligned, `2304/4=576` is 32-aligned), clamped `group_gu_parts_`/`group_d_parts_` to min aligned blocks, made `help_until_ready` scan from caller's group `mine`, enabled `split_by_groups(platform::cpu_l3_groups())` in `deepseek41`, and added STQ `PAIR1` grouped `mode_ == 9` bit-exact test.
+- **Verification:** `31/31 ctest` PASS (`stq_*`, `exl3_*`, `pool_*`, `expert_tier*`, `ds41_*`), exact `32/32` `--diag-tier-frozen` greedy token match vs `0e4d38078`.
+- **4-arm ABBA (`A = 0e4d38078`, `B = Task 2`, order `A1, B1, B2, A2`; `--seed 1 -- --kv fp8 --ple-io direct`; `4080S 320 W + 5060 Ti 180 W`; identical `3640` SSD 2-GPU / `4960` SSD 1-GPU across all arms; logs `/tmp/ds41-t2-{2gpu,1gpu}-{A1,B1,B2,A2}`):**
+  - *Note:* 2-GPU `A1` had an `87 s` weight load (`22 s` on `B1`/`B2`/`A2`) and `conv W=1: 60.9 ms` cold jitter (`A2`: `41.6 ms`); `struct` (`1000+` windows) was clean on all 4 arms.
+
+| Config | Metric | A1 | B1 | B2 | A2 | Delta (avg B vs A) |
+| :--- | :--- | --: | --: | --: | --: | --: |
+| **2-GPU peer** | `tg struct` tok/s (`ms/w`) | `64.1` (`98.11`) | **`67.7`** (`94.26`) | **`67.3`** (`94.84`) | `64.9` (`96.28`) | **`+4.7%`** (`-2.7%` ms/w) |
+| **2-GPU peer** | `tg struct` `W=6 / 7 / 8` ms | `84.0 / 92.1 / 105.4` | **`79.6 / 85.9 / 95.7`** | **`79.3 / 86.8 / 96.6`** | `82.8 / 90.6 / 104.5` | **`-4.7% / -5.5% / -8.4%`** |
+| **2-GPU peer** | `tg conv` / `prose` tok/s | `25.0* / 25.8` | `27.5 / 27.0` | `28.7 / 25.2` | `27.9 / 26.7` | `+0.7% vs A2 / -0.6%` |
+| **1-GPU** | `tg struct` tok/s (`ms/w`) | `30.8` (`202.23`) | **`39.0`** (`160.38`) | **`39.3`** (`160.91`) | `30.4` (`190.31`) | **`+27.9%`** (`-18.2%` ms/w) |
+| **1-GPU** | `tg struct` `W=6 / 7 / 8` ms | `188.0 / 204.3 / 244.1` | **`146.5 / 161.6 / 188.9`** | **`144.9 / 158.2 / 186.3`** | `190.7 / 212.3 / 252.3` | **`-23.1% / -23.2% / -24.4%`** |
+| **1-GPU** | `tg conv` / `prose` tok/s | `21.4 / 20.9` | `21.1 / 21.4` | `21.3 / 20.5` | `21.8 / 20.1` | `-1.9% / +2.2%` (`W=5 -22.9%`) |
+| **1-GPU** | `CPU` / `bus` share | `41.9% / 29.7%` | **`44.2% / 27.6%`** | **`44.3% / 27.6%`** | `41.2% / 29.8%` | Auto-shifted to faster CPU |

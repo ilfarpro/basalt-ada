@@ -595,6 +595,72 @@ int main(int argc, char** argv) {
         }
     }
 
+    // STQ PAIR1 grouped (mode 9) vs ungrouped (mode 8): bit-exact parity across granularity-aligned CCX slices.
+    {
+        constexpr int kSH = 512, kSF = 256, kSN = 4, kST = 2;
+        const int stq_type = cpu::kStqPairTypeBase + 2;   // n = 28
+        cpu::NativeFmt sf;
+        std::string serr;
+        if (!cpu::native_fmt(stq_type, stq_type, kSH, kSF, sf, serr, 0.f)) {
+            std::printf("FAIL: stq native_fmt: %s\n", serr.c_str());
+            ++bad;
+        } else {
+            std::mt19937 srng(0x57a1u);
+            std::uniform_real_distribution<float> sud(-1.f, 1.f);
+            std::vector<std::vector<uint8_t>> sblobs(kSN, std::vector<uint8_t>(sf.bytes));
+            const int dims[6] = {kSH, kSF, kSH, kSF, kSF, kSH};
+            for (int e = 0; e < kSN; ++e) {
+                uint8_t* b = sblobs[(size_t) e].data();
+                for (size_t i = 0; i < sf.bytes - sf.tail; ++i) b[i] = (uint8_t) (srng() & 0xffu);
+                uint8_t* v = b + sf.bytes - sf.tail;
+                for (int m = 0; m < 6; ++m)
+                    for (int i = 0; i < dims[m]; ++i, v += 2) {
+                        const uint16_t h16 = basalt::kernels::f16_from_f32(((srng() & 1) ? -1.f : 1.f) * (m % 2 ? 1.0f : 0.01f));
+                        std::memcpy(v, &h16, 2);
+                    }
+            }
+            std::vector<std::vector<float>> sx(kST, std::vector<float>(kSH));
+            for (int t = 0; t < kST; ++t)
+                for (int i = 0; i < kSH; ++i) sx[(size_t) t][(size_t) i] = sud(srng);
+            std::vector<std::vector<float>> out_ref(kSN * kST, std::vector<float>(kSH, 0.f));
+            std::vector<std::vector<float>> out_grp(kSN * kST, std::vector<float>(kSH, 0.f));
+            std::vector<cpu::ExpertJobMulti> sjobs(kSN);
+            auto fill_jobs = [&](std::vector<std::vector<float>>& outs) {
+                for (int e = 0; e < kSN; ++e) {
+                    cpu::ExpertJobMulti& j = sjobs[(size_t) e];
+                    j.blob = sblobs[(size_t) e].data();
+                    j.fmt = &sf;
+                    j.nt = kST;
+                    for (int t = 0; t < kST; ++t) {
+                        j.nact[t] = sx[(size_t) t].data();
+                        j.out[t] = outs[(size_t) e * kST + (size_t) t].data();
+                    }
+                }
+            };
+            const std::vector<int> cores = cpu::detect_cpu_topology(false).worker_cores;
+            if (cores.size() >= 4) {
+                cpu::ExpertPool upool(4);
+                fill_jobs(out_ref);
+                upool.run_split_multi_native(sf, sjobs.data(), kSN);
+                cpu::ExpertPool gpool(4);
+                if (gpool.split_by_groups({{cores[0]}, {cores[1]}, {cores[2]}, {cores[3]}})) {
+                    for (int rep = 0; rep < 4; ++rep) {
+                        for (auto& v : out_grp) std::fill(v.begin(), v.end(), 0.f);
+                        fill_jobs(out_grp);
+                        gpool.run_split_multi_native(sf, sjobs.data(), kSN);
+                        for (int e = 0; e < kSN; ++e)
+                            for (int t = 0; t < kST; ++t)
+                                if (std::memcmp(out_grp[(size_t) e * kST + (size_t) t].data(),
+                                                out_ref[(size_t) e * kST + (size_t) t].data(), kSH * sizeof(float)) != 0) {
+                                    std::printf("FAIL: STQ PAIR1 grouped mode 9 mismatch e=%d t=%d rep=%d\n", e, t, rep);
+                                    ++bad;
+                                }
+                    }
+                }
+            }
+        }
+    }
+
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
