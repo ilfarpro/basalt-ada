@@ -13,6 +13,7 @@ only on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the in
 
 | Model | Quant | Ada Lovelace | Ada with Ada peer | Ada with Blackwell peer |
 |-------|-------|--------------|-------------------|-------------------------|
+| DeepSeek V4.1 Flash 1214 | [STQ-2.250bpw](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/blob/main/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt) | ✅ | untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q4**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q4_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q5**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q5_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q6**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q6_K_XL.basalt) | ✅ | implemented, untested | ✅ |
@@ -37,17 +38,17 @@ We will start shipping prebuilts soon. Before it happens please build Basalt Ada
 git clone https://github.com/ilfarpro/basalt-ada && cd basalt-ada
 ```
 ### 2. Choose your build type:
-- Ada (sm_89) main card:
+- Ada (sm_89) main card, also accepts Ada peer:
   ```sh
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
   ```
 
-- **Ada main** card with a Blackwell card beside it as the expert tier
+- **Recommended:** Ada main card with a Blackwell peer card (should also accept Ada peer, but untested)
   ```sh
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_BLACKWELL=ON
   ```
 
-- **Blackwell main** card with an Ada (sm_89) card beside it as the expert tier
+- Blackwell main card with an Ada (sm_89) card beside it as the expert tier
   ```sh
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPEER_ADA=ON
   ```
