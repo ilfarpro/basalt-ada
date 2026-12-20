@@ -796,10 +796,16 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
+    const bool file_mode = reads_.is_open();
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
+        if (lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
+        if (lk.fetched[i]) {
+            if (!file_mode) continue;   // outside file mode, fetch() already decided admission
+        } else if (lk.dev[i] || lk.peer[i]) {
+            continue;   // already resident on a card
+        }
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
+        if (file_mode && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
@@ -813,8 +819,9 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
                 if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
             }
         }
-        if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
-            claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+        const uint8_t* src = lk.host[i] ? lk.host[i] : blob_of(layer, lk.experts[i]);
+        if (!move_to_peer(layer, lk.experts[i], src))
+            claim(layer, lk.experts[i], src, copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
     }
 }
 

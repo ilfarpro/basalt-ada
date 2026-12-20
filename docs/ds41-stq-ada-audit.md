@@ -153,5 +153,23 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
   - 1-GPU chunk 1–3 (20 layers, ~26.3 GB SSD): `6.51–6.59 s` → **`4.02 GB/s` end-to-end** (`71%` of raw peak). Chunk 4 (40 layers, ~52.6 GB SSD): `13.57 s` (`3.88 GB/s`).
 - **Pre-existing warning (unchanged between baseline and optimized):** at `15443` positions, `compressed caches borrowed VRAM tier slots` and `takes back 0.00 of its 0.03 GiB lent (26–28 MiB free)`.
 - **Future upside (not changed here):**
-  - Enabling `fetch_impl` in `file_mode` lowered `promoted` (`4318→2264` 2-GPU, `3038→1907` 1-GPU) and VRAM+peer hit rate (`62.9%→43.4%` 2-GPU) because `ExpertTier::promote()` skips `lk.fetched[i]`. Allowing `promote()` on repeated `lk.fetched[i]` misses in `file_mode` should recover VRAM+peer residency while keeping the PCIe fetch gain.
   - CPU STQ AVX2 non-VNNI on EPYC 7443 runs `35.9 GB/s` at `nt=1` (33% of `109.6 GB/s` DDR4) and `19.6 GB/s` at `nt=6`; L3/CCX-grouped `ExpertPool` and Zen 3 inner-loop tuning remain headroom for `tg`.
+
+### Task 1: File-Mode Promotion on Scratch-Fetched Misses (2026-12-20)
+- **Root cause:** In `865b37eef`, `ExpertTier::fetch_impl()` streamed the hottest pinned misses over PCIe (`admit = false`, clearing `lk.host[i]` on main scratch), while `ExpertTier::promote()` skipped `lk.fetched[i]` unconditionally and `ops_kernels_routed.cpp` guarded `promote()` with `if (cpu || reading)`.
+- **Fix:** `src/core/expert_tier_lookup.cpp` allows `lk.fetched[i]` in `promote()` when `reads_.is_open()` (still skipping outside `file_mode`), resolving `src = lk.host[i] ? lk.host[i] : blob_of(layer, lk.experts[i])`; `src/models/deepseek41/ops_kernels_routed.cpp` calls `promote()` on `cpu || reading || fetched`.
+- **Verification:** `25/25 ctest` PASS (incl. new `file-mode scratch-fetch promote` and non-`file_mode` skip checks in `expert_tier_test`), exact `32/32` `--diag-tier-frozen` greedy token match (`--kv fp8 --ple-io direct`, 512-tok slice of `prefill.ids`).
+- **4-arm ABBA (`A = 865b37eef`, `B = Task 1`, order `A1, B1, B2, A2`; `--seed 1 -- --kv fp8 --ple-io direct`; `4080S 320 W` + `5060 Ti 180 W`; logs `/tmp/ds41-t1-{2gpu,1gpu}-{A1,B1,B2,A2}`):**
+  - *Placement note:* 2-GPU `A1` had `3720` SSD experts (`120.7 GiB`); `B1`/`B2`/`A2` all had `3640` SSD experts (`121.4 GiB`). 1-GPU had `4960` SSD experts on all 4 arms.
+
+| Config | Metric | A1 | B1 | B2 | A2 | Delta (avg B vs A) |
+| :--- | :--- | --: | --: | --: | --: | --: |
+| **2-GPU peer** | `tg conv` tok/s (`ms/w`) | `26.4` (`85.79`) | **`27.7`** (`76.58`) | **`27.6`** (`73.49`) | `25.8` (`79.07`) | **`+5.9%`** (`-9.0%` ms/w) |
+| **2-GPU peer** | `tg struct` tok/s (`ms/w`) | `50.1` (`124.31`) | **`65.4`** (`96.39`) | **`64.7`** (`99.08`) | `47.4` (`126.88`) | **`+33.4%`** (`-22.2%` ms/w) |
+| **2-GPU peer** | `tg struct` `W=6 / W=7` ms | `108.8 / 120.0` | **`81.5 / 88.0`** | **`84.0 / 89.6`** | `115.2 / 135.6` | **`-26.1% / -30.5%`** |
+| **2-GPU peer** | `tg prose` tok/s (`ms/w`) | `23.9` (`71.12`) | **`26.0`** (`64.55`) | **`24.8`** (`62.89`) | `23.5` (`70.33`) | **`+7.2%`** (`-9.9%` ms/w) |
+| **2-GPU peer** | `VRAM+peer` / `CPU` / `bus` | `43.5% / 28.9% / 27.7%` | **`62.7% / 19.2% / 18.1%`** | **`61.6% / 19.5% / 18.9%`** | `43.0% / 28.6% / 28.4%` | `promoted 2139/2291 → 4254/4440` |
+| **1-GPU** | `tg conv` tok/s (`W=2/3` ms) | `22.0` (`77.1/98.0`) | `21.8` (`76.2/96.2`) | `20.7` (`77.9/101.3`) | `21.4` (`80.7/101.6`) | `-2.1%` (`-2.3%/-1.0%`) |
+| **1-GPU** | `tg struct` tok/s (`W=5/6` ms) | `30.6` (`177.5/189.0`) | **`30.9`** (`150.8/188.8`) | **`30.8`** (`149.0/195.3`) | `27.9` (`171.5/206.6`) | **`+5.5%`** (`-14.1%/-2.9%`) |
+| **1-GPU** | `tg prose` tok/s (`W=2/3` ms) | `19.7` (`74.3/94.1`) | `20.3` (`74.8/99.0`) | `19.3` (`74.3/97.7`) | `20.3` (`74.9/96.4`) | `-1.0%` (`-0.1%/+3.2%`) |
+| **1-GPU** | `VRAM` / `CPU` / `bus` | `23.3% / 46.6% / 30.1%` | **`29.6% / 40.7% / 29.7%`** | **`29.3% / 41.0% / 29.7%`** | `23.9% / 45.2% / 30.9%` | `promoted 2024/1898 → 2978/2637` |
