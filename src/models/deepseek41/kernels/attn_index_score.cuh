@@ -147,6 +147,7 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
+#if BASALT_CUDA_CC >= 120
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
@@ -222,6 +223,96 @@ __device__ __forceinline__ void load_q_mxfp4(const float* iq, int tok_idx, int h
     sfa0 = (hi ? sb_hi[0] : sb_lo[0]) | ((hi ? sb_hi[1] : sb_lo[1]) << 8);
     sfa1 = (hi ? sb_hi[2] : sb_lo[2]) | ((hi ? sb_hi[3] : sb_lo[3]) << 8);
 }
+#else  // BASALT_CUDA_CC < 120: Ada (sm_89) native E4M3 m16n8k32 tensor cores with per-32 UE8M0 FP32 scaling.
+__device__ __forceinline__ void mma16832_e4m3_zero(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    const float z = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(z));
+}
+
+// Convert 4 packed E2M1 nibbles (in bits [15:0]) directly to 4 exact E4M3 bytes.
+__device__ __forceinline__ uint32_t e2m1x4_to_e4m3x4(uint32_t q4) {
+    const uint32_t mag = __byte_perm(0x3C383000u, 0x4C484440u, q4 & 0x7777u);
+    const uint32_t sgn = __byte_perm(0x00008000u, 0u, (q4 >> 3) & 0x1111u);
+    return mag | sgn;
+}
+
+// Pack one 32-dim group of a pre-rounded query head across `tig = 0..3` into m16n8k32 E4M3 operands.
+__device__ __forceinline__ void pack_q_group32_e4m3(const float* q_g32, int tig, uint32_t& q_lo, uint32_t& q_hi,
+                                                    uint32_t& sb) {
+    const float4 f0 = *reinterpret_cast<const float4*>(q_g32 + tig * 4);
+    const float4 f1 = *reinterpret_cast<const float4*>(q_g32 + 16 + tig * 4);
+    float a = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+    a = fmaxf(a, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    const float s = rows::pow2_ceil(fmaxf(a, 6.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
+    sb = (__float_as_uint(s) >> 23) & 0xffu;
+    const float inv_s = sb < 254u ? __uint_as_float((254u - sb) << 23) : 0.f;
+    const uint16_t lo0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv_s, f0.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t lo1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(f0.z * inv_s, f0.w * inv_s), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t hi0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv_s, f1.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t hi1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(f1.z * inv_s, f1.w * inv_s), __NV_SATFINITE, __NV_E4M3);
+    q_lo = (uint32_t) lo0 | ((uint32_t) lo1 << 16);
+    q_hi = (uint32_t) hi0 | ((uint32_t) hi1 << 16);
+}
+
+// Load a warp's 16 query heads [half * 16 .. half * 16 + 15] of `tok_idx` into four m16n8k32 E4M3 operand sets.
+// `valid` must be warp-uniform.
+__device__ __forceinline__ void load_q_fp8_ada(const float* iq, int tok_idx, int half, bool valid,
+                                               uint32_t a[4][4], uint32_t& sfa_lo, uint32_t& sfa_hi) {
+    if (!valid) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) a[g][0] = a[g][1] = a[g][2] = a[g][3] = 0u;
+        sfa_lo = 0u;
+        sfa_hi = 0u;
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const float* q_lo = iq + ((size_t) tok_idx * kIdxHeads + half * 16 + group) * kIdxDim;
+    const float* q_hi = q_lo + 8 * kIdxDim;
+    sfa_lo = 0u;
+    sfa_hi = 0u;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t sb_lo = 0u, sb_hi = 0u;
+        pack_q_group32_e4m3(q_lo + 32 * g, tig, a[g][0], a[g][2], sb_lo);
+        pack_q_group32_e4m3(q_hi + 32 * g, tig, a[g][1], a[g][3], sb_hi);
+        sfa_lo |= sb_lo << (8 * g);
+        sfa_hi |= sb_hi << (8 * g);
+    }
+}
+
+// Compute 16 heads x 8 keys over kIdxDim = 128 using four m16n8k32 E4M3 MMAs with exact UE8M0 FP32 scaling.
+__device__ __forceinline__ void score_8keys_ada(const uint32_t* br, int tig, const uint32_t a[4][4],
+                                                uint32_t sfa_lo, uint32_t sfa_hi, float acc[4]) {
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+    const uint32_t sfb_raw = br[16];
+    const uint32_t sfb_e = __shfl_sync(0xffffffffu, sfb_raw, 8 * tig);
+    const uint32_t sfb_o = __shfl_sync(0xffffffffu, sfb_raw, 8 * tig + 4);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t w0 = br[4 * g + (tig >> 1)];
+        const uint32_t w1 = br[4 * g + 2 + (tig >> 1)];
+        const uint32_t b0 = e2m1x4_to_e4m3x4((tig & 1) ? (w0 >> 16) : (w0 & 0xffffu));
+        const uint32_t b1 = e2m1x4_to_e4m3x4((tig & 1) ? (w1 >> 16) : (w1 & 0xffffu));
+        float t[4];
+        mma16832_e4m3_zero(t, a[g], b0, b1);
+        const float fa0 = rows::ue8m0_value((sfa_lo >> (8 * g)) & 0xffu);
+        const float fa1 = rows::ue8m0_value((sfa_hi >> (8 * g)) & 0xffu);
+        const float fb0 = rows::ue8m0_value((sfb_e >> (8 * g)) & 0xffu);
+        const float fb1 = rows::ue8m0_value((sfb_o >> (8 * g)) & 0xffu);
+        acc[0] = __fmaf_rn(t[0], fa0 * fb0, acc[0]);
+        acc[1] = __fmaf_rn(t[1], fa0 * fb1, acc[1]);
+        acc[2] = __fmaf_rn(t[2], fa1 * fb0, acc[2]);
+        acc[3] = __fmaf_rn(t[3], fa1 * fb1, acc[3]);
+    }
+}
+#endif  // BASALT_CUDA_CC >= 120
 
 template <int kTok>
 __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
@@ -247,8 +338,13 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
     const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
     if (blockIdx.x * kTcRows >= n_eff) return;
 
+#if BASALT_CUDA_CC >= 120
     uint32_t a0[4], a1[4], sfa0, sfa1;
     load_q_mxfp4(iq, t0 + tok, half, tok < nt, a0, a1, sfa0, sfa1);
+#else
+    uint32_t a_ada[4][4], sfa_lo, sfa_hi;
+    load_q_fp8_ada(iq, t0 + tok, half, tok < nt, a_ada, sfa_lo, sfa_hi);
+#endif
     const float w0 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + group] * w_scale) : 0.f;
     const float w1 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + group + 8] * w_scale) : 0.f;
     const int nv_tok = (tok < nt) ? ((pos[t0 + tok] + 1) / ratio) : 0;
@@ -287,11 +383,12 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
 
         float s_even[8], s_odd[8];
         if (tok < nt) {
+            const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
+#if BASALT_CUDA_CC >= 120
             float acc[8][4];
 #pragma unroll
             for (int n = 0; n < 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
 
-            const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 const uint32_t* br = Bcur + (n * 8 + group) * kIdxRowWords;
@@ -318,6 +415,25 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                 s_even[n] = se;
                 s_odd[n] = so;
             }
+#else
+            // Fuse each 8-key tile with its ReLU * w_scaled reduction so only one acc[4] is live.
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const uint32_t* br = Bcur + (n * 8 + group) * kIdxRowWords;
+                float acc[4];
+                score_8keys_ada(br, tig, a_ada, sfa_lo, sfa_hi, acc);
+                float se = fmaxf(acc[0], 0.f) * w0 + fmaxf(acc[2], 0.f) * w1;
+                float so = fmaxf(acc[1], 0.f) * w0 + fmaxf(acc[3], 0.f) * w1;
+                se += __shfl_xor_sync(0xffffffffu, se, 16);
+                so += __shfl_xor_sync(0xffffffffu, so, 16);
+                se += __shfl_xor_sync(0xffffffffu, se, 8);
+                so += __shfl_xor_sync(0xffffffffu, so, 8);
+                se += __shfl_xor_sync(0xffffffffu, se, 4);
+                so += __shfl_xor_sync(0xffffffffu, so, 4);
+                s_even[n] = se;
+                s_odd[n] = so;
+            }
+#endif
             if (half == 0 && lane < 4) {
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
@@ -375,8 +491,13 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     if (blockIdx.x * kTcRows >= n_cand) return;
 
     const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+#if BASALT_CUDA_CC >= 120
     uint32_t a0[4], a1[4], sfa0, sfa1;
     load_q_mxfp4(iq, t, half, true, a0, a1, sfa0, sfa1);
+#else
+    uint32_t a_ada[4][4], sfa_lo, sfa_hi;
+    load_q_fp8_ada(iq, t, half, true, a_ada, sfa_lo, sfa_hi);
+#endif
     const float w0 = iw[t * kIdxHeads + half * 16 + group] * w_scale;
     const float w1 = iw[t * kIdxHeads + half * 16 + group + 8] * w_scale;
 
@@ -416,12 +537,14 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
         cp_wait<1>();
         __syncthreads();
 
+        const int n_base = n_half * 32;
+        const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
+        float s_even[4], s_odd[4];
+#if BASALT_CUDA_CC >= 120
         float acc[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
 
-        const int n_base = n_half * 32;
-        const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const uint32_t* br = Bcur + (n_base + n * 8 + group) * kIdxRowWords;
@@ -434,7 +557,6 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
             mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
         }
 
-        float s_even[4], s_odd[4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
@@ -448,6 +570,24 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
             s_even[n] = se;
             s_odd[n] = so;
         }
+#else
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const uint32_t* br = Bcur + (n_base + n * 8 + group) * kIdxRowWords;
+            float acc[4];
+            score_8keys_ada(br, tig, a_ada, sfa_lo, sfa_hi, acc);
+            float se = fmaxf(acc[0], 0.f) * w0 + fmaxf(acc[2], 0.f) * w1;
+            float so = fmaxf(acc[1], 0.f) * w0 + fmaxf(acc[3], 0.f) * w1;
+            se += __shfl_xor_sync(0xffffffffu, se, 16);
+            so += __shfl_xor_sync(0xffffffffu, so, 16);
+            se += __shfl_xor_sync(0xffffffffu, se, 8);
+            so += __shfl_xor_sync(0xffffffffu, so, 8);
+            se += __shfl_xor_sync(0xffffffffu, se, 4);
+            so += __shfl_xor_sync(0xffffffffu, so, 4);
+            s_even[n] = se;
+            s_odd[n] = so;
+        }
+#endif
         if (half == 0 && lane < 4) {
 #pragma unroll
             for (int n = 0; n < 4; ++n) {

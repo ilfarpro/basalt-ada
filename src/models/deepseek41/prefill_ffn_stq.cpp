@@ -40,7 +40,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         kernels::NativeExpertLayout L{};
         core::ExpertTier::Source src{};
     };
-    std::vector<ActiveExp> res_small, other, peer_list, ram_list;
+    std::vector<ActiveExp> res_small, other, file_list, peer_list, ram_list;
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
         if (by[(size_t) e].empty()) continue;
@@ -55,6 +55,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             return false;
         }
         if (tier_) ae.src = tier_->locate(tl, e);
+        const bool is_file = !ae.src.dev && !ae.src.pinned && !ae.src.peer;
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
                 peer_list.push_back(ae);
@@ -67,12 +68,16 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             if (!ae.src.dev) main_bytes += (double) ae.ebytes;   // the main card's link reads them from the file
             if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
                 res_small.push_back(ae);
+            else if (is_file)
+                file_list.push_back(ae);
             else
                 other.push_back(ae);
             continue;
         }
         if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
+        else if (is_file)
+            file_list.push_back(ae);
         else
             other.push_back(ae);
     }
@@ -134,6 +139,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             double main_work = 0.0;
             for (const ActiveExp& ae : res_small) main_work += exp_work(ae.ne);
             for (const ActiveExp& ae : other) main_work += exp_work(ae.ne);
+            for (const ActiveExp& ae : file_list) main_work += exp_work(ae.ne);
 
             std::vector<prefillp::StqPeerItem> p_items, r_items;
             p_items.reserve(peer_list.size());
@@ -156,6 +162,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    // Run VRAM-large and RAM experts before file-backed experts so the async NVMe prefetch fills the ring first.
+    other.insert(other.end(), file_list.begin(), file_list.end());
     assign_rows(res_small);
     assign_rows(other);
     if (sp) {
@@ -293,6 +301,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     }
 
     // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
+    int file_since_ev = 0;
     for (size_t i = 0; i < other.size(); ++i) {
         const ActiveExp& ae = other[i];
         const int e = ae.e;
@@ -319,6 +328,16 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 if (pe != cudaSuccess) {
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
+                }
+            } else if (pf_on_ && tl >= 0 && (size_t) tl < pf_idx_.size() && pf_idx_[(size_t) tl][(size_t) e] >= 0) {
+                const int64_t seq = pf_base_[(size_t) tl] + pf_idx_[(size_t) tl][(size_t) e];
+                if (!wait_ready(seq, err)) return false;
+                const uint8_t* rptr = ring_ + (size_t) (seq % ring_pieces_) * slot_;
+                cudaMemcpyAsync(B.blobs, rptr, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                if (++file_since_ev >= 8) {
+                    if (!record_pf_copy(seq + 1, err)) return false;
+                    release_done(false);
+                    file_since_ev = 0;
                 }
             } else {
                 cudaEventSynchronize(B.copied);
@@ -381,15 +400,24 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         cudaEventRecord(dq_free_[d], st);
     }
+    if (pf_on_ && tl >= 0 && (size_t) tl + 1 < pf_base_.size() && pf_base_[(size_t) tl + 1] > pf_base_[(size_t) tl]) {
+        if (!record_pf_copy(pf_base_[(size_t) tl + 1], err)) return false;
+        release_done(false);
+    }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
         if (!sp->join(st, err)) return false;
         pj.disarm();
     }
     cudaEventRecord(h_done_[buf], st);
-    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
-        cudaStreamSynchronize(copy_);
-        cudaStreamSynchronize(dq_st_);
+    if (il == tier_lo_ + run_layers_ - 1) {
+        if (m_.cards() > 1) {
+            stop_prefetch();
+            cudaStreamSynchronize(copy_);
+            cudaStreamSynchronize(dq_st_);
+        } else {
+            stop_prefetch();
+        }
     }
     weighted_sum_tokens(rows_, map_, w, T, K, n, out, st);
     return true;

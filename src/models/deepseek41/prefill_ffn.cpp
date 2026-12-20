@@ -223,6 +223,8 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
                     if (!issue_next(ignored)) break;
                 }
             }
+        } else if (has_stq_ && tier_ && run_layers_ > 0 && T >= 64) {
+            (void) start_file_prefetch(1);
         }
     }
 }
@@ -241,6 +243,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     if (layer_is_exl3(el)) {
+        if (il == tier_lo_ && !ahead_primed_) {
+            stop_prefetch();
+            if (tier_ && run_layers_ > 0 && T >= 64) (void) start_file_prefetch(1);
+        }
         ahead_primed_ = false;
         return routed_stq(il, T, x, ids, w, out, st, err);
     }

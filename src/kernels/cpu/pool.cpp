@@ -440,8 +440,13 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
         const int e = i / pg, part = i % pg;
         int lo = 0, hi = 0;
         group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
-        native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
-                        lo + part_row_tail(part + 1, pg, hi - lo, group_tail_));
+        const int gr = fused_gu_gran_;
+        const bool aligned = gr > 1 && (lo % gr == 0) && ((hi - lo) % gr == 0);
+        const int r0 = lo + (aligned ? part_row_gran(part, pg, hi - lo, gr, group_tail_)
+                                     : part_row_tail(part, pg, hi - lo, group_tail_));
+        const int r1 = lo + (aligned ? part_row_gran(part + 1, pg, hi - lo, gr, group_tail_)
+                                     : part_row_tail(part + 1, pg, hi - lo, group_tail_));
+        native_gu_range(e, r0, r1);
         FusedExpert& fe = fused_[(size_t) e];
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             native_quantize(e);
@@ -452,23 +457,30 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int k = i - n * pg, e = k / pd, part = k % pd;
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
-    const int r0 = lo + part_row_tail(part, pd, hi - lo, group_tail_);
-    const int r1 = lo + part_row_tail(part + 1, pd, hi - lo, group_tail_);
+    const int gr = fused_d_gran_;
+    const bool aligned = gr > 1 && (lo % gr == 0) && ((hi - lo) % gr == 0);
+    const int r0 = lo + (aligned ? part_row_gran(part, pd, hi - lo, gr, group_tail_)
+                                 : part_row_tail(part, pd, hi - lo, group_tail_));
+    const int r1 = lo + (aligned ? part_row_gran(part + 1, pd, hi - lo, gr, group_tail_)
+                                 : part_row_tail(part + 1, pd, hi - lo, group_tail_));
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
-        help_until_ready(e, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
+        help_until_ready(e, g, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
     native_down_range(e, r0, r1);
 }
 
-void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes) {
+void ExpertPool::help_until_ready(int e, int mine, uint32_t epoch, const uint8_t* down, size_t down_bytes) {
     StallClock clock;
     const uint32_t gu_tasks = (uint32_t) (fused_n_ * group_gu_parts_);
     bool loaded = false;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         int g = 0, i = -1;
-        for (; g < n_groups_ && i < 0; ++g) i = claim_from(ghead_[g].h, epoch, gu_tasks);
+        for (int k = 0; k < n_groups_ && i < 0; ++k) {
+            g = (mine + k) % n_groups_;
+            i = claim_from(ghead_[g].h, epoch, gu_tasks);
+        }
         if (i >= 0) {
-            run_group_task(g - 1, i, epoch);
+            run_group_task(g, i, epoch);
             done_.fetch_add(1, std::memory_order_release);
             continue;
         }
@@ -505,8 +517,8 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
-                                part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
+                native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_, fused_tail_),
+                                part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_, fused_tail_));
                 FusedExpert& fe = fused_[(size_t) e];
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     native_quantize(e);
@@ -514,8 +526,8 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 }
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
-                const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
-                const int r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
+                const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_, fused_tail_);
+                const int r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_, fused_tail_);
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
@@ -539,13 +551,13 @@ int ExpertPool::part_row(int part, int parts, int rows) const {
     return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
 }
 
-int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
-    if (gran <= 1 || rows % gran != 0) return part_row(part, parts, rows);
+int ExpertPool::part_row_gran(int part, int parts, int rows, int gran, int tail) {
+    if (gran <= 1 || rows % gran != 0) return part_row_tail(part, parts, rows, tail);
     const int nblk = rows / gran;
     if (parts >= nblk) return (std::min)(part, nblk) * gran;
-    const int tail = (std::min)(fused_tail_, (std::max)(0, parts - 1));
-    const int head = parts - tail;
-    const int head_blks = nblk - tail;
+    const int t = (std::min)(tail, (std::max)(0, parts - 1));
+    const int head = parts - t;
+    const int head_blks = nblk - t;
     if (head <= 0 || head_blks < head) return (int) ((int64_t) nblk * part / parts) * gran;
     if (part <= head) return (int) ((int64_t) head_blks * part / head) * gran;
     return (head_blks + (part - head)) * gran;
@@ -882,6 +894,19 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         const int G = n_groups_;
         group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
         group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+        auto clamp_group_parts = [&](int rows, int gran, int& parts) {
+            if (gran <= 1) return;
+            int min_blks = rows;
+            for (int g = 0; g < G; ++g) {
+                int lo = 0, hi = 0;
+                group_rows(g, G, rows, lo, hi);
+                if ((lo % gran) != 0 || ((hi - lo) % gran) != 0) return;
+                min_blks = (std::min)(min_blks, (hi - lo) / gran);
+            }
+            parts = (std::min)(parts, (std::max)(1, min_blks));
+        };
+        clamp_group_parts((int) f.n_ff, fused_gu_gran_, group_gu_parts_);
+        clamp_group_parts((int) f.n_embd, fused_d_gran_, group_d_parts_);
         group_tail_ = (std::max)(1, fused_tail_ / G);
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);

@@ -82,9 +82,17 @@ bool kq256_kquant(int type) noexcept {
            type == GGML_TYPE_Q6_K;
 }
 
+// Q6_K rows take the multi-token kernel at every token count on every AVX2 CPU: its one-token and many-token sums
+// are the same bits, so a token's output does not depend on the window width.
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni) noexcept {
     if (!avx2 || nt <= 0) return false;
-    if (nt < 2 && (avx512 || !avxvnni)) return false;
+    if (type == GGML_TYPE_Q6_K) return true;
+    if (nt < 2) {
+        if (avx512) return false;
+        if (avxvnni) return kq256_kquant(type) || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
+                            type == GGML_TYPE_Q8_0;
+        return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
+    }
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;
@@ -406,8 +414,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
+        // a K-quant pair with a Q6_K half stays on the multi-token rows at one token as well, so both halves round
+        // the same at every width
+        const bool q6_pair = (f.gu_type == GGML_TYPE_Q6_K || f.up_type == GGML_TYPE_Q6_K) &&
+                             kq256_kquant(f.gu_type) && kq256_kquant(f.up_type);
+        if (f.tail == 0 && avx2 && nt > 0 &&
+            (q6_pair || (kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) && kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)))) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }

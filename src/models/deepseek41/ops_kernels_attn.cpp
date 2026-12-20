@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -292,6 +293,7 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups());
     tier_ = t;
     shared = {std::move(t), h_x_, h_rows_};
     return true;

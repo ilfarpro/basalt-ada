@@ -134,6 +134,12 @@ STQ_FORCEINLINE __m256i half_signed_from_raw(__m256i raw, __m256i mask_abs) {
     return _mm256_sign_epi16(mag, raw);
 }
 
+#if defined(BASALT_STQ_VNNI) && BASALT_STQ_VNNI
+constexpr int kSplitMaxNT = 3;
+#else
+constexpr int kSplitMaxNT = 2;
+#endif
+
 // Pure-integer decode of 8 PAIR1 codewords into 8 packed `(int16_t w0, int16_t w1)` pairs scaled by 4096 (exact, |w_q| <= 15464).
 // All 21 PAIR1 rates have rot in {3, 19}; since rotl32(x, 19) is rotl32(x, 3) with swapped 16-bit halves and we sum the two
 // halves commutatively, pre-swapping `mask1`'s halves for rot == 19 collapses all rates to a single rot == 3 shift.
@@ -142,8 +148,9 @@ STQ_FORCEINLINE __m256i decode8_int_i16(__m256i cw, __m256i v_mult, __m256i v_m0
     const __m256i s0 = half_signed_from_raw(prod, v_m0);
     const __m256i rot = _mm256_or_si256(_mm256_slli_epi32(prod, 3), _mm256_srli_epi32(prod, 29));
     const __m256i s1 = half_signed_from_raw(rot, v_m1);
-    const __m256i w0 = _mm256_add_epi16(s0, _mm256_srli_epi32(s0, 16));   // low 16 bits of each dword
-    const __m256i w1 = _mm256_add_epi16(s1, _mm256_slli_epi32(s1, 16));   // high 16 bits of each dword
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i w0 = _mm256_madd_epi16(s0, ones);                      // low 16 bits hold signed sum
+    const __m256i w1 = _mm256_slli_epi32(_mm256_madd_epi16(s1, ones), 16);   // high 16 bits hold signed sum
     return _mm256_blend_epi16(w0, w1, 0xAA);
 }
 
@@ -180,27 +187,38 @@ STQ_FORCEINLINE __m256i stq_dpwssd(__m256i acc, __m256i w, __m256i q) {
 #endif
 }
 
-// NT >= 5: one decoded 2-tile quarter's weights, accumulated in two spill-free token groups (0..3 and 4..NT-1). The
-// 16 YMM registers cannot hold acc[NT] beside decode8_int_i16's temporaries, so each group keeps at most 4 accumulators.
+// NT >= 5: accumulate one decoded 2-tile quarter. Five tokens fit in a single register pass; six or more split into
+// two groups (0..3 and 4..NT-1) so accumulators stay spill-free in 16 YMM registers.
 template<int NT>
 STQ_FORCEINLINE void accum_quarter(const __m256i (&w_pair)[2][2], const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
                                    int kh, __m256 (&bsum)[NT]) {
-    __m256i acc0[4];
-    for (int t = 0; t < 4; ++t) acc0[t] = _mm256_setzero_si256();
-    for (int dk = 0; dk < 2; ++dk) {
-        const int k = 2 * kh + dk;
-        for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][0], qa[k][t]);
-        for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][1], qb[k][t]);
+    if constexpr (NT <= 5) {
+        __m256i acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
+        for (int dk = 0; dk < 2; ++dk) {
+            const int k = 2 * kh + dk;
+            for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w_pair[dk][0], qa[k][t]);
+            for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w_pair[dk][1], qb[k][t]);
+        }
+        for (int t = 0; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc[t]));
+    } else {
+        __m256i acc0[4];
+        for (int t = 0; t < 4; ++t) acc0[t] = _mm256_setzero_si256();
+        for (int dk = 0; dk < 2; ++dk) {
+            const int k = 2 * kh + dk;
+            for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][0], qa[k][t]);
+            for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][1], qb[k][t]);
+        }
+        for (int t = 0; t < 4; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc0[t]));
+        __m256i acc1[NT - 4];
+        for (int t = 0; t < NT - 4; ++t) acc1[t] = _mm256_setzero_si256();
+        for (int dk = 0; dk < 2; ++dk) {
+            const int k = 2 * kh + dk;
+            for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][0], qa[k][t]);
+            for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][1], qb[k][t]);
+        }
+        for (int t = 4; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc1[t - 4]));
     }
-    for (int t = 0; t < 4; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc0[t]));
-    __m256i acc1[NT - 4];
-    for (int t = 0; t < NT - 4; ++t) acc1[t] = _mm256_setzero_si256();
-    for (int dk = 0; dk < 2; ++dk) {
-        const int k = 2 * kh + dk;
-        for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][0], qa[k][t]);
-        for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][1], qb[k][t]);
-    }
-    for (int t = 4; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc1[t - 4]));
 }
 
 template<int NT, int SH>
@@ -491,7 +509,7 @@ void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, flo
         }
         for (int b = 0; b < it / 8; ++b) {
             const size_t blk_off = (size_t) (8 * b) * tile_stride;
-            if constexpr (NT <= 3) {
+            if constexpr (NT <= kSplitMaxNT) {
                 __m256i qa0[8][NT], qa1[8][NT], qb0[8][NT], qb1[8][NT];
                 prep_block_q_split<NT>(a, b, qa0, qa1, qb0, qb1);
                 for (int j = 0; j < n_bands; ++j)

@@ -230,9 +230,9 @@ private:
     void drain_groups(int id, uint32_t epoch);
     /// Task i of group g's list: its gate/up parts of every expert, then its down parts.
     void run_group_task(int g, int i, uint32_t epoch);
-    /// Before a down part of expert e: gate/up tasks of any group until e's intermediate is ready, then its `down_bytes`
-    /// of down rows at `down` into the cache (prefetch_until_ready).
-    void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
+    /// Before a down part of expert e: gate/up tasks (starting from group `mine`) until e's intermediate is ready, then
+    /// its `down_bytes` of down rows at `down` into the cache (prefetch_until_ready).
+    void help_until_ready(int e, int mine, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
     /// The host's waits, bounded by `kStall`.
@@ -336,7 +336,7 @@ private:
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
     /// Granularity-aligned variant for STQ/EXL3 (exact multiples of `gran`, single-block tail, zero empty tasks).
-    int part_row_gran(int part, int parts, int rows, int gran) const;
+    static int part_row_gran(int part, int parts, int rows, int gran, int tail);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);

@@ -27,7 +27,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if BASALT_CUDA_CC >= 90
 #include <cooperative_groups.h>
+#endif
 #include <mma.h>
 
 #include <algorithm>
@@ -109,9 +111,15 @@ namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
                 cudaStream_t s) {
+#if BASALT_CUDA_CC >= 90
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                           a.idx_k_norm_w, a.rope_freq, a.comp_ik,
                                                                           a.format == CacheFormat::Fp8);
+#else
+    index_key_kernel<<<dim3(1, n_tokens), 32 * kKeyWarps, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
+                                                                  a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                                                                  a.format == CacheFormat::Fp8);
+#endif
     check_launch("index_key");
 }
 }  // namespace
