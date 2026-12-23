@@ -29,6 +29,7 @@ struct SwapRankInput {
     int32_t routed_k = 10;                        ///< routed experts per token
     std::span<const float> layer_peer_lag = {};   ///< optional measured per-layer peer lag (> 0: lagging)
     size_t max_lag_promos = 8;                    ///< per-round cap on lag-driven peer -> main promotions
+    float max_peer_bw_share = 0.0f;               ///< max single-peer bw / (bw_main + bw_peer_i); <= 0 => peer_bw_share
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
@@ -109,8 +110,9 @@ public:
         compute_layer_lag(input, peer_lag_active, has_lag_meas, has_bw_lag);
 
         // Stage 1: primary swaps within each blob-size class (CPU misses; plus standard kPromoteMargin peer promotions
-        // whenever the main GPU is at least as fast as the peer, so ultra-hot topic experts always reach the main card).
-        const bool peer_faster = has_bw_lag && input.peer_bw_share > 0.55f;
+        // whenever the main GPU is at least as fast as every peer, so ultra-hot topic experts always reach the main card).
+        const float single_s = input.max_peer_bw_share > 0.0f ? input.max_peer_bw_share : input.peer_bw_share;
+        const bool peer_faster = has_bw_lag && single_s > 0.55f;
         stage1_.clear();
         victim_used_.assign(L * E, 0);
         for (size_t c = 0; c < n_classes; ++c) {
@@ -279,8 +281,9 @@ public:
             float margin = kPromoteMargin;
             bool skip_peer = false;
             if (peer_lag_active) {
+                const float single_s = input.max_peer_bw_share > 0.0f ? input.max_peer_bw_share : input.peer_bw_share;
                 if (lagging_[(size_t) l] != 0) margin = 0.0f;
-                else if (has_bw_lag && input.peer_bw_share > 0.55f) skip_peer = true;
+                else if (has_bw_lag && single_s > 0.55f) skip_peer = true;
             } else if (promote_load > 0.0f && !input.peer.empty()) {
                 float all = 0.0f, on = 0.0f;
                 for (int32_t e = 0; e < input.experts; ++e) {
@@ -413,7 +416,10 @@ private:
             } else {
                 // Only layers with genuinely low peer load act as donors (peer incurs fixed sync/PCIe overhead beyond
                 // raw DRAM bandwidth, so a layer near the theoretical BW share is not spare donor capacity).
-                const float donor_bar = s <= 0.55f ? std::min(s * 0.70f, 0.28f) : s * (1.0f - kLagHysteresis);
+                const float single_s = has_bw_lag && input.max_peer_bw_share > 0.0f ? input.max_peer_bw_share : s;
+                const float donor_bar = single_s <= 0.55f
+                    ? std::min(s * 0.70f, std::max(0.28f, s * 0.65f))
+                    : s * (1.0f - kLagHysteresis);
                 if (u_all < kMinLayerUsage || l_gpu <= 0.0f) {
                     donor_slack_[l] = 1e9f;
                 } else if (peer_share > s * (1.0f + kLagHysteresis)) {

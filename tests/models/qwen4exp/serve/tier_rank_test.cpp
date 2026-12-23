@@ -489,6 +489,98 @@ int main() {
             return 1;
     }
 
+    // 8. 3-GPU merged peer residency and aggregate vs single-peer BW shares.
+    {
+        // 8a. SwapRankSnapshot detects xpeer0 changes encoded as (1 << 20) | slot.
+        Fixture f(2, 16);
+        f.peer.assign(f.usage.size(), -1);
+        f.peer[0] = (1 << 20) | 3;
+        basalt::models::qwen4exp::serve::SwapRankSnapshot snap;
+        SwapRankInput in0 = f.input();
+        snap.take(in0);
+        if (!check_cond(snap.matches(in0), "snapshot matches unchanged merged peer table")) return 1;
+        f.peer[1] = (1 << 20) | 4;
+        if (!check_cond(!snap.matches(f.input()), "snapshot detects xpeer0 residency change")) return 1;
+
+        // 8b. CPU misses strictly beat xpeer0 experts under a tight cap, while ultra-hot xpeer0 experts still
+        // promote in Stage 1 when max_peer_bw_share <= 0.55 even though aggregate peer_bw_share == 0.55.
+        Fixture f2(2, 16);
+        f2.peer.assign(f2.usage.size(), -1);
+        std::vector<int32_t> lcls = {0, 0};
+        // L0: 4 main (u=2 each = 8), 4 peer0/xpeer0 (u=2.45 each = 9.8 -> 55% peer share), plus 2 hot CPU misses (u=6).
+        for (int e = 0; e < 4; ++e) { f2.res[(size_t) e] = e; f2.usage[(size_t) e] = 2.0f; }
+        for (int e = 4; e < 8; ++e) { f2.peer[(size_t) e] = (1 << 20) | e; f2.usage[(size_t) e] = 2.45f; }
+        f2.usage[10] = 6.0f;
+        f2.usage[11] = 6.0f;
+        // L1: same balanced 55% peer share, plus 2 cold main victims (u=0.0).
+        for (int e = 0; e < 6; ++e) { f2.res[(size_t) (16 + e)] = 16 + e; f2.usage[(size_t) (16 + e)] = e < 4 ? 2.0f : 0.0f; }
+        for (int e = 6; e < 10; ++e) { f2.peer[(size_t) (16 + e)] = (1 << 20) | e; f2.usage[(size_t) (16 + e)] = 2.45f; }
+        SwapRanker ranker;
+        std::vector<Swap> out;
+        SwapRankInput in = f2.input();
+        in.layer_class = lcls;
+        in.peer_bw_share = 0.55f;
+        in.max_peer_bw_share = 0.378f;
+        (void) ranker.across(in, 2, 2, 4, out);
+        if (!check_cond(out.size() == 2, "3-GPU cap=2 filled")) return 1;
+        for (const Swap& s : out)
+            if (!check_cond(!s.lag_promo && (s.in == 10 || s.in == 11),
+                            "3-GPU CPU misses beat xpeer0 experts under tight cap")) return 1;
+
+        // With no CPU misses, balanced 55% aggregate share produces zero lag promos; ultra-hot xpeer0 expert
+        // (u=20 -> u-10=10 >> 0) promotes in Stage 1 because max_peer_bw_share (0.378) <= 0.55.
+        f2.usage[10] = 0.0f;
+        f2.usage[11] = 0.0f;
+        in = f2.input();
+        in.layer_class = lcls;
+        in.peer_bw_share = 0.55f;
+        in.max_peer_bw_share = 0.378f;
+        (void) ranker.across(in, 8, 8, 16, out);
+        if (!check_cond(out.empty(), "balanced 55% aggregate peer share emits zero lag promos")) return 1;
+        f2.peer[12] = (1 << 20) | 12;
+        f2.usage[12] = 20.0f;
+        in = f2.input();
+        in.layer_class = lcls;
+        in.peer_bw_share = 0.55f;
+        in.max_peer_bw_share = 0.378f;
+        (void) ranker.across(in, 8, 8, 16, out);
+        if (!check_cond(!out.empty() && !out[0].lag_promo && out[0].in == 12,
+                        "ultra-hot xpeer0 expert promotes in Stage 1 when each peer is slower than main")) return 1;
+
+        // 8c. Starved 75% peer layer draws victims strictly from non-lagging <35.75% same-class donor and converges.
+        Fixture f3(2, 24);
+        f3.peer.assign(f3.usage.size(), -1);
+        for (int e = 0; e < 12; ++e) {
+            f3.usage[(size_t) e] = 4.0f;
+            if (e < 3) f3.res[(size_t) e] = e; else f3.peer[(size_t) e] = (1 << 20) | e;   // 75% peer
+            f3.usage[(size_t) (24 + e)] = (e < 6) ? 6.0f : 1.0f;
+            if (e < 9) f3.res[(size_t) (24 + e)] = 24 + e; else f3.peer[(size_t) (24 + e)] = (1 << 20) | e; // 3/42 = 7.1% peer
+        }
+        int rounds_active = 0;
+        for (int r = 0; r < 16; ++r) {
+            SwapRankInput in3 = f3.input();
+            in3.layer_class = lcls;
+            in3.peer_bw_share = 0.55f;
+            in3.max_peer_bw_share = 0.378f;
+            in3.max_lag_promos = 2;
+            (void) ranker.across(in3, 8, 8, 16, out);
+            if (out.empty()) break;
+            ++rounds_active;
+            for (const Swap& s : out) {
+                if (!check_cond(s.lag_promo && s.layer == 0 && s.lout == 1,
+                                "3-GPU lag promo draws strictly from non-lagging same-class donor")) return 1;
+                const size_t ii = (size_t) s.layer * 24 + (size_t) s.in;
+                const size_t io = (size_t) s.lout * 24 + (size_t) s.out;
+                const int32_t mslot = f3.res[io];
+                const int32_t pslot = f3.peer[ii];
+                f3.res[io] = -1; f3.res[ii] = mslot;
+                f3.peer[ii] = -1; f3.peer[io] = pslot;
+            }
+        }
+        if (!check_cond(rounds_active > 0 && rounds_active < 10 && out.empty(),
+                        "3-GPU lag feedback converges cleanly without oscillation")) return 1;
+    }
+
     std::printf("tier rank: class-aware and peer-lag feedback tests passed\n");
     return 0;
 }

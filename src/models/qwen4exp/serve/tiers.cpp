@@ -23,7 +23,8 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
-                            int64_t n_expert, const basalt::core::PeerExperts& peer) {
+                            int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            const std::vector<std::unique_ptr<basalt::core::PeerExperts>>& xpeers) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f;
     constexpr size_t kSeedTop = 32;
@@ -34,7 +35,10 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
         // The return's slots already have owners. They do not compete for the prompt's seed for CPU experts.
         if (hist[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
         allow[i] = 0;
-        const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
+        const int64_t l = (int64_t) i / n_expert, e = (int64_t) i % n_expert;
+        bool on_peer = peer.valid() && peer.has(l, e);
+        for (const auto& xpe : xpeers)
+            if (!on_peer && xpe && xpe->valid() && xpe->has(l, e)) on_peer = true;
         rank.emplace_back((float) hist[i] * (on_peer ? kPeerHeldWeight : 1.0f), i);
     }
     const size_t k = std::min(rank.size(), kSeedTop);
@@ -118,6 +122,31 @@ void Engine::res_upload() {
     }
 }
 
+basalt::core::PeerExperts* Engine::peer_at(int idx) {
+    if (idx == 0) return peer.valid() ? &peer : nullptr;
+    if (idx >= 1 && (size_t) (idx - 1) < xpeers.size()) {
+        auto& xp = xpeers[(size_t) (idx - 1)];
+        return xp && xp->valid() ? xp.get() : nullptr;
+    }
+    return nullptr;
+}
+
+const basalt::core::PeerExperts* Engine::peer_at(int idx) const {
+    if (idx == 0) return peer.valid() ? &peer : nullptr;
+    if (idx >= 1 && (size_t) (idx - 1) < xpeers.size()) {
+        const auto& xp = xpeers[(size_t) (idx - 1)];
+        return xp && xp->valid() ? xp.get() : nullptr;
+    }
+    return nullptr;
+}
+
+int Engine::peer_owner(int64_t layer, int64_t expert) const {
+    if (peer.valid() && peer.has(layer, expert)) return 0;
+    for (size_t q = 0; q < xpeers.size(); ++q)
+        if (xpeers[q] && xpeers[q]->valid() && xpeers[q]->has(layer, expert)) return (int) q + 1;
+    return -1;
+}
+
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
 // holds or takes in this round; with one tier r0 is its whole view
 bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
@@ -177,20 +206,42 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     res_upload();
     // a promoted expert is CUDA0's now: its peer slot takes the expert CUDA0 gave up (in RAM since the commit)
     for (const auto& p : promoted) {
+        basalt::core::PeerExperts* owner = peer_at(p[3]);
+        if (owner == nullptr) continue;
+        const int dst_owner = peer_owner(p[0], p[2]);
+        const uint8_t* blob = (dst_owner >= 0 && dst_owner != p[3]) ? nullptr : srcp->blob(p[0], p[2]);
         std::string perr;
-        if (!peer.reassign(p[0], p[1], p[0], p[2], srcp->blob(p[0], p[2]), perr))
+        if (!owner->reassign(p[0], p[1], p[0], p[2], blob, perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     promoted.clear();
 }
 
 SwapRankInput Engine::rank_input() {
-    const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
+    std::span<const int32_t> peers;
+    if (peer.valid()) {
+        if (xpeers.empty()) {
+            peers = std::span<const int32_t>(peer.residency());
+        } else {
+            const auto& r0 = peer.residency();
+            merged_peer_res_.assign(r0.begin(), r0.end());
+            for (size_t q = 0; q < xpeers.size(); ++q) {
+                if (!xpeers[q] || !xpeers[q]->valid()) continue;
+                const auto& rq = xpeers[q]->residency();
+                const size_t n = std::min(merged_peer_res_.size(), rq.size());
+                const int32_t tag = (int32_t) (q + 1) << 20;
+                for (size_t i = 0; i < n; ++i)
+                    if (merged_peer_res_[i] < 0 && rq[i] >= 0) merged_peer_res_[i] = tag | rq[i];
+            }
+            peers = std::span<const int32_t>(merged_peer_res_);
+        }
+    }
     const std::span<const int32_t> lcls = peer.valid() ? std::span<const int32_t>(xq_layer_class_) : std::span<const int32_t>{};
     return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers,
             loan_return_.state.protected_experts, lcls,
             peer.valid() ? peer_bw_share_ : 0.0f,
-            ema_window_tokens_, (int32_t) K};
+            ema_window_tokens_, (int32_t) K, {}, 8,
+            peer.valid() ? max_peer_bw_share_ : 0.0f};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -291,7 +342,7 @@ bool Engine::adapt() {
         host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
         srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
-        if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
+        if (const int po = peer_owner(s.layer, s.in); po >= 0) promoted.push_back({s.layer, s.in, s.out, po});
     }
     if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
     (void) main_live;
@@ -354,8 +405,10 @@ bool Engine::xq_round() {
     }
     auto plan = [&](Swap s) -> bool {
         if (lay.blob_bytes(s.layer) != lay.blob_bytes(s.lout)) return true;
-        // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
-        const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
+        // an expert only a peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
+        const int po = peer_owner(s.layer, s.in);
+        basalt::core::PeerExperts* owner = peer_at(po);
+        const bool p2p = peer_excl && owner != nullptr && !src.has_resident(s.layer, s.in);
         if (p2p && src.has_resident(s.lout, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the victim layer's
             // least-routed expert without one goes instead, if that is still a gain
@@ -397,9 +450,8 @@ bool Engine::xq_round() {
             }
             if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
-        if (p2p) peer.hold(s.layer, s.in);
-        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      peer.valid() && peer.has(s.layer, s.in), p2p});
+        if (p2p) owner->hold(s.layer, s.in);
+        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg, (int8_t) po, p2p});
         return true;
     };
     auto rollback_xq = [&]() {
@@ -487,8 +539,9 @@ bool Engine::xq_advance(bool wait) {
         for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
             std::string perr;
             if (x.p2p) {
-                if (!peer.copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
-                    basalt::log::error("basalt serve", "%s", perr.c_str());
+                basalt::core::PeerExperts* owner = peer_at(x.promo_peer);
+                if (owner == nullptr || !owner->copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
+                    basalt::log::error("basalt serve", "%s", owner ? perr.c_str() : "adaptive p2p owner missing");
                     return false;
                 }
                 if (timing)
@@ -600,9 +653,13 @@ bool Engine::xq_advance(bool wait) {
     }
     for (size_t i = 0; i < xq.size(); ++i) {   // a promoted expert's peer slot takes the one CUDA0 gave up, from any layer
         const XSwap& x = xq[i];
-        if (!x.promo || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
+        if (x.promo_peer < 0 || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
+        basalt::core::PeerExperts* owner = peer_at(x.promo_peer);
+        if (owner == nullptr) continue;
+        const int dst_owner = peer_owner(x.lout, x.out);
+        const uint8_t* blob = (dst_owner >= 0 && dst_owner != x.promo_peer) ? nullptr : srcp->blob(x.lout, x.out);
         std::string perr;
-        if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
+        if (!owner->reassign(x.layer, x.in, x.lout, x.out, blob, perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     xq.clear();
@@ -690,25 +747,52 @@ int Engine::init_tiers() {
         }
     }
     const bool uniform_blobs = uniq_blobs.size() <= 1;
-    // Target peer load share from hardware memory bandwidth (or explicit --gpu-share when given); 0 on 1-GPU.
+    // Target aggregate peer load share and max single-peer load share from hardware memory bandwidth
+    // (or explicit --gpu-share when given); 0 on 1-GPU.
     peer_bw_share_ = 0.0f;
+    max_peer_bw_share_ = 0.0f;
     if (peer.valid()) {
-        if (o.gpus.given.size() >= 2 && o.gpus.given[0] + o.gpus.given[1] > 0.0) {
-            peer_bw_share_ = (float) (o.gpus.given[1] / (o.gpus.given[0] + o.gpus.given[1]));
+        int d0 = 0;
+        cudaGetDevice(&d0);
+        const size_t n_peers = 1 + xpeers.size();
+        const size_t n_cards = 1 + n_peers;
+        const bool use_given = o.gpus.given.size() >= n_cards && o.gpus.given[0] > 0.0;
+        double bw0 = 0.0;
+        if (use_given) {
+            bw0 = o.gpus.given[0];
         } else {
-            int d0 = 0;
-            cudaGetDevice(&d0);
             const double nvml0 = o.gpus.cards.size() > 0 ? o.gpus.cards[0].info.mem_gbps : 0.0;
-            const double nvml1 = o.gpus.cards.size() > 1 ? o.gpus.cards[1].info.mem_gbps : 0.0;
-            const double bw0 = engine_local::card_bandwidth_gbps(nvml0, d0);
-            const double bw1 = engine_local::card_bandwidth_gbps(nvml1, peer.device());
-            if (bw0 > 0.0 && bw1 > 0.0) peer_bw_share_ = (float) (bw1 / (bw0 + bw1));
+            bw0 = engine_local::card_bandwidth_gbps(nvml0, d0);
+        }
+        double bw_peers = 0.0;
+        double bw_max_peer = 0.0;
+        bool all_ok = bw0 > 0.0;
+        for (size_t pi = 0; pi < n_peers && all_ok; ++pi) {
+            const basalt::core::PeerExperts* pe = peer_at((int) pi);
+            if (pe == nullptr) continue;
+            double bwp = 0.0;
+            if (use_given) {
+                bwp = o.gpus.given[1 + pi];
+            } else {
+                const double nvmlp = o.gpus.cards.size() > 1 + pi ? o.gpus.cards[1 + pi].info.mem_gbps : 0.0;
+                bwp = engine_local::card_bandwidth_gbps(nvmlp, pe->device());
+            }
+            if (bwp > 0.0) {
+                bw_peers += bwp;
+                bw_max_peer = std::max(bw_max_peer, bwp);
+            } else {
+                all_ok = false;
+            }
+        }
+        if (all_ok && bw_peers > 0.0) {
+            peer_bw_share_ = (float) (bw_peers / (bw0 + bw_peers));
+            max_peer_bw_share_ = (float) (bw_max_peer / (bw0 + bw_max_peer));
         }
     }
     ema_window_tokens_ = o.spec > 1 ? std::min<float>((float) o.spec, 4.0f) : 1.0f;
-    // On 1-GPU preserve the existing uniform-blob rule (strict no-op). With a single peer tier (including peer_excl
+    // On 1-GPU preserve the existing uniform-blob rule (strict no-op). With one or more peer tiers (including peer_excl
     // and mixed blob sizes), class-aware cross-layer swaps stay strictly within equal-blob-size classes.
-    xq_across = !any_per_expert && (peer.valid() ? xpeers.empty() : (xpeers.empty() && !peer_excl && uniform_blobs));
+    xq_across = !any_per_expert && (peer.valid() ? true : (!peer_excl && uniform_blobs));
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap

@@ -144,7 +144,8 @@ bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss,
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
-                            int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            const std::vector<std::unique_ptr<basalt::core::PeerExperts>>& xpeers);
 
 
 class Session;
@@ -298,7 +299,7 @@ private:
     cudaStream_t adapt_stream{};
     // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
     std::vector<std::pair<int32_t, int32_t>> pending{};
-    std::vector<std::array<int32_t, 3>> promoted{};   // (layer, in, out) of swaps from the peer
+    std::vector<std::array<int32_t, 4>> promoted{};   // (layer, in, out, peer_idx) of swaps from a peer
     cudaEvent_t adapt_ev{};
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
@@ -317,11 +318,13 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg; int8_t promo_peer; bool p2p; };
     bool peer_excl{};
     bool xq_across{};
     std::vector<int32_t> xq_layer_class_{};
+    std::vector<int32_t> merged_peer_res_{};
     float peer_bw_share_{};
+    float max_peer_bw_share_{};
     float ema_window_tokens_{1.0f};
     std::vector<XSwap> xq{};
     int xq_stage{};
@@ -545,6 +548,10 @@ private:
     basalt::core::Verifier& stage_verb(int st);
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     void res_upload();
+    basalt::core::PeerExperts* peer_at(int idx);
+    const basalt::core::PeerExperts* peer_at(int idx) const;
+    int peer_owner(int64_t layer, int64_t expert) const;
+    bool any_peer_has(int64_t layer, int64_t expert) const { return peer_owner(layer, expert) >= 0; }
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
     SwapRankInput rank_input();

@@ -386,7 +386,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     // what a slot of the main card gains from an expert: its routing, less where a peer already serves it
     auto gain = [&](int64_t j) {
         const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
-        return peer.valid() && peer.has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
+        return any_peer_has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
     std::string ferr;
