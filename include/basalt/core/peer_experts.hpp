@@ -172,9 +172,11 @@ public:
     bool finish(float* out, std::string& err);
 
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
-    /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
-    /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
-    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
+    /// or -1) nor the peer holds into the peer's least-used slots (cross-layer within equal blob-size classes when
+    /// `across` is true, with optional `prof_rank` tiebreak).  Copies run on the peer's refill stream; a swapped-in
+    /// expert becomes resident at `apply_pending`.  Call only between verify windows.
+    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
+               const int32_t* prof_rank = nullptr, bool across = true);
     void apply_pending(bool wait);
     /// The first half of `apply_pending`: once the evictions' copies landed, queue the incoming experts' copies and
     /// return without waiting for them (`apply_pending` then lands them).  False when `wait` is off and they are not done.
@@ -244,7 +246,7 @@ private:
     std::vector<uint8_t> hold_;                       ///< [n_layers * n_expert]: not to be evicted
     /// `off` is the RAM place the victim is copied to, or `kHasPlace` when the victim already has one
     static constexpr uint64_t kHasPlace = ~0ull;
-    struct Evict { int32_t layer, in, out, slot; uint64_t off; };
+    struct Evict { int32_t layer, in, lout, out, slot; uint64_t off; };
     std::vector<Evict> evicting_;                     ///< exclusive swaps whose victim is still being copied to RAM
     cudaEvent_t evict_ev_ = nullptr;
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;

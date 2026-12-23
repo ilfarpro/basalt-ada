@@ -325,6 +325,8 @@ private:
     std::vector<int32_t> merged_peer_res_{};
     float peer_bw_share_{};
     float max_peer_bw_share_{};
+    std::vector<float> peer_bws_{};
+    uint32_t peer_adapt_rr_{0};
     float ema_window_tokens_{1.0f};
     std::vector<XSwap> xq{};
     int xq_stage{};

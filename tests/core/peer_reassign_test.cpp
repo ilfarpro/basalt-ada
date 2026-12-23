@@ -181,6 +181,95 @@ void run_mixed_slot_bounds() {
     check(peer.read_wait(err), err);
     check(std::all_of(read_big.begin(), read_big.end(), [](uint8_t v) { return v == 1 * experts + 2 + 1; }),
           "same-size place wrote wrong bytes");
+
+    // Cross-class isolation in PeerExperts::adapt: hot expert on big layer 1 must NOT evict cold slot on small layer 0,
+    // and hot expert on small layer 0 must NOT evict cold slot on big layer 1.
+    std::vector<int32_t> main_res(2 * experts, -1);
+    std::vector<float> usage(2 * experts, 0.0f);
+    usage[1 * experts + 4] = 50.0f;   // hot missing expert in big layer 1 (only resident big slot is 1*experts+2 with u=0)
+    // Put a cold expert on small layer 0 with u=0 and make big layer 1 resident warm with u=100 so big has no swap.
+    usage[1 * experts + 2] = 100.0f;
+    check(peer.adapt(usage.data(), main_res.data(), 4, err, nullptr, true), err);
+    peer.apply_pending(true);
+    check(peer.residency()[0] == 0 && peer.residency()[1] == 1 && peer.residency()[1 * experts + 2] == 2,
+          "mixed-size big candidate must not evict small-layer slots");
+
+    std::fill(usage.begin(), usage.end(), 0.0f);
+    usage[0] = 100.0f;
+    usage[1] = 100.0f;
+    usage[0 * experts + 4] = 50.0f;   // hot missing expert in small layer 0; big layer 1 slot 2 has u=0
+    check(peer.adapt(usage.data(), main_res.data(), 4, err, nullptr, true), err);
+    peer.apply_pending(true);
+    check(peer.residency()[1 * experts + 2] == 2 && peer.residency()[0 * experts + 4] < 0,
+          "mixed-size small candidate must not evict big-layer slot");
+}
+
+void run_cross_layer_and_hysteresis(const FixtureFile& file, size_t bytes, bool exclusive) {
+    std::string err;
+    FileExpertSource src;
+    check(src.open(FileRange(file.path.string()), layers, experts, err), err);
+    ExpertCache primary;
+    if (exclusive) {
+        check(primary.open(1, layers, experts, (int64_t) bytes, err), err);
+        src.set_spares(2);
+        check(src.pin_cache_complement(primary, err, false, {{0, 0}, {0, 1}}, -1, 0), err);
+    }
+    PeerExperts peer;
+    check(peer.prepare(1, src, layers, experts, dim, dim, err), err);
+    check(peer.open_slots(std::vector<int64_t>(2, (int64_t) bytes), err), err);
+    for (int e = 0; e < 2; ++e) {
+        peer.admit(0, e, e);
+        peer.slot_in(e, src.blob(0, e), 0, bytes);
+    }
+    check(peer.read_wait(err), err);
+    if (exclusive) peer.set_exclusive(&src);
+
+    std::vector<int32_t> main_res(layers * experts, -1);
+    std::vector<float> usage(layers * experts, 0.0f);
+    std::vector<int32_t> rank(layers * experts, 0);
+    // Equal-usage (0.0f) victims on layer 0: give expert 0 worse rank (90) and expert 1 better rank (10).
+    rank[0] = 90;
+    rank[1] = 10;
+    // Equal-usage candidates on layer 1: expert 2 rank 5 (best), expert 3 rank 50.
+    rank[experts + 2] = 5;
+    rank[experts + 3] = 50;
+
+    // Hysteresis anti-thrash: vict.u = 4.0f, cand.u = 5.6f (< 4.0*1.25 + 1.5 = 6.5f) must NOT swap.
+    usage[0] = 4.0f;
+    usage[1] = 4.0f;
+    usage[experts + 2] = 5.6f;
+    check(peer.adapt(usage.data(), main_res.data(), 1, err, rank.data(), true), err);
+    peer.apply_pending(true);
+    check(peer.residency()[0] == 0 && peer.residency()[1] == 1 && peer.residency()[experts + 2] < 0,
+          "hysteresis must block marginal swap (5.6 vs 4.0*1.25+1.5=6.5)");
+
+    // Crossing the bar (6.6f >= 6.5f) with equal victims/candidates: evict worse-ranked (0) and admit better-ranked (1:2).
+    usage[experts + 2] = 6.6f;
+    usage[experts + 3] = 6.6f;
+    check(peer.adapt(usage.data(), main_res.data(), 1, err, rank.data(), true), err);
+    peer.apply_pending(true);
+    check(peer.residency()[0] < 0 && peer.residency()[1] == 1 && peer.residency()[experts + 2] == 0,
+          "cross-layer adapt must evict worse-ranked victim and admit better-ranked candidate");
+    if (exclusive) {
+        check(src.has_resident(0, 0) && !src.has_resident(1, 2), "exclusive cross-layer RAM ownership");
+        check(src.blob(0, 0)[0] == 1, "exclusive cross-layer eviction preserved bytes");
+    }
+    std::vector<uint8_t> buf(bytes);
+    peer.slot_out(peer.residency()[experts + 2], buf.data(), 0, bytes);
+    check(peer.read_wait(err), err);
+    check(std::all_of(buf.begin(), buf.end(), [](uint8_t v) { return v == experts + 2 + 1; }),
+          "cross-layer slot holds exact incoming layer 1 bytes");
+
+    // Duplicate victim (main_res[1] >= 0) swaps even at cand.u == 2.0f.
+    usage[0] = 0.0f;
+    main_res[1] = 0;
+    usage[1] = 100.0f;
+    usage[experts + 3] = 2.0f;
+    check(peer.adapt(usage.data(), main_res.data(), 1, err, rank.data(), true), err);
+    peer.apply_pending(true);
+    check(peer.residency()[1] < 0 && peer.residency()[experts + 3] == 1,
+          "duplicate victim swaps at cand.u == 2.0");
+    check(peer.slot_stats().unaccounted == 0, "unaccounted slots == 0 after cross-layer swaps");
 }
 }
 
@@ -208,6 +297,8 @@ int main() {
         check(expert_layout_load_text(layout, layers, experts, err, dim, dim), err);
         run(file, fmt.bytes, false);
         run(file, fmt.bytes, true);
+        run_cross_layer_and_hysteresis(file, fmt.bytes, false);
+        run_cross_layer_and_hysteresis(file, fmt.bytes, true);
         run_mixed_slot_bounds();
         std::puts("peer promotion, refill, slot bytes, mixed-slot bounds and exclusive RAM ownership passed");
     } catch (const std::exception& e) {

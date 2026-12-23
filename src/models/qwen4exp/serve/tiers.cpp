@@ -148,24 +148,86 @@ int Engine::peer_owner(int64_t layer, int64_t expert) const {
 }
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
-// holds or takes in this round; with one tier r0 is its whole view
+// holds or takes in this round; with multiple peers, route eligible misses to balance per-layer load / bw across cards.
 bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
-    if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
+    const int32_t* pr = prof_rank.empty() ? nullptr : prof_rank.data();
+    if (xpeers.empty())
+        return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr, pr, xq_across);
     const size_t nt = 1 + xpeers.size();
     auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
+    const size_t total = r0.size();
+    const size_t L = (size_t) g.n_layers, E = (size_t) g.n_expert;
+    const float* usage = drive.d.usage.data();
+
+    // Build union of resident and incoming experts across all valid peers and per-layer usage per peer.
+    std::vector<uint8_t> on_any(total, 0);
+    std::vector<std::vector<float>> layer_u(nt, std::vector<float>(L, 0.0f));
+    for (size_t t = 0; t < nt; ++t) {
+        if (!tier(t).valid()) continue;
+        const std::vector<int32_t>& rt = tier(t).residency();
+        for (size_t i = 0; i < total && i < rt.size(); ++i) {
+            if (rt[i] >= 0) {
+                on_any[i] = 1;
+                layer_u[t][i / E] += usage[i];
+            }
+        }
+        for (size_t i : tier(t).incoming()) {
+            if (i < total) {
+                on_any[i] = 1;
+                layer_u[t][i / E] += usage[i];
+            }
+        }
+    }
+
+    // Rank eligible CPU misses and assign each to the peer with lowest layer_u[t][l] / bw[t].
+    struct Miss { float u; int32_t rank; size_t idx; };
+    std::vector<Miss> misses;
+    for (size_t i = 0; i < total; ++i) {
+        if (r0[i] >= 0 || on_any[i] || usage[i] < 2.0f) continue;
+        misses.push_back({usage[i], pr != nullptr ? pr[i] : 0, i});
+    }
+    const size_t cap = std::min(misses.size(), nt * (size_t) std::max(swaps_each, 0));
+    if (cap > 0) {
+        std::partial_sort(misses.begin(), misses.begin() + (ptrdiff_t) cap, misses.end(),
+                          [](const Miss& a, const Miss& b) {
+                              if (a.u != b.u) return a.u > b.u;
+                              if (a.rank != b.rank) return a.rank < b.rank;
+                              return a.idx < b.idx;
+                          });
+    }
+    std::vector<int8_t> assign(total, -1);
+    for (size_t m = 0; m < cap; ++m) {
+        const size_t i = misses[m].idx;
+        const size_t l = i / E;
+        size_t best_t = nt;
+        double best_load = 0.0;
+        for (size_t k = 0; k < nt; ++k) {
+            const size_t t = (size_t) (peer_adapt_rr_ + k) % nt;
+            if (!tier(t).valid()) continue;
+            const double bw = (t < peer_bws_.size() && peer_bws_[t] > 0.0f) ? (double) peer_bws_[t] : 1.0;
+            const double load = (double) layer_u[t][l] / bw;
+            if (best_t == nt || load < best_load) {
+                best_t = t;
+                best_load = load;
+            }
+        }
+        if (best_t < nt) {
+            assign[i] = (int8_t) best_t;
+            layer_u[best_t][l] += misses[m].u;
+        }
+    }
+    ++peer_adapt_rr_;
+
     for (size_t t = 0; t < nt; ++t) {
         if (!tier(t).valid()) continue;
         std::vector<int32_t> seen = r0;
-        for (size_t u = 0; u < nt; ++u) {
-            if (u == t || !tier(u).valid()) continue;
-            const std::vector<int32_t>& ru = tier(u).residency();
-            for (size_t i = 0; i < seen.size() && i < ru.size(); ++i)
-                if (ru[i] >= 0) seen[i] = 0;
-            for (size_t i : tier(u).incoming())
-                if (i < seen.size()) seen[i] = 0;
+        for (size_t i = 0; i < total; ++i) {
+            // Only mask experts absent from this peer: assigned misses go to another peer without faking duplicates.
+            if (on_any[i] && tier(t).residency()[i] < 0) seen[i] = 0;
+            else if (assign[i] >= 0 && (size_t) assign[i] != t && tier(t).residency()[i] < 0) seen[i] = 0;
         }
-        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
+        if (!tier(t).adapt(usage, seen.data(), swaps_each, perr, pr, xq_across)) return false;
     }
     return true;
 }
@@ -754,10 +816,12 @@ int Engine::init_tiers() {
     // (or explicit --gpu-share when given); 0 on 1-GPU.
     peer_bw_share_ = 0.0f;
     max_peer_bw_share_ = 0.0f;
+    peer_bws_.clear();
     if (peer.valid()) {
         int d0 = 0;
         cudaGetDevice(&d0);
         const size_t n_peers = 1 + xpeers.size();
+        peer_bws_.assign(n_peers, 0.0f);
         const size_t n_cards = 1 + n_peers;
         const bool use_given = o.gpus.given.size() >= n_cards && o.gpus.given[0] > 0.0;
         double bw0 = 0.0;
@@ -781,6 +845,7 @@ int Engine::init_tiers() {
                 bwp = engine_local::card_bandwidth_gbps(nvmlp, pe->device());
             }
             if (bwp > 0.0) {
+                peer_bws_[pi] = (float) bwp;
                 bw_peers += bwp;
                 bw_max_peer = std::max(bw_max_peer, bwp);
             } else {
