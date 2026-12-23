@@ -916,3 +916,21 @@ Two `v0.8.0` merge regressions restored on `qwen4exp`:
     - `tg prose`: A `130.87 tok/s` (`17.262 ms/w`, `acc 65.19%`) vs B `127.93 tok/s` (`17.371 ms/w`, `acc 64.27%`).
     - `pp16384`: A `4724.2 tok/s` (`4477, 4957; 4507, 4956`) → B **`4738.5 tok/s`** (`4510, 4957; 4530, 4957`, `+0.30%`).
   - **`UD-Q6_K_XL` VRAM safety smoke (`-t prose -r 1`, 2-GPU peer, `--kv int8 --max-context 204800`):** `2134` main + `3582` peer = `5716` GPU slots (`+29` main slots vs `v0.8.0`), `0.0 GiB` SSD spill, `130 MiB` free VRAM, `tg prose 102.9 tok/s`.
+
+## 2-GPU Peer Baselines for Multi-GPU Scaling (2026-12-23, commit `5e27805f6`)
+
+Reference 2-GPU baselines before adding further peer GPUs. Hardware: AMD EPYC 7443 (24 cores, 128 GiB 8-channel DDR4-2400, `109.3 GB/s` RAM read, 100% 2 MiB huge pages), RTX 4080 SUPER (`320 W`, PCIe 4.0 x16 `26.0 GB/s` H2D) main + RTX 5060 Ti (`180 W`, PCIe 4.0 x8 `14.2 GB/s` H2D) peer, CUDA `13.5`, `0` SSD spills.
+
+Command:
+`basalt-bench --model <PACK> -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800`
+
+| pack | placement (main + peer = GPU / RAM) | fixture | tok/s (`r1, r2`) | ms/w | passes/s | `mix_verify` / `T8` (ms) | accept % / draft len |
+|---|---|---|---:|---:|---:|---:|---:|
+| `UD-Q4_K_XL` | `3061` (`8.94 GiB`) + `5117` (`14.91 GiB`) = `8178` (`33%`) / `47.8 GiB` RAM, `128 MiB` free | `pp16384` | **4738.5** (`4510, 4957`; wall `4674`) | — | — | — | — |
+| | | `tg conv` | **134.3** (`134.2, 134.3`; 4-run mean) | `18.31` | `54.6` | `16.07` / `31.82` | `72.0%` / `2.04` |
+| | | `tg struct` | **277.1** (`275.4, 277.2`; 4-run mean) | `27.97` | `35.8` | `23.94` / `24.02` | `97.7%` / `6.91` |
+| | | `tg prose` | **127.9** (`127.6, 127.6`; 4-run mean) | `17.37` | `57.6` | `15.20` / `27.85` | `64.3%` / `1.91` |
+| `UD-Q6_K_XL` | `2134` (`8.83 GiB`) + `3582` (`14.83 GiB`) = `5716` (`23%`) / `78.1 GiB` RAM, `130 MiB` free | `pp16384` | **3526.0** (`3422, 3630`; wall `3485`) | — | — | — | — |
+| | | `tg conv` | **103.6** (`101.8, 105.5`) | `22.39` | `44.7` | `19.88` / `44.95` | `72.1%` / `1.84` |
+| | | `tg struct` | **184.3** (`183.1, 185.6`) | `42.00` | `23.8` | `37.85` / `38.17` | `98.0%` / `6.88` |
+| | | `tg prose` | **103.3** (`106.5, 100.2`) | `20.85` | `48.0` | `18.10` / `38.47` | `64.2%` / `1.81` |
