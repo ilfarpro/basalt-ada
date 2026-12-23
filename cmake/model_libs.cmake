@@ -115,6 +115,14 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_balance_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_balance_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_balance_test COMMAND qwen4exp_tier_balance_test)
+  add_executable(qwen4exp_cpu_warm_test tests/models/qwen4exp/decode/cpu_warm_test.cpp)
+  target_include_directories(qwen4exp_cpu_warm_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/decode/verify
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_cpu_warm_test PRIVATE model_qwen4exp_engine warnings)
+  basalt_cpu_test(NAME qwen4exp_cpu_warm_test COMMAND qwen4exp_cpu_warm_test)
   add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)

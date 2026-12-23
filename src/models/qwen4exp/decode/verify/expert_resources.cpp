@@ -171,10 +171,11 @@ bool Verifier::dm_init(std::string& err) {
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
         return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
+    bool any_per_expert = false;
+    for (int64_t l = 0; l < g.n_layers && !any_per_expert; ++l)
+        any_per_expert = lay.has_per_expert(l);
     const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
-                          });
+                          !any_per_expert && lay.fmt.size() >= (size_t) g.n_layers;
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -284,8 +285,11 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->fmts.assign(lay.fmt.begin(), lay.fmt.begin() + (ptrdiff_t) g.n_layers);
+        w->pool = warm_pool_;
+        w->n_groups = std::max(1, warm_pool_->groups());
+        for (int gg = 0; gg < w->n_groups && gg < basalt::kernels::cpu::ExpertPool::kMaxGroups; ++gg)
+            w->spans[gg].reserve(256);
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }

@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include <atomic>
 #include <vector>
@@ -17,24 +18,34 @@ namespace basalt::core {
 // predicted experts only the CPU holds by their summed weight, and read the likeliest one into their caches.  The next
 // batch stops the work; the experts are computed as before.
 struct CpuWarm {
+    static constexpr int kMaxWarm = 4;
+
     std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
                               ///< and value i + 16 in its high nibble, each the code plus 8
     std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
     int n_expert = 0, n_embd = 0, k = 0;
-    size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
+    std::vector<basalt::kernels::cpu::NativeFmt> fmts;   ///< [n_layers] per-layer expert blob layout
     ExpertSource* src = nullptr;
+    basalt::kernels::cpu::ExpertPool* pool = nullptr;
+    int n_groups = 1;
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
-    const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
+    const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer0 residency (res1 may be null)
+    const int32_t* xres[basalt::kernels::kDmMaxX] = {};
+    int n_xres = 0;
     std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
-    const uint8_t* blob = nullptr;                    ///< the expert to read, or null
+    struct Span { const uint8_t* p; uint32_t n; };
+    std::vector<Span> spans[basalt::kernels::cpu::ExpertPool::kMaxGroups];
+    struct alignas(64) GroupNext { std::atomic<int> i{0}; };
+    GroupNext next_span[basalt::kernels::cpu::ExpertPool::kMaxGroups];
     std::atomic<uint64_t> sink{0};
 };
 
 namespace verify_detail {
+void warm_select(CpuWarm& c);
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
                   std::vector<uint8_t>* q4, std::vector<float>* s4);

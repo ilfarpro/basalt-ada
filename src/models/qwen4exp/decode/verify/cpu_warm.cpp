@@ -76,9 +76,18 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
 }
 #endif
 
-// every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
+// every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; queue up to
+// kMaxWarm likeliest blobs sliced by L3 group in compute order (gate, up, down) so each CCX warms the rows it computes
 void warm_select(CpuWarm& c) {
+    const int G = std::clamp(c.n_groups, 1, basalt::kernels::cpu::ExpertPool::kMaxGroups);
+    for (int g = 0; g < G; ++g) {
+        c.spans[g].clear();
+        c.next_span[g].i.store(0, std::memory_order_relaxed);
+    }
     const int NE = c.n_expert, K = std::min(c.k, 16);
+    if (c.src == nullptr || c.res0 == nullptr || NE <= 0 || NE > 512 ||
+        c.layer < 0 || (size_t) c.layer >= c.fmts.size())
+        return;
     float score[512] = {};
     for (int t = 0; t < c.n_tok; ++t) {
         const float* lg = c.logits.data() + (size_t) t * NE;
@@ -97,19 +106,69 @@ void warm_select(CpuWarm& c) {
         for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
         for (int j = 0; j < m; ++j) {
             const int e = top[j];
-            if (c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
+            bool on_gpu = c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0);
+            for (int q = 0; !on_gpu && q < c.n_xres; ++q)
+                on_gpu = c.xres[q] != nullptr && c.xres[q][e] >= 0;
+            if (on_gpu) continue;
             score[e] += w[j] / sum;
         }
     }
-    int best = -1;
-    for (int e = 0; e < NE; ++e)
-        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    struct Pick { float score; int e; };
+    Pick picks[CpuWarm::kMaxWarm];
+    int np = 0;
+    for (int e = 0; e < NE; ++e) {
+        const float s = score[e];
+        if (s <= 0.0f) continue;
+        if (np == CpuWarm::kMaxWarm && s <= picks[np - 1].score) continue;
+        int j = np < CpuWarm::kMaxWarm ? np++ : CpuWarm::kMaxWarm - 1;
+        while (j > 0 && picks[j - 1].score < s) { picks[j] = picks[j - 1]; --j; }
+        picks[j] = {s, e};
+    }
+    // Check resident_blob only for ranked candidates; refill if any picked expert is not resident.
+    const uint8_t* blobs[CpuWarm::kMaxWarm];
+    int nb = 0;
+    uint8_t used[512] = {};
+    for (int attempt = 0; attempt < CpuWarm::kMaxWarm; ++attempt) {
+        for (int i = 0; i < np && nb < CpuWarm::kMaxWarm; ++i) {
+            if (used[picks[i].e]) continue;
+            used[picks[i].e] = 1;
+            const uint8_t* b = c.src->resident_blob(c.layer, picks[i].e);
+            if (b != nullptr) blobs[nb++] = b;
+        }
+        if (nb >= CpuWarm::kMaxWarm || np == 0) break;
+        np = 0;
+        for (int e = 0; e < NE; ++e) {
+            const float s = score[e];
+            if (s <= 0.0f || used[e]) continue;
+            if (np == CpuWarm::kMaxWarm && s <= picks[np - 1].score) continue;
+            int j = np < CpuWarm::kMaxWarm ? np++ : CpuWarm::kMaxWarm - 1;
+            while (j > 0 && picks[j - 1].score < s) { picks[j] = picks[j - 1]; --j; }
+            picks[j] = {s, e};
+        }
+    }
+    if (nb == 0) return;
+    constexpr uint32_t kChunk = 64u << 10;
+    const auto& f = c.fmts[(size_t) c.layer];
+    auto add = [&](int g, const uint8_t* p, size_t len) {
+        for (size_t o = 0; o < len; o += kChunk)
+            c.spans[g].push_back({p + o, (uint32_t) std::min<size_t>(kChunk, len - o)});
+    };
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = blobs[i];
+        for (int g = 0; g < G; ++g) {
+            int flo = 0, fhi = 0, dlo = 0, dhi = 0;
+            basalt::kernels::cpu::ExpertPool::group_rows(g, G, (int) f.n_ff, flo, fhi);
+            basalt::kernels::cpu::ExpertPool::group_rows(g, G, (int) f.n_embd, dlo, dhi);
+            add(g, b + (size_t) flo * f.gu_row, (size_t) (fhi - flo) * f.gu_row);
+            add(g, b + f.up_off + (size_t) flo * f.up_row, (size_t) (fhi - flo) * f.up_row);
+            add(g, b + f.down_off + (size_t) dlo * f.d_row, (size_t) (dhi - dlo) * f.d_row);
+        }
+    }
 }
 
-// 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
-// read a share of it.  The pool hands out the jobs in index order, so a share job is claimed only after every slice
-// job is, and a slice job never waits: the share jobs' wait ends however many workers took part.
+// 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the experts and builds each
+// L3 group's spans; jobs W..2W-1 claim spans from their own group's list and stream them into L3.  The pool hands
+// out jobs in index order, so a read job is claimed only after every slice job is, and a slice job never waits.
 void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
     if (j < W) {
@@ -120,24 +179,27 @@ void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
         }
         return;
     }
-    const int w = j - W;
     while (c.ready.load(std::memory_order_acquire) == 0) {
         if (stop.load(std::memory_order_relaxed)) return;
         basalt::platform::cpu_relax();
     }
-    // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
-    // rows, so a read the doorbell cuts short has warmed the start of the computation
-    if (c.blob == nullptr) return;
+    const int G = std::clamp(c.n_groups, 1, basalt::kernels::cpu::ExpertPool::kMaxGroups);
+    const int g = (G > 1 && c.pool != nullptr) ? std::clamp(c.pool->group_here(), 0, G - 1) : 0;
+    const auto& sp = c.spans[g];
+    if (sp.empty()) return;
     uint64_t x = 0;
-    for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
-        const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
-        const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
-        for (size_t o = b0; o < b1; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
-            const uint8_t* p = c.blob + o;
-            const size_t n = std::min<size_t>(4096, b1 - o);
-            for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+    for (;;) {
+        const int si = c.next_span[g].i.fetch_add(1, std::memory_order_relaxed);
+        if (si >= (int) sp.size()) break;
+        const uint8_t* p = sp[(size_t) si].p;
+        const uint32_t n = sp[(size_t) si].n;
+        for (uint32_t o = 0; o < n; o += 4096) {
+            if (stop.load(std::memory_order_relaxed)) {
+                if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);
+                return;
+            }
+            const uint32_t end = std::min(n, o + 4096u);
+            for (uint32_t q = o; q < end; q += 64) x += *(const volatile uint8_t*) (p + q);
         }
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads

@@ -475,13 +475,15 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
+            w.n_tok = std::min(n, (int) basalt::kernels::kVerifyDmMaxRows);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.n_xres = (int) dm_->xp.size();
+            for (int q = 0; q < w.n_xres; ++q)
+                w.xres[q] = dm_->xp[(size_t) q].shadow.data() + (size_t) (l + 1) * (size_t) g.n_expert;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
             warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
