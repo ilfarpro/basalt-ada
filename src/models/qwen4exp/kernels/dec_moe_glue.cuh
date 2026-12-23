@@ -71,6 +71,8 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
         if (a.kinds) {
             a.plan->counts[2] = npeers;
             a.plan->counts[3] = r_cnt[0];
+            a.plan->peer_counts[0] = r_cnt[1];
+            for (int q = 0; q < kDmMaxX; ++q) a.plan->peer_counts[1 + q] = q < a.n_x ? r_cnt[3 + q] : 0;
         }
     }
 }

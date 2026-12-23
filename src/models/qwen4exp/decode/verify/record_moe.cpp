@@ -238,7 +238,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         const volatile uint32_t* tag_done = !dm_tag ? nullptr : v_.dm_->xp.empty() ? v_.dm_->m_w + 16 : v_.dm_->m_w + 60;
         if (!v_.dm_->tags) {
             PdlScope pw(false);
-            dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag);
+            dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag,
+                         v_.dm_->xp.size() > 0 ? v_.dm_->xp[0].m_w + 16 : nullptr,
+                         v_.dm_->xp.size() > 1 ? v_.dm_->xp[1].m_w + 16 : nullptr);
         }   // true: the combine is the wait's programmatic dependent
         stamp(l, 23);
         try {

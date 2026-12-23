@@ -61,6 +61,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         if (a.kinds && tid == 0) {
             a.plan->counts[2] = npeers;
             a.plan->counts[3] = s_ncpu;
+            a.plan->peer_counts[0] = s_npeer;
+            for (int q = 0; q < kDmMaxX; ++q) a.plan->peer_counts[1 + q] = q < a.n_x ? s_nx[q] : 0;
         }
         int ne = 0;
         for (int j = 0; j < n; ++j) ne += s_kind[j] == 0;
@@ -98,6 +100,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             p->counts[1] = s_ne;
             p->counts[2] = npeers;
             p->counts[3] = s_ncpu;
+            p->peer_counts[0] = s_npeer;
+            for (int q = 0; q < kDmMaxX; ++q) p->peer_counts[1 + q] = q < a.n_x ? s_nx[q] : 0;
         }
         if (tid == 0 && pub) {
             DmRing* r = a.ring_m;
@@ -169,11 +173,12 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
 }
 
 __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                               uint32_t ring, unsigned long long* stats, int layer, int trigger) {
+                               uint32_t ring, unsigned long long* stats, int layer, int trigger,
+                               const volatile uint32_t* xpeer_done0, const volatile uint32_t* xpeer_done1) {
     if ((trigger & 1) != 0) pdl_trigger();
     if (stats != nullptr) {
         stats[1] = dm_clock();
-        dm_poll_tiers(plan, peer_done, host_flag, ring, stats);
+        dm_poll_tiers(plan, peer_done, xpeer_done0, xpeer_done1, host_flag, ring, stats);
         pdl_wait();
         dm_stat_record(stats, plan, layer);
         return;

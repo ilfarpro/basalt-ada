@@ -35,6 +35,7 @@ struct DmRing {
 /// CUDA0's grouped plan (native_expert_grouped's lists) and every entry's tier, on the device.
 struct DmPlan {
     int32_t counts[4];               ///< [0] VRAM groups, [1] VRAM entries, [2] every peer's entries, [3] CPU entries
+    int32_t peer_counts[1 + kDmMaxX]; ///< [0] peer 1 entries, [1 + q] further peer q entries
     int32_t start[kDmCap + 1];
     int32_t dst[kDmCap];
     int32_t tok[kDmCap];
@@ -262,7 +263,8 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows);
 /// rows are polled by the combine (its tag_done), so only the CPU pool's word is waited for.
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
                   uint32_t ring, void* stream, unsigned long long* stats = nullptr, int layer = 0, bool trigger = false,
-                  bool skip_peer = false);
+                  bool skip_peer = false, const volatile uint32_t* xpeer_done0 = nullptr,
+                  const volatile uint32_t* xpeer_done1 = nullptr);
 
 /// CUDA0's VRAM share of the plan in one launch (gate/up, SwiGLU, down; native_expert_grouped's rows bit for bit):
 /// entry e's row into row plan->dst[e] of `out`.  `sync`: kDmCap + 1 zeroed device words, left zeroed.

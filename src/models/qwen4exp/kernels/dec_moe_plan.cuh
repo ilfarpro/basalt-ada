@@ -191,12 +191,20 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
                                             (a.rows ? 1u << 29 : 0u);
 }
 
-// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
-__device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                              uint32_t ring, unsigned long long* S) {
-    bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
+// all tiers' words polled together, each one's landing time kept (S[2] the last active peer, S[4] the CPU pool, S[3] all)
+__device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done,
+                              const volatile uint32_t* xpeer_done0, const volatile uint32_t* xpeer_done1,
+                              const volatile uint32_t* host_flag, uint32_t ring, unsigned long long* S) {
+    bool p0 = plan->peer_counts[0] == 0 || peer_done == nullptr;
+    bool p1 = plan->peer_counts[1] == 0 || xpeer_done0 == nullptr;
+    bool p2 = plan->peer_counts[2] == 0 || xpeer_done1 == nullptr;
+    bool pd = p0 && p1 && p2;
+    bool cd = plan->counts[3] == 0;
     while (!pd || !cd) {
-        if (!pd && *peer_done >= ring) { pd = true; S[2] = dm_clock(); }
+        if (!p0 && *peer_done >= ring) p0 = true;
+        if (!p1 && *xpeer_done0 >= ring) p1 = true;
+        if (!p2 && *xpeer_done1 >= ring) p2 = true;
+        if (!pd && p0 && p1 && p2) { pd = true; S[2] = dm_clock(); }
         if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
         if (!pd || !cd) __nanosleep(32);
     }
