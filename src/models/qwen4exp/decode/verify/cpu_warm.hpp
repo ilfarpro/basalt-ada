@@ -19,6 +19,10 @@ namespace basalt::core {
 // batch stops the work; the experts are computed as before.
 struct CpuWarm {
     static constexpr int kMaxWarm = 4;
+    static constexpr float kDutyOn = 0.26f;
+    static constexpr float kDutyOff = 0.20f;
+    static constexpr float kMinMisses = 0.5f;
+    static constexpr float kEmaAlpha = 0.25f;
 
     std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
                               ///< and value i + 16 in its high nibble, each the code plus 8
@@ -28,8 +32,11 @@ struct CpuWarm {
     ExpertSource* src = nullptr;
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     int n_groups = 1;
+    std::vector<float> layer_duty;      ///< [n_layers] EWMA of pool / (wait + pool)
+    std::vector<float> layer_misses;    ///< [n_layers] EWMA of distinct CPU-only routed experts
+    std::vector<uint8_t> layer_warm_on; ///< [n_layers] hysteresis gate for warming this layer
     // the job in flight
-    int layer = 0, n_tok = 0;
+    int layer = 0, n_tok = 0, max_warm = kMaxWarm;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
     const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer0 residency (res1 may be null)
     const int32_t* xres[basalt::kernels::kDmMaxX] = {};

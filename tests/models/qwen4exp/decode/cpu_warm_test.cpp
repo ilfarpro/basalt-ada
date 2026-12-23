@@ -163,6 +163,41 @@ int main() {
         warm_job(&cw, 1, 1, stop);
     }
 
+    // Verify per-job max_warm capping (0, 1, 2 experts).
+    auto count_covered = [&](const CpuWarm& c, const cpu::NativeFmt& f, int lay_idx) {
+        int cnt = 0;
+        for (int e = 4; e < 10; ++e) {
+            auto it = src.blobs.find({lay_idx, e});
+            if (it == src.blobs.end()) continue;
+            const uint8_t* b = it->second.data();
+            bool any = false;
+            for (int g = 0; g < G && !any; ++g)
+                for (const auto& sp : c.spans[g])
+                    if (sp.p >= b && sp.p + sp.n <= b + f.bytes) { any = true; break; }
+            if (any) ++cnt;
+        }
+        return cnt;
+    };
+    cw.layer = 0;
+    cw.max_warm = 0;
+    warm_select(cw);
+    for (int g = 0; g < G; ++g)
+        if (!check(cw.spans[g].empty(), "max_warm=0 emits no spans")) return 1;
+
+    cw.max_warm = 1;
+    warm_select(cw);
+    if (!check(count_covered(cw, f0, 0) == 1 && blob_covered_exactly(src.blobs[{0, 4}].data(), f0, cw, G),
+               "max_warm=1 emits only the top CPU expert")) return 1;
+
+    cw.max_warm = 2;
+    warm_select(cw);
+    if (!check(count_covered(cw, f0, 0) == 2 &&
+               blob_covered_exactly(src.blobs[{0, 4}].data(), f0, cw, G) &&
+               blob_covered_exactly(src.blobs[{0, 5}].data(), f0, cw, G),
+               "max_warm=2 emits only the top two CPU experts")) return 1;
+
+    cw.max_warm = CpuWarm::kMaxWarm;
+
     // Check layer with no resident CPU experts clears spans cleanly.
     cw.layer = 0;
     for (int e = 4; e < 10; ++e) res0[(size_t) e] = e;

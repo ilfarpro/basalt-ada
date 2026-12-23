@@ -34,6 +34,7 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
             __m256 acc[kTile];
             for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
             for (int b = 0; b < NB; ++b) {
+                if ((b & 15) == 0 && stop.load(std::memory_order_relaxed)) return;
                 const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
                 const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
                 const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
@@ -68,9 +69,11 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     float out[basalt::kernels::kVerifyDmMaxRows];
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
-        for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT)   // (the dot takes MAXT tokens)
+        for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT) {   // (the dot takes MAXT tokens)
+            if (stop.load(std::memory_order_relaxed)) return;
             basalt::kernels::cpu::router_q4_dot_neon(R + (size_t) e * (c.n_embd / 2), S + (size_t) e * NB, NB,
                                                      c.xq + (size_t) t0 * NB * 36, std::min(pt - t0, basalt::kernels::cpu::MAXT), out + t0);
+        }
         for (int t = 0; t < pt; ++t) c.logits[(size_t) t * c.n_expert + e] = out[t];
     }
 }
@@ -113,14 +116,16 @@ void warm_select(CpuWarm& c) {
             score[e] += w[j] / sum;
         }
     }
+    const int limit = std::clamp(c.max_warm, 0, CpuWarm::kMaxWarm);
+    if (limit == 0) return;
     struct Pick { float score; int e; };
     Pick picks[CpuWarm::kMaxWarm];
     int np = 0;
     for (int e = 0; e < NE; ++e) {
         const float s = score[e];
         if (s <= 0.0f) continue;
-        if (np == CpuWarm::kMaxWarm && s <= picks[np - 1].score) continue;
-        int j = np < CpuWarm::kMaxWarm ? np++ : CpuWarm::kMaxWarm - 1;
+        if (np == limit && s <= picks[np - 1].score) continue;
+        int j = np < limit ? np++ : limit - 1;
         while (j > 0 && picks[j - 1].score < s) { picks[j] = picks[j - 1]; --j; }
         picks[j] = {s, e};
     }
@@ -129,19 +134,19 @@ void warm_select(CpuWarm& c) {
     int nb = 0;
     uint8_t used[512] = {};
     for (int attempt = 0; attempt < CpuWarm::kMaxWarm; ++attempt) {
-        for (int i = 0; i < np && nb < CpuWarm::kMaxWarm; ++i) {
+        for (int i = 0; i < np && nb < limit; ++i) {
             if (used[picks[i].e]) continue;
             used[picks[i].e] = 1;
             const uint8_t* b = c.src->resident_blob(c.layer, picks[i].e);
             if (b != nullptr) blobs[nb++] = b;
         }
-        if (nb >= CpuWarm::kMaxWarm || np == 0) break;
+        if (nb >= limit || np == 0) break;
         np = 0;
         for (int e = 0; e < NE; ++e) {
             const float s = score[e];
             if (s <= 0.0f || used[e]) continue;
-            if (np == CpuWarm::kMaxWarm && s <= picks[np - 1].score) continue;
-            int j = np < CpuWarm::kMaxWarm ? np++ : CpuWarm::kMaxWarm - 1;
+            if (np == limit && s <= picks[np - 1].score) continue;
+            int j = np < limit ? np++ : limit - 1;
             while (j > 0 && picks[j - 1].score < s) { picks[j] = picks[j - 1]; --j; }
             picks[j] = {s, e};
         }

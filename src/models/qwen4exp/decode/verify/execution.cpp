@@ -428,6 +428,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         fl_.waiting = false;
         const Clock::time_point a = fl_.wait_t0;
         const Clock::time_point b = Clock::now();
+        if (tail_on() && dm_->warm != nullptr) warm_pool_->idle_stop();
         cur_layer_ = want - 1;
         set_plan_slot();
         const int n = T;
@@ -471,23 +472,54 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        const double wait_ms = std::chrono::duration<double, std::milli>(b - a).count();
+        const double pool_ms = ms_since(b);
+        if (tail_on() && dm_->warm != nullptr) {   // update per-layer demand and warm the next layer if worthwhile
             CpuWarm& w = *dm_->warm;
-            warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) basalt::kernels::kVerifyDmMaxRows);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.n_xres = (int) dm_->xp.size();
-            for (int q = 0; q < w.n_xres; ++q)
-                w.xres[q] = dm_->xp[(size_t) q].shadow.data() + (size_t) (l + 1) * (size_t) g.n_expert;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            if (l > lb_ && (size_t) l < w.layer_duty.size()) {
+                const double period_ms = wait_ms + pool_ms;
+                const float duty = period_ms > 0.0 ? (float) (pool_ms / period_ms) : 0.0f;
+                const basalt::kernels::DmRing& R = dm_->h_ring[k];
+                const int64_t m = (int64_t) n * ss.k;
+                uint64_t seen[8] = {};
+                int distinct_cpu = 0;
+                for (int64_t i = 0; i < m; ++i) {
+                    const int32_t e = R.ids[i];
+                    if (R.kind[i] < 0 && e >= 0 && e < 512) {
+                        const uint64_t bit = 1ull << (e & 63);
+                        if ((seen[e >> 6] & bit) == 0) {
+                            seen[e >> 6] |= bit;
+                            ++distinct_cpu;
+                        }
+                    }
+                }
+                const float a_ema = CpuWarm::kEmaAlpha;
+                const float nd = w.layer_duty[(size_t) l] * (1.0f - a_ema) + duty * a_ema;
+                const float nm = w.layer_misses[(size_t) l] * (1.0f - a_ema) + (float) distinct_cpu * a_ema;
+                w.layer_duty[(size_t) l] = nd;
+                w.layer_misses[(size_t) l] = nm;
+                uint8_t& on = w.layer_warm_on[(size_t) l];
+                if (on && (nd < CpuWarm::kDutyOff || nm < CpuWarm::kMinMisses)) on = 0;
+                else if (!on && (nd >= CpuWarm::kDutyOn && nm >= CpuWarm::kMinMisses)) on = 1;
+            }
+            const int64_t next_l = l + 1;
+            if (next_l < le_ && (size_t) next_l < w.layer_warm_on.size() && w.layer_warm_on[(size_t) next_l]) {
+                w.layer = (int) next_l;
+                w.n_tok = std::min(n, (int) basalt::kernels::kVerifyDmMaxRows);
+                w.max_warm = std::clamp((int) std::ceil(w.layer_misses[(size_t) next_l]), 1, CpuWarm::kMaxWarm);
+                w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+                w.res0 = dm_->shadow0.data() + (size_t) next_l * g.n_expert;
+                w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) next_l * g.n_expert : nullptr;
+                w.n_xres = (int) dm_->xp.size();
+                for (int q = 0; q < w.n_xres; ++q)
+                    w.xres[q] = dm_->xp[(size_t) q].shadow.data() + (size_t) next_l * (size_t) g.n_expert;
+                w.arrive.store(0, std::memory_order_relaxed);
+                w.ready.store(0, std::memory_order_relaxed);
+                warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            }
         }
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        ms_wait += wait_ms;
+        ms_pool += pool_ms;
         ++fl_.k;
     }
     if (tail_on() && dm_->warm != nullptr) warm_pool_->idle_stop();

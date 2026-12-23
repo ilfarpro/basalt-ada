@@ -288,6 +288,9 @@ bool Verifier::dm_init(std::string& err) {
         w->fmts.assign(lay.fmt.begin(), lay.fmt.begin() + (ptrdiff_t) g.n_layers);
         w->pool = warm_pool_;
         w->n_groups = std::max(1, warm_pool_->groups());
+        w->layer_duty.assign((size_t) g.n_layers, 0.5f);
+        w->layer_misses.assign((size_t) g.n_layers, 2.0f);
+        w->layer_warm_on.assign((size_t) g.n_layers, 1);
         for (int gg = 0; gg < w->n_groups && gg < basalt::kernels::cpu::ExpertPool::kMaxGroups; ++gg)
             w->spans[gg].reserve(256);
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
