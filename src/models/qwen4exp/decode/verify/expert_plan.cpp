@@ -39,15 +39,13 @@ static cudaError_t copy_small(void* dst, const void* src, size_t bytes, cudaStre
 bool Verifier::dm_sync(std::string& err) {
     DecMoe* d = dm_;
     const size_t LE = d->shadow0.size();
-    auto span = [&](const int32_t* now, std::vector<int32_t>& sh, size_t& a, size_t& b) {
-        a = LE; b = 0;
-        if (std::memcmp(now, sh.data(), LE * 4) == 0) return false;
+    std::vector<uint32_t>& ch = d->put_i;
+    auto diff_indices = [&](const int32_t* now, const std::vector<int32_t>& sh) {
+        ch.clear();
+        if (std::memcmp(now, sh.data(), LE * 4) == 0) return;
         for (size_t i = 0; i < LE; ++i)
-            if (now[i] != sh[i]) { if (a == LE) a = i; b = i + 1; }
-        if (a < b) std::memcpy(sh.data() + a, now + a, (b - a) * 4);
-        return a < b;
+            if (now[i] != sh[i]) ch.push_back((uint32_t) i);
     };
-    size_t a = 0, b = 0;
     uint8_t* pin = nullptr;
     if (d->pin != nullptr) {
         pin = d->pin + (size_t) d->pin_i * d->pin_stride;
@@ -62,71 +60,95 @@ bool Verifier::dm_sync(std::string& err) {
                                                                                     : (size_t) slot * hits_.blob))
                          : 0ull;
     };
-    std::vector<uint32_t>& ch = d->put_i;
-    // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
-    // window's stream, in place of copies of the span between the first and the last.
-    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
-    bool put0 = false;
-    if (moved0) {
-        basalt::kernels::DmTablePut rp, tp;
-        rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
-        tp.tab = d->ptab0;
-        const OnDevice on(device_);
-        const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
-                                               [&](const basalt::kernels::DmTablePut& p) {
-                                                   return basalt::kernels::dec_moe_table_put(p, cs_);
-                                               });
-        if (r == TablePuts::Failed) {
-            err = "verify: device-planned MoE residency update";
-            return false;
-        }
-        put0 = r == TablePuts::Published;
-        if (put0) decode_events().tag(1u << 4);
-    }
-    const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
-    if (up0) {
+    // Main GPU residency (d->res0, hits_.d_res mirror, d->ptab0): sparse kernel-arg launches when small,
+    // copy_small span upload for wholesale changes (e.g. first window).
+    diff_indices(hits_.h_res, d->shadow0);
+    if (!ch.empty()) {
         decode_events().tag(1u << 4);
-        const int32_t* src = d->shadow0.data() + a;
-        if (pin) { std::memcpy(pin_res0 + a, src, (b - a) * 4); src = pin_res0 + a; }
-        if (copy_small(d->res0 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
-            mirror_unknown(d->shadow0);
-            err = "verify: device-planned MoE residency upload";
-            return false;
-        }
-    }
-    if (d->ptab0 != nullptr && a < b) {   // the same span as blob addresses (a < b only after an upload above)
-        std::vector<unsigned long long> pv;
-        unsigned long long* p = pin_ptab0 + a;
-        if (!pin) { pv.resize(b - a); p = pv.data(); }
-        for (size_t i = a; i < b; ++i) p[i - a] = slot_addr0(d->shadow0[i]);
-        if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
-            mirror_unknown(d->shadow0);
-            err = "verify: glue table upload";
-            return false;
+        int32_t* const d_res_mirror =
+            (hits_.d_res != nullptr && hits_.d_res != d->res0) ? const_cast<int32_t*>(hits_.d_res) : nullptr;
+        const OnDevice on(device_);
+        if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
+            basalt::kernels::DmResPut rp;
+            rp.res = d->res0;
+            rp.res2 = d_res_mirror;
+            rp.ptab = d->ptab0;
+            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmResPutMax) {
+                rp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmResPutMax);
+                for (int j = 0; j < rp.n; ++j) {
+                    const uint32_t idx = ch[k + (size_t) j];
+                    const int32_t slot = hits_.h_res[idx];
+                    rp.idx[j] = idx;
+                    rp.slot[j] = slot;
+                    if (rp.ptab != nullptr) rp.ptr[j] = slot_addr0(slot);
+                }
+                if (!basalt::kernels::dec_moe_res_put(rp, cs_)) {
+                    mirror_unknown(d->shadow0);
+                    err = "verify: device-planned MoE residency update";
+                    return false;
+                }
+            }
+            for (const uint32_t idx : ch) d->shadow0[idx] = hits_.h_res[idx];
+        } else {
+            const size_t a = ch.front(), b = (size_t) ch.back() + 1;
+            const int32_t* src = hits_.h_res + a;
+            if (pin) { std::memcpy(pin_res0 + a, src, (b - a) * 4); src = pin_res0 + a; }
+            if (copy_small(d->res0 + a, src, (b - a) * 4, cs_) != cudaSuccess ||
+                (d_res_mirror != nullptr && copy_small(d_res_mirror + a, src, (b - a) * 4, cs_) != cudaSuccess)) {
+                mirror_unknown(d->shadow0);
+                err = "verify: device-planned MoE residency upload";
+                return false;
+            }
+            if (d->ptab0 != nullptr) {
+                std::vector<unsigned long long> pv;
+                unsigned long long* p = pin_ptab0 + a;
+                if (!pin) { pv.resize(b - a); p = pv.data(); }
+                for (size_t i = a; i < b; ++i) p[i - a] = slot_addr0(hits_.h_res[i]);
+                if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
+                    mirror_unknown(d->shadow0);
+                    err = "verify: glue table upload";
+                    return false;
+                }
+            }
+            std::memcpy(d->shadow0.data() + a, hits_.h_res + a, (b - a) * 4);
         }
     }
     ch.clear();
-    if (d->pdev >= 0) {
-        const int32_t* now = peer_->residency().data();
-        if (std::memcmp(now, d->shadow1.data(), LE * 4) != 0)
-            for (size_t i = 0; i < LE; ++i)
-                if (now[i] != d->shadow1[i]) ch.push_back((uint32_t) i);
-        if (!ch.empty()) {
-            a = ch.front();
-            b = (size_t) ch.back() + 1;
-            std::memcpy(d->shadow1.data() + a, now + a, (b - a) * 4);
-        }
-    }
+    if (d->pdev >= 0) diff_indices(peer_->residency().data(), d->shadow1);
     if (!ch.empty()) {
         decode_events().tag(1u << 5);
-        const int32_t* src = d->shadow1.data() + a;
-        if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
-        if (copy_small(d->res1 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
-            err = "verify: device-planned MoE peer residency upload";
-            return false;
+        const int32_t* now = peer_->residency().data();
+        const size_t a = ch.front(), b = (size_t) ch.back() + 1;
+        {
+            const OnDevice on(device_);
+            if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
+                basalt::kernels::DmResPut rp;
+                rp.res = d->res1;
+                for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmResPutMax) {
+                    rp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmResPutMax);
+                    for (int j = 0; j < rp.n; ++j) {
+                        const uint32_t idx = ch[k + (size_t) j];
+                        rp.idx[j] = idx;
+                        rp.slot[j] = now[idx];
+                    }
+                    if (!basalt::kernels::dec_moe_res_put(rp, cs_)) {
+                        mirror_unknown(d->shadow1);
+                        err = "verify: device-planned MoE peer residency update";
+                        return false;
+                    }
+                }
+            } else {
+                const int32_t* src = now + a;
+                if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
+                if (copy_small(d->res1 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
+                    mirror_unknown(d->shadow1);
+                    err = "verify: device-planned MoE peer residency upload";
+                    return false;
+                }
+            }
         }
         auto addr = [&](size_t i) {
-            return d->shadow1[i] >= 0 ? (unsigned long long) peer_->slot_address(d->shadow1[i]) : 0ull;
+            return now[i] >= 0 ? (unsigned long long) peer_->slot_address(now[i]) : 0ull;
         };
         const OnDevice on(d->pdev);
         if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
@@ -135,6 +157,7 @@ bool Verifier::dm_sync(std::string& err) {
             if (!pin) { pv.resize(b - a); p = pv.data(); }
             for (size_t i = a; i < b; ++i) p[i - a] = addr(i);
             if (cudaMemcpyAsync(d->ptab + a, p, (b - a) * 8, cudaMemcpyHostToDevice, d->ps) != cudaSuccess) {
+                mirror_unknown(d->shadow1);
                 err = "verify: device-planned MoE peer table upload";
                 return false;
             }
@@ -150,53 +173,75 @@ bool Verifier::dm_sync(std::string& err) {
                     tp.val[j] = addr(ch[k + (size_t) j]);
                 }
                 if (!basalt::kernels::dec_moe_table_put(tp, d->ps)) {
+                    mirror_unknown(d->shadow1);
                     err = "verify: device-planned MoE peer table update";
                     return false;
                 }
             }
         }
+        for (const uint32_t idx : ch) d->shadow1[idx] = now[idx];
     }
-    // further peers: pageable sources, so each copy has taken its bytes when the call returns
+    // further peers: sparse kernel-arg update when small, pageable copy_small for wholesale changes
     for (DecMoe::XPeer& x : d->xp) {
-        ch.clear();
         const int32_t* now = x.peer->residency().data();
-        if (std::memcmp(now, x.shadow.data(), LE * 4) != 0)
-            for (size_t i = 0; i < LE; ++i)
-                if (now[i] != x.shadow[i]) ch.push_back((uint32_t) i);
+        diff_indices(now, x.shadow);
         if (ch.empty()) continue;
-        a = ch.front();
-        b = (size_t) ch.back() + 1;
-        std::memcpy(x.shadow.data() + a, now + a, (b - a) * 4);
-        if (copy_small(x.res + a, x.shadow.data() + a, (b - a) * 4, cs_) != cudaSuccess) {
-            err = "verify: device-planned MoE residency upload of a further peer";
-            return false;
+        const size_t a = ch.front(), b = (size_t) ch.back() + 1;
+        {
+            const OnDevice on(device_);
+            if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
+                basalt::kernels::DmResPut rp;
+                rp.res = x.res;
+                for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmResPutMax) {
+                    rp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmResPutMax);
+                    for (int j = 0; j < rp.n; ++j) {
+                        const uint32_t idx = ch[k + (size_t) j];
+                        rp.idx[j] = idx;
+                        rp.slot[j] = now[idx];
+                    }
+                    if (!basalt::kernels::dec_moe_res_put(rp, cs_)) {
+                        mirror_unknown(x.shadow);
+                        err = "verify: device-planned MoE residency update of a further peer";
+                        return false;
+                    }
+                }
+            } else {
+                if (copy_small(x.res + a, now + a, (b - a) * 4, cs_) != cudaSuccess) {
+                    mirror_unknown(x.shadow);
+                    err = "verify: device-planned MoE residency upload of a further peer";
+                    return false;
+                }
+            }
         }
         auto addr = [&](size_t i) {
-            return x.shadow[i] >= 0 ? (unsigned long long) x.peer->slot_address(x.shadow[i]) : 0ull;
+            return now[i] >= 0 ? (unsigned long long) x.peer->slot_address(now[i]) : 0ull;
         };
         const OnDevice on(x.dev);
         if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
             std::vector<unsigned long long> pv(b - a);
             for (size_t i = a; i < b; ++i) pv[i - a] = addr(i);
             if (cudaMemcpyAsync(x.ptab + a, pv.data(), (b - a) * 8, cudaMemcpyHostToDevice, x.ps) != cudaSuccess) {
+                mirror_unknown(x.shadow);
                 err = "verify: device-planned MoE table upload of a further peer";
                 return false;
             }
-            continue;
-        }
-        basalt::kernels::DmTablePut tp;
-        tp.tab = x.ptab;
-        for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-            tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
-            for (int j = 0; j < tp.n; ++j) {
-                tp.idx[j] = ch[k + (size_t) j];
-                tp.val[j] = addr(ch[k + (size_t) j]);
+        } else {
+            basalt::kernels::DmTablePut tp;
+            tp.tab = x.ptab;
+            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
+                tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
+                for (int j = 0; j < tp.n; ++j) {
+                    tp.idx[j] = ch[k + (size_t) j];
+                    tp.val[j] = addr(ch[k + (size_t) j]);
+                }
+                if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
+                    mirror_unknown(x.shadow);
+                    err = "verify: device-planned MoE table update of a further peer";
+                    return false;
+                }
             }
-            if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
-                err = "verify: device-planned MoE table update of a further peer";
-                return false;
-            }
         }
+        for (const uint32_t idx : ch) x.shadow[idx] = now[idx];
     }
     return true;
 }

@@ -446,7 +446,8 @@ int sessions(Context& context) {
                         spc.residency_table = (uint64_t) (g.n_layers * g.n_expert) * sizeof(int32_t);
                     if (last_stage && n_vocab0 > 0) {
                         spc.head_hist = serve::kHistSlots * sizeof(int32_t);
-                        spc.wide_sampler = basalt::kernels::sampler_wide_bytes((int) n_vocab0);
+                        if (kv_floor <= 0 || !stages.empty())
+                            spc.wide_sampler = basalt::kernels::sampler_wide_bytes((int) n_vocab0);
                     }
                     if (slot_windows && n_slots >= 2 && kv_floor <= 0)
                         spc.batch_graphs = (uint64_t) (basalt::core::Verifier::batch_graph_count(rows) * kBatchGraphReservePerCount);
@@ -456,7 +457,7 @@ int sessions(Context& context) {
                 if (k == 0) {
                     extra += context.cuda0_post_sessions_bytes + (uint64_t) n_vocab0 * sizeof(float);
                     if (o.serve) {
-                        if (stages.empty()) extra += serve::kSoloGraphBytes * (slot0_is_solo ? 2ull : 1ull);
+                        if (stages.empty()) extra += serve::kSoloGraphBytes;
                         if (!o.mtp.empty() && o.spec >= 2) extra += serve::kDraftGraphBytes;
                         if (o.prompt_cache > 0)
                             extra += basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;

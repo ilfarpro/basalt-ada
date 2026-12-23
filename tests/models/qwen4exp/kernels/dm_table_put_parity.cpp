@@ -76,6 +76,38 @@ size_t differ(const unsigned long long* d_tab, const std::vector<unsigned long l
     return bad;
 }
 
+bool put_res_list(int32_t* d_res, int32_t* d_res2, unsigned long long* d_ptab, const std::vector<uint32_t>& idx,
+                  const std::vector<int32_t>& slots, const std::vector<unsigned long long>& ptrs, cudaStream_t s) {
+    basalt::kernels::DmResPut rp;
+    rp.res = d_res;
+    rp.res2 = d_res2;
+    rp.ptab = d_ptab;
+    for (size_t k = 0; k < idx.size(); k += (size_t) basalt::kernels::kDmResPutMax) {
+        rp.n = (int) std::min(idx.size() - k, (size_t) basalt::kernels::kDmResPutMax);
+        for (int j = 0; j < rp.n; ++j) {
+            const uint32_t i = idx[k + (size_t) j];
+            rp.idx[j] = i;
+            rp.slot[j] = slots[i];
+            if (d_ptab != nullptr) rp.ptr[j] = ptrs[i];
+        }
+        if (!basalt::kernels::dec_moe_res_put(rp, s)) return false;
+    }
+    return true;
+}
+
+size_t differ_i32(const int32_t* d_res, const std::vector<int32_t>& ref, const char* what, size_t n,
+                  bool quiet = false) {
+    std::vector<int32_t> got(kLE);
+    if (!ck(cudaMemcpy(got.data(), d_res, kLE * 4, cudaMemcpyDeviceToHost), "read back i32")) return kLE;
+    size_t bad = 0, first = kLE;
+    for (size_t i = 0; i < kLE; ++i)
+        if (got[i] != ref[i]) { if (first == kLE) first = i; ++bad; }
+    if (bad != 0 && !quiet)
+        std::fprintf(stderr, "dm_table_put_parity: %s, %zu changes: %zu entries differ (first %zu: %d vs %d)\n",
+                     what, n, bad, first, got[first], ref[first]);
+    return bad;
+}
+
 double us_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
 }
@@ -92,11 +124,14 @@ int main(int argc, char** argv) {
     }
     std::mt19937_64 rng(20261024);
     cudaStream_t s = nullptr, r = nullptr;
-    unsigned long long *d_put = nullptr, *d_copy = nullptr, *pinned = nullptr;
+    unsigned long long *d_put = nullptr, *d_copy = nullptr, *pinned = nullptr, *d_rptab = nullptr;
+    int32_t *d_res = nullptr, *d_res2 = nullptr;
     unsigned int* d_zero = nullptr;
     if (!ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream") ||
         !ck(cudaStreamCreateWithFlags(&r, cudaStreamNonBlocking), "stream") ||
         !ck(cudaMalloc((void**) &d_put, kLE * 8), "table") || !ck(cudaMalloc((void**) &d_copy, kLE * 8), "table") ||
+        !ck(cudaMalloc((void**) &d_res, kLE * 4), "res") || !ck(cudaMalloc((void**) &d_res2, kLE * 4), "res2") ||
+        !ck(cudaMalloc((void**) &d_rptab, kLE * 8), "rptab") ||
         !ck(cudaMalloc((void**) &d_zero, 256 * 4), "words") ||
         !ck(cudaHostAlloc((void**) &pinned, kLE * 8, cudaHostAllocPortable), "pinned"))
         return 1;
@@ -104,15 +139,22 @@ int main(int argc, char** argv) {
     if (!basalt::kernels::dec_moe_table_load(s) || !ck(cudaStreamSynchronize(s), "load")) return 1;
     // a table as the peer holds it: slot addresses or 0 for an expert it does not hold
     std::vector<unsigned long long> ref(kLE);
-    for (auto& v : ref) v = (rng() & 1) ? (rng() & ~0xffull) : 0ull;
+    std::vector<int32_t> rref(kLE);
+    for (size_t i = 0; i < kLE; ++i) {
+        rref[i] = (rng() & 1) ? (int32_t) (rng() % 8192) : -1;
+        ref[i] = rref[i] >= 0 ? (0x100000ull + (unsigned long long) rref[i] * kBlob) : 0ull;
+    }
     std::memcpy(pinned, ref.data(), kLE * 8);
     // device_copy: on an integrated GPU a copy from pageable memory lands after cudaMemcpy returns, and the first span
     // copy below was overwritten by it
     if (!ck(basalt::core::device_copy(d_put, ref.data(), kLE * 8, cudaMemcpyHostToDevice), "init") ||
-        !ck(basalt::core::device_copy(d_copy, ref.data(), kLE * 8, cudaMemcpyHostToDevice), "init"))
+        !ck(basalt::core::device_copy(d_copy, ref.data(), kLE * 8, cudaMemcpyHostToDevice), "init") ||
+        !ck(basalt::core::device_copy(d_res, rref.data(), kLE * 4, cudaMemcpyHostToDevice), "init res") ||
+        !ck(basalt::core::device_copy(d_res2, rref.data(), kLE * 4, cudaMemcpyHostToDevice), "init res2") ||
+        !ck(basalt::core::device_copy(d_rptab, ref.data(), kLE * 8, cudaMemcpyHostToDevice), "init rptab"))
         return 1;
     int fails = 0;
-    const int sizes[] = {1, 2, 7, 96, 191, 320, 321, 640, 960, 1283};
+    const int sizes[] = {1, 2, 7, 96, 191, 224, 225, 320, 321, 640, 896, 960, 1283};
     for (int rep = 0; rep < 3; ++rep)
         for (int n : sizes) {
             // n distinct entries anywhere in the table, ascending (dm_sync's order), each a new value
@@ -123,14 +165,29 @@ int main(int argc, char** argv) {
                 if (!hit[i]) { hit[i] = 1; idx.push_back(i); }
             }
             std::sort(idx.begin(), idx.end());
-            for (uint32_t i : idx) ref[i] = (rng() & 3) ? (rng() & ~0xffull) : 0ull;
+            for (uint32_t i : idx) {
+                rref[i] = (rng() & 3) ? (int32_t) (rng() % 8192) : -1;
+                ref[i] = rref[i] >= 0 ? (0x100000ull + (unsigned long long) rref[i] * kBlob) : 0ull;
+            }
             std::memcpy(pinned, ref.data(), kLE * 8);
             if (!put_list(d_put, idx, ref, s) || !put_span(d_copy, idx, pinned, s) ||
+                !put_res_list(d_res, d_res2, d_rptab, idx, rref, ref, s) ||
                 !ck(cudaStreamSynchronize(s), "sync"))
                 return 1;
             fails += differ(d_put, ref, "table put", (size_t) n) != 0;
             fails += differ(d_copy, ref, "span copy", (size_t) n) != 0;
+            fails += differ_i32(d_res, rref, "res put (res)", (size_t) n) != 0;
+            fails += differ_i32(d_res2, rref, "res put (res2)", (size_t) n) != 0;
+            fails += differ(d_rptab, ref, "res put (ptab)", (size_t) n) != 0;
         }
+    // res-only mode (peer d->res1 / x.res path: res2 == nullptr, ptab == nullptr)
+    {
+        std::vector<uint32_t> idx = {0, 17, 223, 224, 511, 1024, (uint32_t) (kLE - 1)};
+        for (uint32_t i : idx) rref[i] = rref[i] < 0 ? 42 : -1;
+        if (!put_res_list(d_res, nullptr, nullptr, idx, rref, ref, s) || !ck(cudaStreamSynchronize(s), "sync res-only"))
+            return 1;
+        fails += differ_i32(d_res, rref, "res put (res-only)", idx.size()) != 0;
+    }
     // the check has power: a table one entry off is caught
     {
         std::vector<unsigned long long> off = ref;
@@ -176,10 +233,10 @@ int main(int argc, char** argv) {
             return 1;
         std::vector<uint32_t> idx(96);
         for (size_t k = 0; k < idx.size(); ++k) idx[k] = (uint32_t) (k * (kLE / idx.size()) + 7);   // a round's span
-        const char* names[4] = {"span copy (a round, ~190 KB)", "table put kernel (96 entries)", "memset (64 B)",
-                                "zero kernel (16 words)"};
+        const char* names[5] = {"span copy (a round, ~190 KB)", "table put kernel (96 entries)", "res put kernel (96 entries)",
+                                "memset (64 B)", "zero kernel (16 words)"};
         for (int burst = 0; burst < 2; ++burst)
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < 5; ++m) {
                 double best = 1e30, burst_us = 0;
                 for (int it = 0; it < 5; ++it) {
                     if (!ck(cudaDeviceSynchronize(), "sync")) return 1;
@@ -193,7 +250,8 @@ int main(int argc, char** argv) {
                     bool ok = true;
                     if (m == 0) ok = put_span(d_copy, idx, pinned, s);
                     else if (m == 1) ok = put_list(d_put, idx, ref, s);
-                    else if (m == 2) ok = ck(cudaMemsetAsync(d_zero, 0, 64, s), "memset");
+                    else if (m == 2) ok = put_res_list(d_res, d_res2, d_rptab, idx, rref, ref, s);
+                    else if (m == 3) ok = ck(cudaMemsetAsync(d_zero, 0, 64, s), "memset");
                     else ok = basalt::kernels::dec_moe_zero_words(d_zero, 16, s);
                     cudaEventRecord(ev_s, s);
                     if (!ok) return 1;
@@ -215,6 +273,9 @@ int main(int argc, char** argv) {
     }
     cudaFree(d_put);
     cudaFree(d_copy);
+    cudaFree(d_res);
+    cudaFree(d_res2);
+    cudaFree(d_rptab);
     cudaFree(d_zero);
     cudaFreeHost(pinned);
     return fails == 0 ? 0 : 1;

@@ -893,3 +893,26 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg conv` (sampled)* | `99.11 tok/s` · `22.74 ms/w` · `mix_v 20.00` | `108.36 tok/s` · `24.90 ms/w` · `mix_v 22.19` | +9.33% tok/s · +9.54% ms/w* | *diverged text after 1-ULP `Q6_K` flip: `1195` vs `998` toks, `meanT 3.24 vs 2.77`, `T=1..3` `+2.11/+1.70/+1.61%`, `batch adapt` `8.23` vs `7.92/8.09` CPU experts/layer-window |
 
 `*` The `+9.33%` `tg conv` `tok/s` headline and `+1.6..+2.1%` `T=1..3` `verify_ms_by_t` shift are confounded by the sampled sequence divergence (`meanT 3.24` vs `2.77` and slightly higher CPU-miss share `8.23` vs `7.92/8.09` experts/layer-window in `B1/B2`). Fixed-sequence `T=3` (`kld_check5` vs `kld_base`) improved `3741 → 3656 ms/chunk` (`−2.28%`), and deterministic `tg struct` (`temp=0`, `7230` tokens) improved `+2.11% tok/s` / `−2.18% ms/w`.
+
+## Restore post-`v0.8.0` `late_bytes` VRAM sizing & `dec_moe_res_put` in `dm_sync` (2026-12-23)
+
+Two `v0.8.0` merge regressions restored on `qwen4exp`:
+
+1. **`late_bytes` VRAM sizing (`late_bytes.hpp`, `late_bytes.cpp`, `cache_size.cpp`, `memory_plan.cpp`, `sessions.cpp`):** Dropped the duplicate `2 × kSoloGraphBytes` charge (`verify.cpp` skips `ver.warm_graphs()` in pooled mode) and deferred `sampler_wide_bytes` (~45 MiB) when `elastic_kv` (`kv_floor > 0`, handled on demand by `ensure_wide_sampler()` via `graph_room()`), reclaiming **`+117 MiB` VRAM** (`252 → 128–130 MiB` free after load; `UD-Q4_K_XL` `3021 → 3061` main slots **+40**, `UD-Q6_K_XL` `2105 → 2134` main slots **+29**, `0` OOM, `0` SSD spills).
+2. **Sparse kernel-arg `dm_sync` (`expert_plan.cpp`):** Restored `dec_moe_res_put` for `d->res0` + `hits_.d_res` mirror + `d->ptab0` (1 launch instead of 2, keeping `hits_.d_res` in sync when `tiers.cpp` skips `res_upload()`), `d->res1`, and `x.res` (eliminating `copy_small` 16 KiB `cudaMemcpyAsync` bursts behind copy-engine traffic), preserving `mirror_unknown()` recovery on failure.
+
+- **Verification (AMD EPYC 7443 `109.3 GB/s` 8-channel RAM + RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`, CUDA `13.5`):**
+  - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
+  - Unit & parity tests: `qwen4exp_verify_table_puts_test`, `qwen4exp_late_sizes_test`, `dm_table_put_parity` (extended with `dec_moe_res_put` full + `res`-only checks across `1..1283` entries: `IDENTICAL`), `memory_plan_test` — **4/4 passed**.
+  - Microbench (`dm_table_put_parity --bench`, RTX 4080 SUPER): `res put kernel (96 entries)` **`5.8 µs`** alone (`span copy ~190 KB` `12.1 µs`), **`8.2 µs`** behind a 40-expert copy burst (`span copy` **`4873.0 µs`**).
+  - Greedy 128-token identity (`UD-Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens, window sizes, drafts, and 1152 adaptive swaps (`1743.0 → 1728.2 ms`).
+  - **Pinned-cache 2-GPU ABBA (`828932866` vs candidate, `--expert-cache 2373`, `-t struct -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800`, 100% identical `934/930` windows & `97.18%/97.78%` accept, pure `dec_moe_res_put`):**
+    - `r1`: A `275.77 / 277.26` (`276.52 tok/s`, `27.995 ms/w`) → B **`278.15 / 278.33`** (**`278.24 tok/s`, `+0.62%`**, **`27.821 ms/w`, `−0.174 ms/w`**).
+    - `r2`: A `285.33 / 287.83` (`286.58 tok/s`, `27.128 ms/w`) → B **`287.41 / 288.32`** (**`287.87 tok/s`, `+0.45%`**, **`27.006 ms/w`, `−0.122 ms/w`**).
+    - Overall: `281.55 → 283.05 tok/s` (**`+0.53%`**, `27.561 → 27.414 ms/w`, `−0.147 ms/w`).
+  - **Full auto-placement 2-GPU ABBA (`828932866` vs candidate, `-p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800`):**
+    - `tg conv`: A `130.90 tok/s` (`18.067 ms/w`, `3021` slots) → B **`134.32 tok/s`** (**`+2.6%`**, `18.311 ms/w`, `mean_t 2.995 → 3.042`, `3061` slots).
+    - `tg struct`: A `278.87 tok/s` (`27.848 ms/w`, `931` windows, no shrink) vs B `277.06 tok/s` (`27.969 ms/w`, `934/932` windows, elastic KV shrink `3061 → 3041` at 8k cells).
+    - `tg prose`: A `130.87 tok/s` (`17.262 ms/w`, `acc 65.19%`) vs B `127.93 tok/s` (`17.371 ms/w`, `acc 64.27%`).
+    - `pp16384`: A `4724.2 tok/s` (`4477, 4957; 4507, 4956`) → B **`4738.5 tok/s`** (`4510, 4957; 4530, 4957`, `+0.30%`).
+  - **`UD-Q6_K_XL` VRAM safety smoke (`-t prose -r 1`, 2-GPU peer, `--kv int8 --max-context 204800`):** `2134` main + `3582` peer = `5716` GPU slots (`+29` main slots vs `v0.8.0`), `0.0 GiB` SSD spill, `130 MiB` free VRAM, `tg prose 102.9 tok/s`.

@@ -160,7 +160,7 @@ int cache_size(Context& context) {
         la.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
         la.serve = o.serve;
         la.one_card = stages.empty();
-        la.slot0_is_solo = slot0_is_solo;
+        la.elastic_kv = kv_floor > 0;
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;

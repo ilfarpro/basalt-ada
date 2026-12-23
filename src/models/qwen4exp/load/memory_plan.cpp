@@ -432,7 +432,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.max_cells = want;
     la.serve = o.serve;
     la.one_card = !split;
-    la.slot0_is_solo = o.batch > 0 && !split;
+    la.elastic_kv = kv_floor_elastic > 0;
     la.mtp = mtp_on;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;

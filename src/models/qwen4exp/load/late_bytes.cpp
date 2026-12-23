@@ -38,8 +38,10 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     if (a.prompt_reads) b.first += serve::kPromptLateBytes;
     if (a.one_card) {
         b.hist = serve::kHistSlots * sizeof(int32_t);
-        b.solo_graphs = serve::kSoloGraphBytes * (a.slot0_is_solo ? 2 : 1);
-        b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
+        // pooled mode skips ver.warm_graphs() (verify.cpp) and captures slot 0's solo set directly
+        b.solo_graphs = serve::kSoloGraphBytes;
+        // elastic KV yields cache tail on demand in ensure_wide_sampler() via graph_room()
+        if (!a.elastic_kv) b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
     }
     if (a.mtp) b.draft_graphs = serve::kDraftGraphBytes;
     if (a.checkpoint_layers > 0)
