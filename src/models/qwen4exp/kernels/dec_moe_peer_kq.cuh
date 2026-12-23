@@ -93,19 +93,22 @@ __device__ __forceinline__ void dm_kq_down(DmKqShared& sm, const NativeExpertLay
     for (int it = b; it < ng * nsp; it += nb) {
         const int g = it / nsp, sp = it - g * nsp;
         const int e0 = sm.start[g], e1 = sm.start[g + 1];
-        if (it != b) __syncthreads();   // previous item's reads of sm.u.out are done
-        const block_q8_1* hq_g = hq + (size_t) e0 * hb;
-        for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
-                             hq_g, L, sp * SUB + sb, sm.u.out + sb * R, tid, kDmSpan, sm.gptr[g]);
-        __syncthreads();
-        constexpr int q = kDmSpan / 4;   // kDmSpan floats per entry, 16 bytes per thread
-        const int nq = (e1 - e0) * q;
-        for (int i = tid; i < nq; i += kDmThreads) {
-            const int e = i / q, c = i - e * q;
-            const int r0 = sp * kDmSpan + c * 4;
-            if (r0 < L.n_embd)
-                *(float4*) (out + (size_t) sm.dst[e0 + e] * L.n_embd + r0) = *(const float4*) &sm.u.out[e * kDmSpan + c * 4];
+        for (int t0 = e0; t0 < e1; t0 += kDmTileEnt) {
+            const int t1 = min(t0 + kDmTileEnt, e1);
+            if (it != b || t0 != e0) __syncthreads();   // previous item's or tile's reads of sm.u.out are done
+            const block_q8_1* hq_t = hq + (size_t) t0 * hb;
+            for (int sb = 0; sb < SUB; ++sb)
+                dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row,
+                                 t0, t1, hq_t, L, sp * SUB + sb, sm.u.out + sb * R, tid, kDmSpan, sm.gptr[g]);
+            __syncthreads();
+            constexpr int q = kDmSpan / 4;   // kDmSpan floats per entry, 16 bytes per thread
+            const int nq = (t1 - t0) * q;
+            for (int i = tid; i < nq; i += kDmThreads) {
+                const int e = i / q, c = i - e * q;
+                const int r0 = sp * kDmSpan + c * 4;
+                if (r0 < L.n_embd)
+                    *(float4*) (out + (size_t) sm.dst[t0 + e] * L.n_embd + r0) = *(const float4*) &sm.u.out[e * kDmSpan + c * 4];
+            }
         }
     }
 }
@@ -295,7 +298,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
             if (warm_next) dm_warm_kq(a, sm, xq, w_tok, w_layer, ring + 1u, p_wlog(), p_wlist(), 0u);
             continue;
         }
-        const int n_tok = w_tok, layer = w_layer, n = n_tok * a.k;
+        const int n_tok = min(w_tok, kDmCap / a.k), layer = w_layer, n = n_tok * a.k;
         unsigned long long blob = 0ull;
         int32_t kd = -1;
         if (tid < n) {
@@ -322,7 +325,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kq_kernel(DmPeerArgs a)
         bool bad = false, big = false;
         for (int g = 0; g < sm.ng; ++g) {
             bad |= sm.gptr[g] == 0ull;
-            big |= sm.start[g + 1] - sm.start[g] > kDmTileEnt;
+            big |= sm.start[g + 1] - sm.start[g] > n_tok;
         }
         if (big && tid == 0) {
             const DmWatch w = make_watch(ring, layer, n_tok, n);

@@ -187,7 +187,9 @@ void two_card_checks(LayerCase& c) {
             // routing to one peer expert, so the peer's group has an entry a token: the peer's rows are bitwise
             // native_expert_grouped's on the peer and on CUDA0
             {
-                const std::vector<int> widths = a3b ? std::vector<int>{13, 24, (int) K::kVerifyDmMaxRows} : std::vector<int>{(int) MT};
+                const std::vector<int> widths = a3b ? std::vector<int>{13, 24, (int) K::kVerifyDmMaxRows}
+                                                    : MT > 12 ? std::vector<int>{13, 16, (int) MT}
+                                                              : std::vector<int>{(int) MT};
                 int pe = -1;
                 for (int e = 0; e < 64 && pe < 0; ++e)
                     if (res0[e] < 0 && res1[e] >= 0) pe = e;

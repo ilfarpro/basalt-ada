@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
     const bool nvfp4 = (a3b && !a3b_kq && !a3b_mx8) || std::strcmp(argv[1], "--nvfp4") == 0;
     const bool kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
     if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
+    else if (kq) { MT = K::kDmCap / KK; }
     const bool synth = nvfp4 || a3b_mx8 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
