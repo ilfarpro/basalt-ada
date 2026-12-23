@@ -254,16 +254,19 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
-    const SwapRankInput input = rank_input();
-    const size_t base = (size_t) o.adapt_swaps;
-    ahead_across_ = xq_across;
-    ahead_base_ = base;
-    ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
-    ahead_satn_ = base * (size_t) kSatRatio;
-    ahead_in_.take(input);
-    ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
-    ahead_ready_ = true;
+    if (!batch_adapt || xq_stage != 0 || ba_job || (ba_win + 1) % o.adapt_every != 0) return;
+    ba_thr.run([this] {
+        const SwapRankInput input = rank_input();
+        const size_t base = (size_t) o.adapt_swaps;
+        ahead_across_ = xq_across;
+        ahead_base_ = base;
+        ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
+        ahead_satn_ = base * (size_t) kSatRatio;
+        ahead_in_.take(input);
+        ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+        ahead_ready_ = true;
+    });
+    ba_job = true;
 }
 
 bool Engine::adapt() {

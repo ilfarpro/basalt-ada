@@ -136,7 +136,7 @@ public:
                     }
                 }
             }
-            const size_t pairs = std::min(cand_.size(), vict_.size());
+            const size_t pairs = std::min({cand_.size(), vict_.size(), std::max(cap, saturation)});
             if (pairs == 0) continue;
             sort_prefix(cand_, pairs, better);
             sort_prefix(vict_, pairs, worse);
@@ -150,11 +150,11 @@ public:
         std::sort(stage1_.begin(), stage1_.end(), swap_better);
         const bool saturated = stage1_.size() >= saturation;
         const size_t take1 = std::min(stage1_.size(), cap);
-        std::vector<uint8_t> cand_used(L * E, 0);
+        cand_used_.assign(L * E, 0);
         for (size_t j = 0; j < take1; ++j) {
             const Swap& s = stage1_[j];
             swaps.push_back(s);
-            cand_used[(size_t) s.layer * E + (size_t) s.in] = 1;
+            cand_used_[(size_t) s.layer * E + (size_t) s.in] = 1;
             victim_used_[(size_t) s.lout * E + (size_t) s.out] = 1;
         }
 
@@ -168,6 +168,7 @@ public:
             for (size_t c = 0; c < n_classes; ++c) {
                 cand_.clear();
                 vict_.clear();
+                float max_cand_u = 0.0f;
                 for (size_t l = 0; l < L; ++l) {
                     if (lcls_[l] != c) continue;
                     const size_t off = l * E;
@@ -181,12 +182,17 @@ public:
                         if (input.res[i] >= 0) {
                             if (is_don && !victim_used_[i])
                                 vict_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
-                        } else if (is_lag && input.on_peer(i) && !cand_used[i] && u >= 1.5f) {
+                        } else if (is_lag && input.on_peer(i) && !cand_used_[i] && u >= 1.5f) {
                             cand_.push_back({u, input.profile[i], (int32_t) l, (int32_t) e});
+                            if (u > max_cand_u) max_cand_u = u;
                         }
                     }
                 }
                 if (cand_.empty() || vict_.empty()) continue;
+                vict_.erase(std::remove_if(vict_.begin(), vict_.end(),
+                                           [&](const Entry& v) { return max_cand_u < v.usage + 1.5f; }),
+                            vict_.end());
+                if (vict_.empty()) continue;
                 std::sort(cand_.begin(), cand_.end(), better);
                 std::sort(vict_.begin(), vict_.end(), worse);
                 vict_picked_.assign(vict_.size(), 0);
@@ -332,9 +338,18 @@ private:
     std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
     std::vector<uint32_t> lcls_;
     std::vector<int32_t> cls_ids_;
-    std::vector<uint8_t> lagging_, victim_used_, vict_picked_;
+    std::vector<uint8_t> lagging_, victim_used_, cand_used_, vict_picked_;
     std::vector<float> promo_budget_, donor_slack_;
     std::vector<Swap> stage1_, stage2_, stage3_;
+
+    static float one_minus_pow(float q, float T) {
+        if (q >= 1.0f) return 1.0f;
+        const float t = 1.0f - q;
+        if (T == 4.0f) { const float t2 = t * t; return 1.0f - t2 * t2; }
+        if (T == 3.0f) return 1.0f - t * t * t;
+        if (T == 2.0f) return 1.0f - t * t;
+        return 1.0f - std::pow(t, T);
+    }
 
     static auto key(const Entry& e) { return std::tie(e.rank, e.layer, e.expert); }
     static bool better(const Entry& a, const Entry& b) {
@@ -393,7 +408,7 @@ private:
                     const bool is_peer = !is_main && input.on_peer(i);
                     if (!is_main && !is_peer) continue;
                     const float q = std::min(1.0f, u * inv_tok);
-                    const float g = q >= 1.0f ? 1.0f : 1.0f - std::pow(1.0f - q, T);
+                    const float g = one_minus_pow(q, T);
                     if (is_main) l_main += g;
                     else l_peer += g;
                 }

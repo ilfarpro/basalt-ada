@@ -299,6 +299,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
     mtp.set_rule(nullptr);   // (a batch window's chains keep the threshold)
+    ba_join();
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     solo_n_ = solo_chain_;
