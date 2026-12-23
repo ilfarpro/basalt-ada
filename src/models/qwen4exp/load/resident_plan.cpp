@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -314,6 +315,7 @@ int resident_plan(Context& context) {
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
         auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity);
+        if (!o.no_pool && pool.groups() == 0) pool.split_by_groups(basalt::platform::cpu_l3_groups());
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
@@ -325,6 +327,8 @@ int resident_plan(Context& context) {
             std::snprintf(quota_note, sizeof quota_note, " (quota %.2f CPUs)", in.cpu_quota);
         basalt::log::info("basalt generate", "%d expert-pool workers%s + the host thread%s", pool.workers(), quota_note,
                      o.no_pool ? " (UNUSED: --no-pool)" : "");
+        if (pool.groups() >= 2)
+            basalt::log::info("basalt generate", "expert pool pinned to %d L3 groups", pool.groups());
         drive.d.pool = &pool;
     }
     auto& pool = *pool_store;

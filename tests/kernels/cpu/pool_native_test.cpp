@@ -77,6 +77,10 @@ void fill_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
                 std::memcpy(p + off + b + bs - 8, sc, 8);
             } else {
                 std::memcpy(p + off + b, &d, 2);
+                if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1) {
+                    const uint16_t dm = (uint16_t) (0x2800 + (p[off + b + 2] & 0xff));
+                    std::memcpy(p + off + b + 2, &dm, 2);
+                }
             }
         }
     };
@@ -661,6 +665,78 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Grouped mode 9 via run_split_multi_native on Q6_K/Q8_0 and Q4_K/Q5_1 at real model dimensions (including > kMaxSplitMulti).
+    {
+        const std::vector<std::vector<int>> l3 = basalt::platform::cpu_l3_groups();
+        if (l3.size() >= 2 && l3.size() <= (size_t) cpu::ExpertPool::kMaxGroups && W >= (int) l3.size()) {
+            cpu::ExpertPool gpool(W);
+            if (gpool.split_by_groups(l3)) {
+                std::mt19937 grng(0x6c00u);
+                for (auto pair : {std::pair<int, int>{GGML_TYPE_Q6_K, GGML_TYPE_Q8_0},
+                                  std::pair<int, int>{GGML_TYPE_Q4_K, GGML_TYPE_Q5_1}}) {
+                    Format fm;
+                    fm.gu = pair.first;
+                    fm.d = pair.second;
+                    std::string gerr;
+                    if (!cpu::native_fmt(fm.gu, fm.d, H, FF, fm.f, gerr)) {
+                        std::printf("FAIL: grouped native_fmt(%d, %d): %s\n", fm.gu, fm.d, gerr.c_str());
+                        ++bad;
+                        continue;
+                    }
+                    fm.blobs.resize(16);
+                    for (int b = 0; b < 16; ++b) {
+                        fm.blobs[(size_t) b].resize(fm.f.bytes);
+                        fill_blob(fm.blobs[(size_t) b].data(), fm.f, (uint64_t) fm.gu * 500 + (uint64_t) fm.d * 30 + (uint64_t) b);
+                    }
+                    std::normal_distribution<float> gnd(0.f, 1.f);
+                    std::vector<float> gx(H);
+                    fm.nact.assign(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+                    fm.actq.resize(MAXT);
+                    for (int t = 0; t < MAXT; ++t) {
+                        for (auto& v : gx) v = gnd(grng);
+                        cpu::native_quant_act(fm.f, gx.data(), fm.nact[(size_t) t].data());
+                        cpu::act_quant_any(gx.data(), H, fm.actq[(size_t) t]);
+                    }
+                    for (int n : {1, 3, 15, 97}) {
+                        std::vector<int> nts((size_t) n), bidx((size_t) n);
+                        for (int e = 0; e < n; ++e) {
+                            nts[(size_t) e] = 1 + (int) (grng() % MAXT);
+                            bidx[(size_t) e] = (int) (grng() % fm.blobs.size());
+                        }
+                        std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H));
+                        std::vector<std::vector<float>> got((size_t) n * MAXT, std::vector<float>(H, kSentinel));
+                        std::vector<cpu::ExpertJobMulti> gjobs((size_t) n);
+                        for (int e = 0; e < n; ++e) {
+                            float* o[MAXT];
+                            for (int t = 0; t < nts[(size_t) e]; ++t) o[t] = want[(size_t) e * MAXT + (size_t) t].data();
+                            serial_expert(fm, fm.blobs[(size_t) bidx[(size_t) e]].data(), nts[(size_t) e], o);
+                            cpu::ExpertJobMulti& j = gjobs[(size_t) e];
+                            j.blob = fm.blobs[(size_t) bidx[(size_t) e]].data();
+                            j.nt = nts[(size_t) e];
+                            for (int t = 0; t < j.nt; ++t) {
+                                j.nact[t] = fm.nact[(size_t) t].data();
+                                j.act[t] = &fm.actq[(size_t) t];
+                                j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
+                            }
+                        }
+                        gpool.run_split_multi_native(fm.f, gjobs.data(), n);
+                        ++checked;
+                        for (int e = 0; e < n; ++e)
+                            for (int t = 0; t < nts[(size_t) e]; ++t)
+                                if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(),
+                                                got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
+                                    std::printf("FAIL: grouped mode 9 gu %d down %d n=%d e=%d t=%d\n",
+                                                fm.gu, fm.d, n, e, t);
+                                    ++bad;
+                                    e = n;
+                                    break;
+                                }
+                    }
+                }
+            }
+        }
+    }
+
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
@@ -687,6 +763,61 @@ int main(int argc, char** argv) {
                 const double med = us[us.size() / 2];
                 std::printf("  gu %2d down %2d: %2d experts x %d tokens, %d workers + host: median %.1f us (%.1f GB/s)\n", fm.gu, fm.d, n, nt,
                             pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3));
+            }
+        }
+        // Ungrouped vs L3-grouped comparison for Q6_K/Q8_0.
+        const std::vector<std::vector<int>> l3 = basalt::platform::cpu_l3_groups();
+        if (l3.size() >= 2 && l3.size() <= (size_t) cpu::ExpertPool::kMaxGroups && W >= (int) l3.size()) {
+            Format q6;
+            q6.gu = GGML_TYPE_Q6_K;
+            q6.d = GGML_TYPE_Q8_0;
+            std::string qerr;
+            if (cpu::native_fmt(q6.gu, q6.d, H, FF, q6.f, qerr)) {
+                q6.blobs.resize(kBlobs);
+                for (int b = 0; b < kBlobs; ++b) {
+                    q6.blobs[(size_t) b].resize(q6.f.bytes);
+                    fill_blob(q6.blobs[(size_t) b].data(), q6.f, 0x9600u + (uint64_t) b);
+                }
+                std::mt19937 qrng(42);
+                std::normal_distribution<float> qnd(0.f, 1.f);
+                std::vector<float> qx(H);
+                q6.nact.assign(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+                for (int t = 0; t < MAXT; ++t) {
+                    for (auto& v : qx) v = qnd(qrng);
+                    cpu::native_quant_act(q6.f, qx.data(), q6.nact[(size_t) t].data());
+                }
+                cpu::ExpertPool gpool(W);
+                if (gpool.split_by_groups(l3)) {
+                    for (auto shape : {std::pair<int, int>{15, 2}, {15, 8}}) {
+                        const int n = shape.first, nt = shape.second, reps = 200;
+                        std::vector<std::vector<float>> got((size_t) n * (size_t) nt, std::vector<float>(H));
+                        std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
+                        auto run_one = [&](cpu::ExpertPool& p) -> double {
+                            std::vector<double> us;
+                            for (int r = 0; r < reps; ++r) {
+                                for (int e = 0; e < n; ++e) {
+                                    cpu::ExpertJobMulti& j = jobs[(size_t) e];
+                                    j.blob = q6.blobs[(size_t) ((r * n + e) % kBlobs)].data();
+                                    j.nt = nt;
+                                    for (int t = 0; t < nt; ++t) {
+                                        j.nact[t] = q6.nact[(size_t) t].data();
+                                        j.out[t] = got[(size_t) e * (size_t) nt + (size_t) t].data();
+                                    }
+                                }
+                                const double t0 = now_ms();
+                                p.run_split_multi_native(q6.f, jobs.data(), n);
+                                us.push_back((now_ms() - t0) * 1e3);
+                            }
+                            std::sort(us.begin(), us.end());
+                            return us[us.size() / 2];
+                        };
+                        const double u_med = run_one(pool);
+                        const double g_med = run_one(gpool);
+                        std::printf("  Q6_K/Q8_0 %2dx%d ungrouped %.1f us (%.1f GB/s) vs grouped(%zu L3) %.1f us (%.1f GB/s)\n",
+                                    n, nt, u_med, (double) n * (double) q6.f.bytes / (u_med * 1e3),
+                                    l3.size(), g_med, (double) n * (double) q6.f.bytes / (g_med * 1e3));
+                    }
+                }
             }
         }
     }

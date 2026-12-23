@@ -340,6 +340,8 @@ private:
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
+    /// Publishes a mode-9 grouped batch for `n` experts (caller holds batch_gate_ and ran split_multi_batch + idle_stop).
+    int begin_grouped_batch(const NativeFmt& f, int n, uint32_t& ep);
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;

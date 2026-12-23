@@ -870,6 +870,38 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
+int ExpertPool::begin_grouped_batch(const NativeFmt& f, int n, uint32_t& ep) {
+    // each group's share of the rows in its own list, the same parts per expert in each
+    const int G = n_groups_;
+    group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
+    group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+    auto clamp_group_parts = [&](int rows, int gran, int& parts) {
+        if (gran <= 1) return;
+        int min_blks = rows;
+        for (int g = 0; g < G; ++g) {
+            int lo = 0, hi = 0;
+            group_rows(g, G, rows, lo, hi);
+            if ((lo % gran) != 0 || ((hi - lo) % gran) != 0) return;
+            min_blks = (std::min)(min_blks, (hi - lo) / gran);
+        }
+        parts = (std::min)(parts, (std::max)(1, min_blks));
+    };
+    clamp_group_parts((int) f.n_ff, fused_gu_gran_, group_gu_parts_);
+    clamp_group_parts((int) f.n_embd, fused_d_gran_, group_d_parts_);
+    group_tail_ = (std::max)(1, fused_tail_ / G);
+    for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
+    const int per = n * (group_gu_parts_ + group_d_parts_);
+    const int tasks = G * per;
+    mode_ = 9;
+    njobs_ = tasks;
+    done_.store(0, std::memory_order_relaxed);
+    ep = epoch_.load(std::memory_order_relaxed) + 1;
+    head_.store(pack_head(ep, 0, 0), std::memory_order_relaxed);
+    for (int g = 0; g < G; ++g) ghead_[g].h.store(pack_head(ep, (uint32_t) per, 0), std::memory_order_release);
+    publish();
+    return tasks;
+}
+
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
@@ -889,36 +921,8 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
-    if (n_groups_ > 0) {
-        // each group's share of the rows in its own list, the same parts per expert in each
-        const int G = n_groups_;
-        group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
-        group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
-        auto clamp_group_parts = [&](int rows, int gran, int& parts) {
-            if (gran <= 1) return;
-            int min_blks = rows;
-            for (int g = 0; g < G; ++g) {
-                int lo = 0, hi = 0;
-                group_rows(g, G, rows, lo, hi);
-                if ((lo % gran) != 0 || ((hi - lo) % gran) != 0) return;
-                min_blks = (std::min)(min_blks, (hi - lo) / gran);
-            }
-            parts = (std::min)(parts, (std::max)(1, min_blks));
-        };
-        clamp_group_parts((int) f.n_ff, fused_gu_gran_, group_gu_parts_);
-        clamp_group_parts((int) f.n_embd, fused_d_gran_, group_d_parts_);
-        group_tail_ = (std::max)(1, fused_tail_ / G);
-        for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
-        const int per = n * (group_gu_parts_ + group_d_parts_);
-        tasks = G * per;
-        mode_ = 9;
-        njobs_ = tasks;
-        done_.store(0, std::memory_order_relaxed);
-        const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
-        head_.store(pack_head(ep, 0, 0), std::memory_order_relaxed);
-        for (int g = 0; g < G; ++g) ghead_[g].h.store(pack_head(ep, (uint32_t) per, 0), std::memory_order_release);
-        publish();
-        pend_epoch_ = ep;
+    if (n_groups_ > 0 && f.n_ff >= n_groups_ && f.n_embd >= n_groups_) {
+        tasks = begin_grouped_batch(f, n, pend_epoch_);
         pend_tasks_ = tasks;
         pend_n_ = n;
         return true;
@@ -971,7 +975,18 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
-        run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+        const int tasks = split_multi_batch(f, jobs + b0, nb, gu_share);
+        if (n_groups_ > 0 && f.n_ff >= n_groups_ && f.n_embd >= n_groups_) {
+            idle_stop();
+            uint32_t ep = 0;
+            const int gtasks = begin_grouped_batch(f, nb, ep);
+            drain(-1, ep);
+            wait_done(gtasks);
+            hstate_.store(kIdle, std::memory_order_relaxed);
+            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+        } else {
+            run_phase(8, tasks);
+        }
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         ms_multi_gu += ms * gu_share;
