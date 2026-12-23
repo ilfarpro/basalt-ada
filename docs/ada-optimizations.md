@@ -951,3 +951,29 @@ Added a second RTX 5060 Ti (`180 W`, PCIe 4.0 x8 `14.1 GB/s` H2D); `4080 SUPER` 
 | | | `tg prose` | **109.1** (`107.7, 110.6`) | **`+5.6%`**\* | `19.20` (`52.1`) | **`+8.6%`** | `16.82` / `35.80` | `77.2 → 83.2%` |
 
 \* Open-ended `conv`/`prose` acceptance shifted slightly lower (`Q4 conv 72.0→68.9%`, `Q4 prose 64.3→62.3%`, `Q6 prose dl 1.81→1.74`), so `passes/s` (`+5.2%..+8.6%`) is the cleaner speed readout.
+
+### 3-GPU Peer — Unlocked `4080 SUPER` + Multi-Peer Adaptation, Async `rank_ahead` & Async `cudaGraphLaunch` (2026-12-24, commits `1ecef7544..0bef4ef5c`)
+
+With `gpu_unlock` active on the RTX 4080 SUPER (`0000:81:00.0`, `ad103_experimental=Y`; `10.128.1.23`), four commits landed and were verified end-to-end:
+
+1. **`1ecef7544` (`dec_moe_wait` 3+ GPU `--wait-stats` deadlock fix):** Added `DmPlan::peer_counts[1 + kDmMaxX]` and passed `xpeer_done0`/`xpeer_done1` into `dm_wait_kernel`/`dm_poll_tiers` so the `stats != nullptr` branch honors `skip_peer` (`trigger & 2`) and polls every active peer instead of deadlocking on layer 8.
+2. **`99a2c84f0` (3+ GPU adaptation & cross-layer ranking):** Passed all peer tiers' residency (not only `peer.residency()`) into `rank_input()` and re-enabled cross-layer adaptation (`xq_across`) when `!xpeers.empty()`. Cut `--wait-stats` waits (`Q4 conv`: `3.21/2.87 → 2.00/1.86 ms/w`, `−36%`; `peer-late −42%`, `CPU-late −36%`; `struct B4-B6`: `1.27/1.70/2.01 → 0.71/0.94/1.09 ms/w`, `−45%`, `peer-late −56%`; `prose`: `1.94/1.43 → 1.31/1.18 ms/w`, `−26%`).
+3. **`da91ccd75` (faster `SwapRanker::across` + overlapped `rank_ahead`):** Added `one_minus_pow`, Stage 1 `pairs` cap, `cand_used_`, and ran `rank_ahead` on `ba_thr` overlapped with drafts, eliminating the every-3rd-window `+0.6–0.83 ms` spike (`struct gap`: Q4 `2.44 → 2.15 ms/w`, Q6 `2.36 → 2.14 ms/w`).
+4. **`0bef4ef5c` (async `cudaGraphLaunch` on `launch_thr_`):** Moved synchronous `cudaGraphLaunch` onto `launch_thr_` to eliminate the `L0` host-arrival stall: `L0 imm` dropped **`100.0% → 0.0%`** across all 18/18 blocks (3,600 windows) on both packs; `L0 CPU-late` dropped Q4 `conv 214.1/159.6 → 40.3/28.9 µs` (`−81%/−82%`), Q4 `prose 202.1/179.3 → 47.4/25.6 µs` (`−77%/−86%`), Q4 `struct 6.8/15.3/28.1 → 0.9/0.6/0.8 µs`, Q6 `conv 532/546 → 329.5/379.0 µs` (`−38%/−31%`), Q6 `prose 334/230 → 200.4/113.5 µs` (`−40%/−51%`), Q6 `struct 54.6/82/67 → 8.7/15.5/9.9 µs` (`−81%..−85%`).
+
+Command (`-r 2`, `--seed 7`, `--gpu 1,0,2 --gpu-mode peer --kv int8 --max-context 204800`, `0` SSD spills, logs `/tmp/bench_3gpu_l0fix_q{4,6}`; `pp16384` not re-run in `l0fix`, last measured on `99a2c84f0` Q6 at `3523 tok/s` = `3400/3646`):
+
+| pack | placement (main + peer1 + peer2 = GPU / RAM) | fixture | 3-GPU tok/s (`r1, r2`) | vs 2-GPU tok/s | 3-GPU ms/w (`p/s`) | vs 2-GPU `p/s` | `ver / gap / T8` (ms) | hit % (`r1, r2`) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `UD-Q4_K_XL` | `3072` (`8.94 GiB`) + `5099` (`14.90 GiB`) + `5170` (`15.08 GiB`) = `13341` (`54%`) / `32.8 GiB` RAM, `130 MiB` free | `tg conv` | **147.7** (`149.6, 145.7`) | **`+9.9%`** | `16.39` (`61.0`) | **`+11.7%`** | `15.42 / 0.97 / —` | `90.4%` (`91.8, 88.9`) |
+| | | `tg struct` | **309.5** (`307.3, 311.6`) | **`+11.7%`** | `24.64` (`40.6`) | **`+13.4%`** | `22.49 / 2.15 / 22.51` | `95.7%` (`95.6, 95.7`) |
+| | | `tg prose` | **130.6** (`129.3, 131.9`) | `+2.1%`\* | `15.84` (`63.2`) | **`+9.6%`** | `14.92 / 0.92 / —` | `91.0%` (`91.1, 90.9`) |
+| `UD-Q6_K_XL` | `2132` (`8.83 GiB`) + `3580` (`14.83 GiB`) + `3626` (`15.02 GiB`) = `9338` (`38%`) / `63.1 GiB` RAM, `132 MiB` free | `pp16384`† | **3523** (`3400, 3646`) | `−0.1%` | — | — | — | — |
+| | | `tg conv` | **118.1** (`124.5, 111.7`) | **`+14.0%`**\* | `18.39` (`54.5`) | **`+21.8%`** | `17.53 / 0.86 / —` | `83.1%` (`83.2, 82.9`) |
+| | | `tg struct` | **258.4** (`259.2, 257.5`) | **`+40.2%`** | `29.72` (`33.7`) | **`+41.6%`** | `27.57 / 2.14 / 27.56` | `90.7%` (`90.8, 90.5`) |
+| | | `tg prose` | **117.9** (`119.0, 116.7`) | **`+14.1%`** | `18.46` (`54.2`) | **`+12.9%`** | `17.57 / 0.90 / —` | `84.6%` (`84.6, 84.5`) |
+
+- `r1, r2` `tok/s` are from `engine.log` (`basalt serve: prompt ... generated in ...`); `ms/w`, `p/s`, `ver`, `gap`, `T8` are from `draft.log` (with checkpoint-split `struct r1` segments recombined).
+- \* Sampling variance: `Q4 prose` acceptance dropped to `59.5%` (`60.2, 58.9%`, `dl 1.90` vs 2-GPU `64.3%`), and `Q6 conv r2` sampled shorter draft chains (`dl 1.55`, `869` tok vs `r1` `dl 2.04`, `1090` tok); `passes/s` (`+9.6%` Q4 prose, `+21.8%` Q6 conv) reflects the underlying decode speed.
+- † `pp16384` (`prompt 16676 tokens`) measured on `99a2c84f0` (`/tmp/bench_3gpu_adapt_q6`); `da91ccd75` and `0bef4ef5c` do not touch prefill. Note: only the `basalt` target was rebuilt, so `basalt-bench` still prints stale `build 8289328664`.
+- **Verification on `0bef4ef5c` (temporary `L0/L1` probe removed before commit):** `tools/check_stderr_logging.sh` ok, `tools/check_cu_includes.sh` exit 0, `ctest -R "qwen4exp_tier_rank_test|peer_reassign_test"` 2/2 PASS (`0.38 s`, `0.79 s`), `0` runtime errors/warnings/timeouts/reassign failures across all 4 `l0fix` logs (only the two standard non-AVX-512 / prefill-gemm startup notices).

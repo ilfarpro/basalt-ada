@@ -15,6 +15,9 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and benc
 - **2-GPU baseline (`5e27805f6`, EPYC 7443 8-ch `109.3 GB/s` RAM, 4080 SUPER `320 W` + 5060 Ti `180 W`, `--kv int8 --max-context 204800`, `-p 16384 -t conv,struct,prose -r 2 --seed 7`):**
   - `UD-Q4_K_XL` (`3061` main + `5117` peer = `8178` GPU / `33%`, `0` SSD): `pp16384` `4739 tok/s` (`4510 / 4957`), `conv` `134.3 tok/s` (`18.31 ms/w`), `struct` `277.1 tok/s` (`27.97 ms/w`, `T8 24.02 ms`), `prose` `127.9 tok/s` (`17.37 ms/w`).
   - `UD-Q6_K_XL` (`2134` main + `3582` peer = `5716` GPU / `23%`, `0` SSD): `pp16384` `3526 tok/s` (`3422 / 3630`), `conv` `103.6 tok/s` (`22.39 ms/w`), `struct` `184.3 tok/s` (`42.00 ms/w`, `T8 38.17 ms`), `prose` `103.3 tok/s` (`20.85 ms/w`).
+- **3-GPU unlocked baseline (`0bef4ef5c`, `10.128.1.23`, `4080 SUPER` `gpu_unlock` + `2× 5060 Ti`, `--gpu 1,0,2 --gpu-mode peer --kv int8 --max-context 204800`, `-t conv,struct,prose -r 2 --seed 7`):**
+  - `UD-Q4_K_XL` (`3072+5099+5170=13341` GPU / `54%`, `0` SSD): `conv` `147.7 tok/s` (`16.39 ms/w`, `61.0 p/s`), `struct` `309.5 tok/s` (`24.64 ms/w`, `40.6 p/s`, `T8 22.51 ms`, `gap 2.15`), `prose` `130.6 tok/s` (`15.84 ms/w`, `63.2 p/s`).
+  - `UD-Q6_K_XL` (`2132+3580+3626=9338` GPU / `38%`, `0` SSD): `pp16384` `3523 tok/s` (`99a2c84f0`), `conv` `118.1 tok/s` (`18.39 ms/w`, `54.5 p/s`), `struct` `258.4 tok/s` (`29.72 ms/w`, `33.7 p/s`, `T8 27.56 ms`, `gap 2.14`), `prose` `117.9 tok/s` (`18.46 ms/w`, `54.2 p/s`).
 - **Tests (`sm_89` + `5060 Ti` peer):** `-L gpu` green (`CUDA_VISIBLE_DEVICES=0`); peer suite 6/7 green (`window_gemm_two_gpu` skips on mixed CC); `-L cpu` green except `platform_cpu_test` (won't fix) and `pdl_order` (skips on `sm_89`).
 
 ## Open work
