@@ -782,8 +782,10 @@ private:
     JobRunner launch_thr_{};   ///< runs post-launch PLE gather and adaptive copies beside layer 0
     bool async_pending_ = false;
     std::atomic<bool> async_failed_{false};
+    std::atomic<bool> async_launched_{true};
     std::string async_err_;
     double async_host_ms_ = 0;
+    double async_launch_ms_ = 0;
     void drain_launch_async();
     bool finish_launch_async(std::string& err);
     std::function<void()> served_hook_;

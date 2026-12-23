@@ -172,16 +172,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
-    in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
-    if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
-    ms_launch += ms_since(tl);
-    if (le != cudaSuccess) {
-        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
-        err = std::string("verify: launch: ") + cudaGetErrorString(le);
-        return false;
-    }
-    lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
     const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
     const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
@@ -194,12 +184,87 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+    SamplerParams sp{};
     if (early_sample) {
-        SamplerParams sp = sampling_;
+        sp = sampling_;
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
+    }
+    const bool wide_sample = early_sample && sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax;
+    const bool async_graph = tail && !ar_on() && next_ == nullptr && !taps_hook_ && !prof_on_ && !wide_sample && !dev.on;
+    if (async_graph) {
+        in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
+        lz_pending_ = false;
+        fl_.T = T;
+        fl_.pos0 = pos0;
+        fl_.k = 0;
+        fl_.waiting = false;
+        fl_.do_ple = do_ple;
+        fl_.sampled = sampled;
+        fl_.biased = biased;
+        fl_.early_sample = early_sample;
+        fl_.probe = probe;
+        const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
+        fl_.ple_early = ple_early;
+        std::function<void()> post = take_post_launch();
+        PleTable* const ple_table = ple_early ? ss.ple.table : nullptr;
+        const cudaGraphExec_t gexec = ar_off_ ? exec_nr_[T] : exec_[T];
+        const int dev_id = device_;
+        async_err_.clear();
+        async_failed_.store(false, std::memory_order_relaxed);
+        async_launched_.store(false, std::memory_order_relaxed);
+        async_host_ms_ = 0;
+        async_launch_ms_ = 0;
+        async_pending_ = true;
+        launch_thr_.run([this, dev_id, gexec, early_sample, sp, T, probe, ple_early, ple_table, ple_rows,
+                         post = std::move(post)]() mutable {
+            const OnDevice on_device(dev_id);
+            const Clock::time_point tl2 = Clock::now();
+            const cudaError_t le = cudaGraphLaunch(gexec, cs_);
+            async_launch_ms_ = ms_since(tl2);
+            if (le != cudaSuccess) {
+                async_err_ = std::string("verify: launch: ") + cudaGetErrorString(le);
+                async_failed_.store(true, std::memory_order_release);
+                async_launched_.store(true, std::memory_order_release);
+                return;
+            }
+            if (early_sample) {
+                sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
+                                    probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+            }
+            (void) cudaStreamQuery(cs_);
+            async_launched_.store(true, std::memory_order_release);
+            if (ple_early) {
+                const Clock::time_point tp = Clock::now();
+                std::string perr;
+                if (ple_table->gather_batch(ple_rows, (size_t) T, h_ple_, perr)) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    basalt::platform::store_fence();
+                    raise_flag(h_flag_ + 8, 1);
+                } else {
+                    async_err_ = std::move(perr);
+                    async_failed_.store(true, std::memory_order_release);
+                }
+                async_host_ms_ = ms_since(tp);
+            }
+            if (post) post();
+        });
+        gm.mark(15);
+        return true;
+    }
+    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
+    if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
+    ms_launch += ms_since(tl);
+    if (le != cudaSuccess) {
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        err = std::string("verify: launch: ") + cudaGetErrorString(le);
+        return false;
+    }
+    lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
+    if (early_sample) {
+        if (wide_sample && sampled && !exact_head_rows(T, err)) {
             release_gpu_waits(5000);
             (void) peer_released();
             return false;
@@ -279,6 +344,9 @@ void Verifier::drain_launch_async() {
     async_pending_ = false;
     ms_host += async_host_ms_;
     async_host_ms_ = 0;
+    ms_launch += async_launch_ms_;
+    async_launch_ms_ = 0;
+    async_launched_.store(true, std::memory_order_relaxed);
 }
 
 bool Verifier::finish_launch_async(std::string& err) {
@@ -327,11 +395,14 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (*seq < want) {
             if ((++fl_.spins & 1023u) != 0) return 0;
             if (async_pending_ && async_failed_.load(std::memory_order_acquire)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
                 (void) finish_launch_async(err);
                 return -1;
             }
             const auto now = Clock::now();
-            if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
+            if (now - fl_.last_flush > std::chrono::microseconds(2000) &&
+                async_launched_.load(std::memory_order_acquire)) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
