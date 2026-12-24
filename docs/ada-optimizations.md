@@ -7,7 +7,8 @@ before/after here; a claimed win without a row here did not happen.
 ## The machine
 
 **Current bench box (since 2026-12):** AMD EPYC 7443 (24 cores / 48 threads, 4 CCXs) on
-8-channel DDR4, 128 GB (125.6 GiB `MemTotal`); no reliable MT/s label - bandwidth reads come
+8-channel DDR4 ECC (owner-installed, enabled - EDAC `amd64_edac` bound and rasdaemon record
+zero CE/UE), 128 GB (125.6 GiB `MemTotal`); no reliable MT/s label - bandwidth reads come
 from the harness (`109.3 GB/s` RAM read at the 2026-12-23 baseline). Four cards: RTX 4080 SUPER
 (`320 W`, `gpu_unlock`: BF16/FP16->FP32 tensor issue 2.00x stock, INT8/dp4a/scalar unchanged;
 PCIe 4.0 x16, `26.0 GB/s` H2D) as main + three RTX 5060 Ti (`180 W`, PCIe 4.0 x8, `14.2 GB/s`
