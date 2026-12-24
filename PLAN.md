@@ -15,7 +15,7 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and ever
 - **2-GPU baseline (`5e27805f6`, EPYC 7443 8-ch `109.3 GB/s` RAM, 4080 SUPER `320 W` + 5060 Ti `180 W`, `--kv int8 --max-context 204800`, `-p 16384 -t conv,struct,prose -r 2 --seed 7`):**
   - `UD-Q4_K_XL` (`3061` main + `5117` peer = `8178` GPU / `33%`, `0` SSD): `pp16384` `4739 tok/s` (`4510 / 4957`), `conv` `134.3 tok/s` (`18.31 ms/w`), `struct` `277.1 tok/s` (`27.97 ms/w`, `T8 24.02 ms`), `prose` `127.9 tok/s` (`17.37 ms/w`).
   - `UD-Q6_K_XL` (`2134` main + `3582` peer = `5716` GPU / `23%`, `0` SSD): `pp16384` `3526 tok/s` (`3422 / 3630`), `conv` `103.6 tok/s` (`22.39 ms/w`), `struct` `184.3 tok/s` (`42.00 ms/w`, `T8 38.17 ms`), `prose` `103.3 tok/s` (`20.85 ms/w`).
-- **3-GPU current numbers (`10.128.1.23`, `4080 SUPER` `320 W` `gpu_unlock` + `2× 5060 Ti` `180 W`, `--gpu 1,0,2 --gpu-mode peer --kv int8 --max-context 204800`, `-t conv,struct,prose -r 2 --seed 7`):** measured at `c08975db3` (L3/CCX + `CpuWarm` + cross-layer-peer); full 4-arm ABBA in [docs/ada-optimizations.md § L3/CCX `ExpertPool`…](docs/ada-optimizations.md).
+- **3-GPU current numbers (main bench box, `4080 SUPER` `320 W` `gpu_unlock` + `2× 5060 Ti` `180 W`, `--gpu 1,0,2 --gpu-mode peer --kv int8 --max-context 204800`, `-t conv,struct,prose -r 2 --seed 7`):** measured at `c08975db3` (L3/CCX + `CpuWarm` + cross-layer-peer); full 4-arm ABBA in [docs/ada-optimizations.md § L3/CCX `ExpertPool`…](docs/ada-optimizations.md).
   - `UD-Q4_K_XL` (`3072+5108+5160=13340` GPU / `32.8 GiB` RAM, `0` SSD): `pp16384` `4711 tok/s`, `conv` `151.2 tok/s` (`16.52 ms/w`, `60.6 p/s`), `struct` `313.4 tok/s` (`24.30 ms/w`, `41.2 p/s`, `T8 22.19 ms`, `gap 2.14`), `prose` `136.6 tok/s` (`15.82 ms/w`, `63.2 p/s`).
   - `UD-Q6_K_XL` (`2132+3580+3626=9338` GPU / `63.1 GiB` RAM, `0` SSD): `pp16384` `3514 tok/s`, `conv` `125.4 tok/s` (`17.91 ms/w`, `55.8 p/s`), `struct` `263.3 tok/s` (`29.05 ms/w`, `34.4 p/s`, `T8 26.84 ms`, `gap 2.17`), `prose` `121.5 tok/s` (`17.62 ms/w`, `56.8 p/s`).
 - **Tests (`sm_89` + `5060 Ti` peer):** `-L gpu` green (`CUDA_VISIBLE_DEVICES=0`); peer suite 6/7 green (`window_gemm_two_gpu` skips on mixed CC); `-L cpu` green except `platform_cpu_test` (won't fix) and `pdl_order` (skips on `sm_89`).
@@ -27,7 +27,7 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and ever
    - **Trim CPU-dispatch fixed latency (~`45 µs`/layer) & optional `dm` PCIe miss-assist at `NT = 6..8`** (`dec_moe_glue.cuh`, `expert_dispatch.cpp`, `pool.cpp`): copy only CPU-miss tokens, parallelize `Q8_K`/`Q8_0` activation quantization, evaluate `bus_by_rows` miss-splitting (`+8.6%` aggregate DDR4+PCIe BW at `NT = 8` on EPYC 7443).
    - **Reclaim unused VRAM headroom** (`lifecycle.cpp`): `late_bytes` / elastic-KV over-reservation is fixed; remaining is skipping unused `staging_` in `dm` mode and tightening peer headroom (2026-12-19 audit: `~160 MiB` free on GPU 1).
 2. **DeepSeek V4.1 Flash STQ on `sm_89`** — bring-up and the four tier/prefill optimizations are merged (PR #5); remaining, all flagged in [docs/ds41-stq-ada-audit.md](docs/ds41-stq-ada-audit.md):
-   - **`moe_mxfp8` at ~`46%` of the `212.6 TFLOP/s` FP8 peak:** check occupancy / tile scheduling if real-pack prefill proves compute-bound; KLD-100 vs BF16 is **not** claimed — no BF16 DeepSeek `.kld` reference exists on `10.128.1.22` (only the `32/32` `--kv fp8` vs `--kv fp16` greedy match), so produce one before claiming numerical parity.
+   - **`moe_mxfp8` at ~`46%` of the `212.6 TFLOP/s` FP8 peak:** check occupancy / tile scheduling if real-pack prefill proves compute-bound; KLD-100 vs BF16 is **not** claimed — no BF16 DeepSeek `.kld` reference exists on the remote box (only the `32/32` `--kv fp8` vs `--kv fp16` greedy match), so produce one before claiming numerical parity.
    - **`mqa_tc` slower than scalar at small `T`** (`57.9 µs` vs `12.1 µs` at `T=1`, `58.0` vs `22.2` at `T=4`): measure prefill `T >= 64` on the real pack, then fix or gate the TC path.
    - **Vision (lower priority):** end-to-end image path; `basalt-vision` CLI accepts only `qwen3vl_merger`, not `deepseek41v`.
 3. **FP8 HC decode/prefill (`hc_fp8_mix.cu`, `fp8_gemm.cu`):** gated `#if BASALT_CUDA_CC >= 120` (Ada uses native `hc8` int8 and refuses FP8 HC packs). Decide whether `hc8` is the end state for Ada or build a native `e4m3 mma m16n8k32` path (only affects 2048-wide `A3B` packs; Flash Next uses `hc8`).
@@ -41,11 +41,8 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and ever
 - **`ldmatrix` / `qsa_* cp.async` `"memory"` clobbers (do not land):** Only `hc_fused.cu` broke (fixed via `ldsm_x4`); ~10 other `asm volatile` sites in `src/` lack `"memory"` clobbers. Owner decision 2026-12-09: leave untouched unless a bug manifests.
 - **Designed gates / skips:** `sm_120`-only paths (`fp8_gemm.cu`, `hc_fp8_mix.cu`, NVFP4 `moe_fp4.cu`, FP8 HC pack load) stay `#if BASALT_CUDA_CC >= 120` (skip with 77); cluster-only paths (`dec_gdn_parity` 32-row tree, `gdn_head_split_parity`, `pdl_order`) stay guarded/skipped below `sm_90`; `window_gemm_two_gpu` skips on mixed-CC setups.
 
-## Test boxes & harness rules
+## Harness rules
 
-- **`10.128.1.23` (local, 3-GPU bench box):** `4080 SUPER` (`gpu_unlock`, BF16/FP16→FP32 tensor issue 2.00× stock; INT8/dp4a/scalar unchanged) + `2× 5060 Ti`. Boots with `kho=off` + `thp=defer`.
-- **`10.128.1.22` (remote, 2-GPU box, SSH key `~/.ssh/ai-pc`):** **Host DRAM fault (2026-12-06):** Memtest86 failed test #13 → rare non-repeating bit-flips in large D2H/host-compare tests and page-locked expert arenas. Always rerun a cold failure once before triaging.
-- **Harness (both):**
   - Run single-card GPU `ctest` with `CUDA_VISIBLE_DEVICES=0` while a peer card hosts a live serve; serve pytest needs port 8080 free.
   - Rebuild standalone parity binaries (`hc_fused_parity`, `mid_chain_parity`, `mid_chain_hold`) explicitly alongside `basalt` before `ctest`.
   - Use a separate `--logs` directory per A/B arm and verify commit stamps in `bench.json` / `engine.log`; a stamp that does not resolve to an object in this repo invalidates the arm.
