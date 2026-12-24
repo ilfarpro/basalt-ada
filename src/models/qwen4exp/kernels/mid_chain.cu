@@ -959,7 +959,7 @@ void MID_FN(mid_chain_init)() {
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
-        // name the term that refused: hc_fused_supported is the fused read's own device check (major == 12), and on a
+        // name the term that refused: hc_fused_supported is the fused read's own device check (native from sm_89 up), and on a
         // refused device the SM and smem numbers usually both pass, so printing them alone blames the wrong term
         const char* why = !hc_fused_supported() ? "the fused read is not supported here"
                         : sms < kMidMinCtas    ? "too few SMs"

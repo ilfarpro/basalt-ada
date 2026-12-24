@@ -6,24 +6,40 @@ before/after here; a claimed win without a row here did not happen.
 
 ## The machine
 
-GeForce RTX 4080 SUPER, 80 SMs, 16 GiB, power limit 320 W (stock), driver 615.71.09, CUDA 12.x
-nvcc, DDR5 188 GiB host. **Memory speed: every row before 2026-11-26 08:00 ran at DDR5-4000;
-the owner then ran the box at 5600 MT/s** (root would be needed for `dmidecode` to re-read it;
-the speed is the owner's report). The serve's home moved with the swap: through the night the
-second card (RTX 5060 Ti) ran the user's serve and was never benchmarked on; since 08:53 the
-user's serve (the same UD-Q4_K_XL pack, ctx 204800, this repo's 07:01 engine binary) runs on
-the 4080 SUPER itself and the 5060 Ti is idle - from now on the main card's own serve is the
-confounder to account for in every series. **2026-11-29: the RAM was replaced** - the box now reads
-"192 GiB host (188 GiB)" in the owner's words, at **4000 MT/s** (the fresh kit, installed for the
-Q5_K_XL acceptance run; see the Q5_K_XL section below), and the serve's home moved again the same
-day: at 13:11 the owner put the NVFP4 serve back on the 5060 Ti (port 8080, new PIDs) and the
-4080 SUPER is idle - the Q5_K_XL acceptance ran on the 4080 SUPER in between and the Q5 serve is
-no longer up. The 5600 MT/s rows above stand as historical (the 08:47 swap row was taken on the
-old kit, which has since been replaced); do not cross-quote the Q5 rows against them.
+**Current bench box (since 2026-12):** AMD EPYC 7443 (24 cores / 48 threads, 4 CCXs) on
+8-channel DDR4, 128 GB (125.6 GiB `MemTotal`); no reliable MT/s label - bandwidth reads come
+from the harness (`109.3 GB/s` RAM read at the 2026-12-23 baseline). Four cards: RTX 4080 SUPER
+(`320 W`, `gpu_unlock`: BF16/FP16->FP32 tensor issue 2.00x stock, INT8/dp4a/scalar unchanged;
+PCIe 4.0 x16, `26.0 GB/s` H2D) as main + three RTX 5060 Ti (`180 W`, PCIe 4.0 x8, `14.2 GB/s`
+H2D); every record up to 2026-12-24 ran the peer tier on two of them
+(`--gpu 1,0,2 --gpu-mode peer`) - the third went in on 2026-12-24 and no series has used it
+yet. Bus ids renumber between boots and slot moves, so identify a card by its UUID. One
+operational trap: `gpu_unlock` takes its card as a PCI bus id, so the id has to be re-pointed
+at the 4080 SUPER whenever the card changes slot (after the 2026-12-24 move the target sat on
+a 5060 Ti; the owner re-pointed it, effective next boot) - check
+`/sys/module/gpu_unlock/parameters/targets` against `lspci -d 10de:` before quoting the
+`2.00x` figure. Kernel `7.0.0-48-generic`, boots `kho=off` + THP `madvise`/`defer` (100% 2 MiB
+huge pages - see the 2026-12-09 huge-pages follow-up), driver `620.73.04`, CUDA `13.5`. When
+the user's serve is up (port 8080) its traffic and pinned RAM are the confounder every series
+accounts for; every row carries its serve CPU-seconds.
+
+Some December tracks ran on the **remote 2-GPU box** (also EPYC 7443, 8-ch DDR4, `~110 GB/s`,
+4080 SUPER + 5060 Ti).
+
+**Previous box (retired):** Intel i7-14700KF (20 cores) DDR5 host, the first RTX 4080 SUPER +
+RTX 5060 Ti, driver `615.71.09` / CUDA `12.x` at the time. Every November row is its row, and the
+last rows naming it are the 2026-12-09 hardware pre-checks; from the 2026-12-09 huge-pages
+follow-up on the verification lines carry driver `620.73.04` and the EPYC hosts. Its memory
+bookkeeping is dropped as moot with the box - the owner raised the RAM speed on the night of
+2026-11-26 (the 08:47 swap row, decode `55 -> 67` tok/s, is that change) and replaced the kit
+on 2026-11-29; the "at 4000" / "5600" mentions in the November rows are that history. November
+rows are comparisons against themselves and must not be cross-quoted against December rows -
+the platform changed between them.
 
 ## The harness
 
-- **Series:** `basalt-bench --community --model /mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q4_K_XL.basalt
+- **Series (previous box, 2026-11-26; every December series uses the `-p 16384` A/B shape
+  below):** `basalt-bench --community --model /mnt/2TB/Basalt/models/Qwen3.8-FN-UD-Q4_K_XL.basalt
   --submitter ada-main --community-dir DIR` (the preset takes the engine flags itself: `--gpu 0
   --max-context 66661 --kv int8`, expert cache auto). Cold process per fixture (conv, struct, prose
   decode; 16k, 64k prefill), no warm-up, no repetition - every number is a cold one.
@@ -32,24 +48,25 @@ old kit, which has since been replaced); do not cross-quote the Q5 rows against 
   a fixed sampling seed so both arms sample the same text; judged on ms per decode window, not
   tok/s. int8 KV because that is what the serve runs and what arms the decode path with the fused
   QSA prelude; the fp16 default runs a different engine and is not comparable.
-- **ctest hygiene (06:55):** on this PC `ctest` must run with `CUDA_VISIBLE_DEVICES=0`. A
-  CVD-less run fails 9 tests (gdn_chunk_parity, prompt_split_state_test, dec_moe_parity_kq,
+- **ctest hygiene:** GPU `ctest` must run with `CUDA_VISIBLE_DEVICES=0`. A CVD-less run fails
+  the multi-device tests environmentally (they touch the peer cards and fight the live serve;
+  the list at 11ef05b9: gdn_chunk_parity, prompt_split_state_test, dec_moe_parity_kq,
   cvec_parity, host_registration_test, window_gemm_two_gpu, expert_tier_test, ds41_peer_parity,
-  peer_share_parity) environmentally - they touch the other card or two-device paths and fight
-  the live serve. Under CVD=0 the full suite lands **230/231 (99%)**: the only failure is
-  `platform_cpu_test` (pre-existing, unrelated to this work) and the two-GPU tests
-  (`window_gemm_two_gpu`, `peer_share_parity`) skip correctly on a single visible card
-  (full-suite run 06:52, log `/tmp/ctest_final_cvd.log`, test tree `/tmp/build-89c` matching
-  the sm_89 build at 11ef05b9).
-- **Manual reference (the user's runs):** a story-about-the-moon generation, and a 91k-token
+  peer_share_parity - all still registered). The previous box's full-suite snapshot was
+  **230/231** (2026-11-26, the only failure `platform_cpu_test`, since ruled won't fix); the
+  suite has grown since - the current pass state and standing skips (`platform_cpu_test` won't
+  fix, `pdl_order` skips on `sm_89`) are tracked in [PLAN.md](../PLAN.md), and that run's
+  `/tmp` log and test tree are long gone.
+- **Manual reference (the user's runs; previous box, 2026-11-26):** a story-about-the-moon generation, and a 91k-token
   prompt prefill. The user's method (verified 07:35): the serve from the moon section (GPU 0,
   port 18090, ctx 204800, defaults - no temperature manipulation); after the load first a
   short "Привет" turn, then a long Russian moon prompt ("long story about the moon backed by
   real scientific facts, own knowledge, no tools"); the rate is read over a **long**
   generation - 800 tokens is too short to see the stable ceiling. On this build (07:01, HEAD
   3651cfb0) the user measures **55 tok/s decode (52 on the 93045a4b-era build) with the
-  prefill unchanged at ~3700** - accepted as the interim Ada-main result.
-- **Moon reproduction (corrected 06:30, corrected again 07:15):** the one-shot form is
+  prefill unchanged at ~3700** - the interim Ada-main result *of that box*; the canonical
+  baselines since 2026-12-23 are the 2-GPU/3-GPU tables below and in PLAN.md.
+- **Moon reproduction (2026-11-26, previous box; corrected 06:30 and 07:15):** the one-shot form is
   `bin/basalt --model <pack> --tokens "<ids>" --max-new 800 --kv int8 --vram-reserve-mib 128`
   (there is no `generate` subcommand to pass positionally before the flags - `basalt generate
   ...` is refused as `unknown argument: generate`). moon_ids = the tokens of
@@ -75,7 +92,9 @@ so the preset is not intrinsically slow - the baseline row sat 35-53% low becaus
 ~20-core bursts ran through it (it predates the per-arm serve accounting). The idle-clock ramp
 theory does not survive: with the serve quiet, a cold process on freshly-captured graphs measures
 the same as the warm harness. Every row from tonight carries its serve CPU-seconds. Rows dated
-2026-11-26 before 08:00 are DDR5-4000 territory (see The machine; the 5600 series is due).
+2026-11-26 sit on the previous box at its stock RAM speed (the one mid-night change is the
+08:47 swap row); the planned post-swap community re-run was overtaken by the December machine
+change - the canonical baselines are the 2026-12-23/24 tables.
 
 Manual reference at `93045a4b` (hand run): story generation **52 tok/s decode**, 91k prompt
 **3700 tok/s prefill**. The owner re-verified the same way at the 07:01 build (HEAD `3651cfb0`,
@@ -87,7 +106,7 @@ tok/s, prefill 4068** - the swap row is under the RAM verdict below. A 32-token 
 37.9-39.1 tok/s prefill, TTFT ~17 s - the short run carries the cold expert windows, the long
 runs reach the steady state; both are comparisons against themselves, not against the hand run.
 
-## Q5_K_XL on the fresh 188 GiB DDR5 host (2026-11-29, the owner's acceptance run)
+## Q5_K_XL on the previous box's fresh DDR5 kit (2026-11-29, the owner's acceptance run)
 
 The UD-Q5_K_XL acceptance run on the 4080 SUPER, the owner's own method (the manual-reference shape:
 a "Привет" warm-up turn, the long Russian moon story, default sampling, rate over a **long**
@@ -112,11 +131,6 @@ sessions at 12:15:56 and 12:31:32; the worktree profile, `engine 0.5.7`; 93.05 G
 
 Flags, honestly:
 
-- **Memory speed is recorded two ways across this file.** The machine section says the box ran at
-  5600 MT/s since 2026-11-26 08:53 (the 08:47 swap row: decode 67, prefill 4068). The owner's Q5
-  figures label the fresh kit **4000 MT/s** - the RAM upgrade this run unblocked replaced the old
-  kit (94 -> 192 GB), not the other way around. The 08:47 row stands as history; the Q5 row must
-  not be cross-quoted against it. (`dmidecode` needs root; the owner's label is the record.)
 - **Hand figures, not the clean series.** 45.8 tok/s decode prose / ~3165 tok/s prefill are the
   owner's hand numbers, not a basalt-bench series or the A/B harness - no Q5_K_XL series or arm
   has been run. The 12:43:02 window reads 43.8 tok/s (longer run: 27851 tokens, 10.6 min) - the
@@ -134,19 +148,24 @@ Flags, honestly:
 - The smoke (21.12 tok/s over a three-token prompt with `--resident-budget-gib 40`, 16 tokens decoded) must never be quoted as the acceptance;
   this row is the acceptance.
 
-Sanity: decode 45.8 sits below the Q4_K_XL clean row (61.4 prose at 4000) and below the 5600 swap
+Sanity: decode 45.8 sits below the same-box Q4_K_XL clean row (61.4 prose) and below the swap
 row (67). The pack is larger: ~98.4 GB (91.5 GiB) of experts with ~3.8-4.2 MiB blobs against the Q4 pack's
 ~2.9 MB average, PLE 54.4 GB vs 28.8 GB. Directionally consistent with the RAM verdict (decode is
 RAM-bound: the pack reads more bytes per generated token); accept rates do not explain it -
 Q5 accepts 8214/11917 = 68.9% (12:25:06) vs the clean row's 68.0% (prose), near the same
 difficulty, so the decode gap is bytes moved, not acceptance. Prefill 3165 sits below the same-era
-clean row (3758 at 4000) - the same direction, bigger blobs. The Q5 expert-cache hit rate (58.9%
+clean row (3758) - the same direction, bigger blobs. The Q5 expert-cache hit rate (58.9%
 this request) is not a like-for-like comparator - the clean row does not record it - and is not
 compared across packs (different slot counts: 2249 vs 3040).
 Neither direction is a regression to investigate against the smoke; both belong to the
-"bigger pack, same 4000 MT/s" regime.
+"bigger pack, same memory" regime.
 
 ## What the SM-count gates actually hold on this card (2026-11-26, at 93045a4b)
+
+> **Overtaken 2026-12-11:** the first bullet records the state at `93045a4b` - December landed
+> native `sm_89` `hc_fused` + `mid_chain` (`hc_fused` now gates at `kCudaCC >= 89`, sm_89 on a
+> native `cp.async.cg` pipeline; see the 2026-12-09/11 sections below). The second bullet
+> stands: the `sms >= 128` term is live in `qsa_mid.cu` today.
 
 The "re-tune the `sms >= 128` gates" plan item resolves into one live gate and one dead:
 
@@ -169,7 +188,7 @@ The "re-tune the `sms >= 128` gates" plan item resolves into one live gate and o
 The machine's steady state includes the user's serve (NVFP4 pack on the 5060 Ti): it pins 73.5 GiB
 of experts in RAM, its host loop spins a core, and its real traffic arrives in bursts that hold
 10-20 cores for minutes at a time - my bench pins another 67.6 GiB, together about 141 of the
-188 GiB, and both engines' expert pools read the same DDR5 channels. The hand benchmark
+pinned GiB, and both engines' expert pools read the same DDR5 channels. The hand benchmark
 runs in the same conditions, so the comparison holds.
 
 - Expert traffic, conv fixture: ~597 expert lookups per generated token, cache hit 62.9% at
@@ -185,12 +204,9 @@ runs in the same conditions, so the comparison holds.
 
 **Verdict: decode here is RAM-bandwidth-bound; prefill is not.** DDR5-5600 (theoretical +40%)
 should give roughly +10-20% on low-acceptance decode (conv, prose, stories), little on
-high-acceptance (struct), ~0 on prefill. Two flags for the DIMM decision: the capacity math -
-two engines want 141 GiB of pinned RAM, which will not fit two sticks' capacity, so with 5600
-MT/s run one engine at a time; and `sudo dmidecode -t memory` may show the four current sticks
-are single-rank and could hold a higher speed without removal (a board/BIOS question, not a
-physics one). The `--pool-workers` knob above the auto size changes decode by only a couple of
-percent here; the bandwidth is the wall.
+high-acceptance (struct), ~0 on prefill - confirmed by the 08:47 swap row below. (The DIMM
+decision flags written here for the old box were dropped with it.) The `--pool-workers` knob
+above the auto size changes decode by only a couple of percent here; the bandwidth is the wall.
 
 **Swap measured on the main card (08:47, the owner's run).** DDR5-5600, the same 07:01 engine
 binary that measured 55 / ~3700 at DDR5-4000, the same serve command (the user's serve now on
@@ -208,8 +224,9 @@ mode throughout: with an expert profile present it is the default - options.cpp 
 logs say "resident RAM mode ... no file reads"; `--resident-experts` as a flag matters on PCs
 where the pack does not fit RAM, sizing a pinned copy instead of refusing or slow-mmap'ing.)
 With 67 tok/s at 5600 the earlier per-knob measurements remain closed (the knobs moved
-with the wall, not against it), but the community series and the harness's ram_gbps predate the
-swap - re-run both before quoting a baseline again.
+with the wall, not against it); the community series and the harness's ram_gbps predate the
+swap and were never re-run - the box was retired in December, so the canonical baselines are
+the 2026-12-23/24 tables, not the November community row.
 
 ## Optimization: `qsa_qproj_half` at 80 SMs - measured, the gate stands
 
@@ -284,11 +301,12 @@ slot counts.
 
 ## Basalt vs Strata on the same card and pack (blocked on RAM, found 05:31; dropped by the owner 07:49 - kept as the measured record, do not restage)
 
-Strata 0.2.21.1 is installed with the same pack (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, GGUF shards).
-The saved run configs behind the profiles were stale (they point at control/0.1.63, deleted by
-the update; installed is 0.1.68), so an isolated copy was made (`/tmp/strata_cfg_q4_4080.json`:
-paths 0.1.63 -> 0.1.68, GPU 0 pinned via `CUDA_VISIBLE_DEVICES`, port 18080, log in /tmp) and a
-new profile `ada-night-compare` created from it - the user's own profiles and configs untouched.
+Strata was `0.2.21.1` then, installed with the same pack (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, GGUF
+shards). The saved run configs behind the profiles were stale (they point at control/0.1.63,
+deleted by the update; the installed engine component was then 0.1.68), so an isolated copy was
+made (`/tmp/strata_cfg_q4_4080.json`: paths 0.1.63 -> 0.1.68, GPU 0 pinned via
+`CUDA_VISIBLE_DEVICES`, port 18080, log in /tmp) and a new profile `ada-night-compare` created
+from it - the user's own profiles and configs untouched.
 The engine came up (its PCIe probe 18.2 GB/s -> `pcie_frac 0.50`, the same adaptive rule Basalt
 computes; KV streaming 32768 of 204800 cells in VRAM) and two seconds into mapping its 72 GiB
 pinned complement **systemd-oomd killed the scope** (kernel: "Cannot map memory with base addr
@@ -303,8 +321,14 @@ default (Strata runs `--spec 4 --spec-min-p 0.5`, Basalt the engine default 8) a
 differ (community-1 is cold per fixture, standard-v1 is served state): the comparison will be
 per-engine steady states, guarded by an ABBA repetition that guards drift, not protocol. The
 320 W power limit gets stated with the row. Decision (07:49): the owner dropped the comparison
-and the serve-stopped window; what the section keeps is the machine fact - this RAM holds one
-engine under ~72 GiB pinning, two never.
+and the serve-stopped window; what the section keeps is a machine fact of the previous (retired)
+box - its RAM held one engine under ~72 GiB pinning, two never (the current 128 GiB box is not
+measured against this).
+
+> **2026-12-24, restaging is not one command away:** the staged config `/tmp/strata_cfg_q4_4080.json`
+> is gone and the surviving profile `~/.config/strata/profiles/ada-night-compare.json` still points
+> at it as its `source_config`; the installed Strata is now `0.2.23` (engine component `0.1.70`), so
+> a re-run means rebuilding that config against the current component, not invoking the old profile.
 
 ## The expert cache hit rate and the learned profile (measured: cold-start value only)
 
@@ -324,8 +348,8 @@ The serve's steady 52-61% is therefore the post-adaptation ceiling for its slot 
 deficit a profile can fix; raising it means more VRAM slots, which the card does not have
 (the `--expert-cache` cap experiment, above, moved the hit rate zero). Verdict: worth switching
 on for the serve (it is free, quality-neutral, and warms the first minutes after every restart),
-worth no expectation of steady-state speed. The profile file `/tmp/lp/all.prof` from
-conv+struct+prose is the artifact.
+worth no expectation of steady-state speed. The learned-profile artifact (`/tmp/lp/all.prof` from
+conv+struct+prose) was lost with the previous box's `/tmp` and no longer exists.
 
 ## Knobs measured and rejected (2026-11-26)
 
@@ -476,7 +500,7 @@ Baseline **A** = `215e62d28` (`main`), Candidate **B** = `63fa8882e` (`q4k-glue-
 
 ### Huge-pages follow-up (`kho=off` + `defrag=defer`, 2026-12-09, same binary `63fa8882e1`, single RTX 4080 SUPER)
 
-After rebooting `10.128.1.23` with `kho=off` (`CmaTotal=0`, `CmaFree=0`, `/proc/zoneinfo` `cma=0` in every zone) and `transparent_hugepage/defrag=[defer]` (`enabled=[madvise]`, `RAM read 79.7 GB/s` unchanged):
+After rebooting the main bench box with `kho=off` (`CmaTotal=0`, `CmaFree=0`, `/proc/zoneinfo` `cma=0` in every zone) and `transparent_hugepage/defrag=[defer]` (`enabled=[madvise]`, `RAM read 79.7 GB/s` unchanged):
 
 - **Verified 100.0% 2 MiB huge pages:** All CMA/KHO and THP warnings disappeared. Live `/proc/meminfo` sampling during `ec=0` (`63.29 GiB` RAM experts) measured **`AnonHugePages = 66,367,488 kB` (`63.293 GiB` = 100.0%)**.
 - **Load & registration:** `FileExpertSource` allocated and pinned `70.27 GiB` in **14 s** (`registration 0.7 s`, `engine ready 16 s`, down from `15 s` / `17 s`).
@@ -508,7 +532,7 @@ Branch `vram-maximize` (`b8cc333c3` over `main` `c6491d0ea`) reclaims wasted VRA
 
 - **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `620.73.04`, CUDA `13.5`):**
   - `tools/check_stderr_logging.sh`: ok.
-  - Full `-L gpu` suite (`CUDA_VISIBLE_DEVICES=0`): **165/165 green** (149 passed, 16 designed skips; 1 transient `dec_commit_finisher` DRAM bit-flip passed on immediate rerun in 24.1 s).
+  - Full `-L gpu` suite (`CUDA_VISIBLE_DEVICES=0`): **165/165 green** (149 passed, 16 designed skips; 1 transient `dec_commit_finisher` failure passed on immediate rerun in 24.1 s).
   - Peer / 2-GPU suite (`peer|expert_tier|window_gemm_two_gpu`): **6/6 green** (5 passed, `window_gemm_two_gpu` skipped by design on mixed CC).
   - Greedy 128-token decode (`Q4_K_XL`, `ctx 8192`, `kv int8`, `--expert-cache 2000`): **100% bitwise identical** tokens vs `main` (`c6491d0ea`).
   - Live serve VRAM stress (all 0 errors/OOMs, tested with short + ~2300–6662 tok prompts + `top_k=0` wide sampler):
@@ -571,6 +595,12 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 | `tg prose` | **112.20 tok/s** (`113.00, 114.09; 111.31, 110.38`) · `19.08 ms/w` · `52.42 p/s` | **115.23 tok/s** (`118.56, 114.02; 114.45, 113.88`) · `19.23 ms/w`\* · `52.01 p/s`\* | **+2.70% tok/s** | \*`mean_t` shifted `2.822 → 2.927`; every `verify_ms_by_t` for `T ≥ 2` is faster (`T=2/3/4/5/6/7/8`: **−2.7 / −3.7 / −1.3 / −4.9 / −1.6 / −16.7 / −7.4%**) |
 | `pp16384` | **4529.3 tok/s** (`4486.4, 4576.3; 4476.8, 4577.6`) · `3682.2 ms` | **4525.2 tok/s** (`4484.0, 4560.0; 4476.8, 4580.1`) · `3685.5 ms` | **−0.09%** (flat) | wall `4482.6 → 4485.3 tok/s` (+0.06%) |
 
+> **2026-12-24:** the follow-ups to this track (initial `tier_balance` CPU-miss / `L_8 + SwapPQ`
+> / isolated-class `L2` lag-promo re-balancing) were measured and **rejected** on `UD-Q6_K_XL`
+> ABBA (`tb_q6` `struct +0.40%`, `tb2_q6` `struct +0.39%`); the track is closed - PLAN.md
+> "Closed tracks - do not re-propose without new measurements". What landed above stands as
+> the record.
+
 ---
 
 ## 1b Investigation & Rejected Experiment: Peer Swap Pacing (2026-12-10)
@@ -612,7 +642,7 @@ Added a dedicated K-quant persistent peer window kernel (`dec_moe_peer_kq.cuh`, 
 3. **Reduced stack/spills (`dec_moe.cuh`, `dec_moe_peer_kq.cuh`):** Eliminated dynamic local-array indexing (`s2[lane]`) in `dm_gu_row`/`dm_down_item`, recomputed scratch pointers and `DmWatch` on demand from constant memory, and narrowed `dm_warm_impl`'s parameter list. `dm_peer_kq_kernel<false>` compiles to `REG:64`, `STACK: 112 B` (`sm_89`) / `96 B` (`sm_120`) vs `704 B / 528 B` monolithic (`gpu stack limit` drops `1344 → 1120 B/thread`, freeing ~30 MiB VRAM / +11 GPU expert slots).
 4. **TU compile times (`nvcc --time`, `sm_89` + `sm_120`):** `dec_moe_peer_kq_m0.cu` **11.8 s**, `dec_moe_peer_kq_m1.cu` **24.5 s**.
 
-- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `620.73.04` / CUDA `13.5`):**
   - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
   - `dec_moe_parity --kq --bench` (`2560 × 640`: `12/7, 12/8, 13/8, 8/8, 14/8`) and `--a3b-kq` (`2048 × 512`: `12/13, 12/14, 13/14, 14/14, 8/8`): **100% bitwise equal** on both `dev 0` (`sm_89`) and `dev 1` (`sm_120`) against monolithic `dm_peer_kernel`, `native_expert_grouped` at `T=12`, warm-up on/off, and width/position invariance (`T = 1, 3, 8, 12`); CPU double-precision reference `worst row rel 6.7e-3 – 1.4e-2` (all ok).
   - Peer/dec_moe `ctest` (2-GPU): **12/12 green** (8 passed, 4 designed skips). Single-GPU (`CUDA_VISIBLE_DEVICES=0`) `dec_moe|hc_fused|mid_chain|mixed_gu`: **10/10 green** (8 passed, 2 designed skips).
@@ -649,7 +679,7 @@ Two fixes closing the `L0` `CPU-late` spike on `Qwen3.8-FN-UD-*` (`466577b41` + 
 1. **Async `ple_early` + `post_launch` (`include/basalt/core/job_runner.hpp`, `verify.hpp`, `execution.cpp`, `lifecycle.cpp`, `pipeline.cpp`):** Promoted `JobRunner` into `basalt::core` (shared with `engine_local.hpp`) and moved `!ar_on()` post-launch `ple_early` `gather_batch()` + `raise_flag(h_flag_ + 8, 1)` and `take_post_launch()` adaptive copies onto `Verifier::launch_thr_` (joined at the end of `serve_poll()`, `run_end()`, error exits, and `~Verifier()`), so `run_serve()` polls layer 0's ring immediately after `cudaGraphLaunch`.
 2. **Native quantized `ple_key` on `ple_side` (`record_inputs.cpp`):** All three `Qwen3.8-FN-UD-*` packs store `blk.1.ple_key.weight` as `Q8_0` (`key_native_data`, `key_bf16 == nullptr`). `record_inputs.cpp` previously gated `ple_side` on `key_bf16 != nullptr`, disabling the PLE side stream completely and forcing `gather_batch()` onto `execution.cpp`'s synchronous `k == 0` path (holding `*flag = 1` for ~200 µs) and running `ple_key`/`ple_val` serially at Layer 1. Replaced the BF16-only call in `ple_fork()` with `ple_key_rows(v_.ple_, T, ss.ple.w, v_.ple_key_, v_.ple_q8_, v_.ple_s_)` and enabled `ple_side` whenever `key_bf16 != nullptr || (key_native_data != nullptr && ple_q8_ != nullptr && native_mmvq_multi_exact())`.
 
-- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `620.73.04` / CUDA `13.5`):**
   - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
   - PLE tests (`CUDA_VISIBLE_DEVICES=0`): `native_dense_ple_key_test`, `ple_win_parity`, `ple_key_rows_parity`, `ple_reader_ram_test`, `ple_reader_concurrency_test`, `ple_gather_pool_test` — **6/6 green**.
   - Greedy 128-token identity (`Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens vs `0cc0e1c48`.
@@ -676,7 +706,7 @@ Replaced the scalar FP32 `cn_dot` path and 2-wave SM spills in `src/models/qwen4
 2. **80-SM 1-wave fit:** Folded the 4 `w_inject` rows into down items `d < CN_HS` (`CN_ND = 88 → 80` for Flash Next, `72 → 64` for A3B) and narrowed router items `NRT = 81 → 79` (`79 + 1 top-10 = 80`; `hc_fused_pub_arrivals()` automatically reports `79`), eliminating the 2nd serial wave on RTX 4080 SUPER's 80 SMs.
 3. **Coalesced `hc_up_cp`:** Inverted loop order (`slot` outer, `ck` inner) so consecutive threads issue contiguous 16-byte `cp.async.cg` loads along each `q_up` row instead of 320-byte-strided reads.
 
-- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `620.73.04` / CUDA `13.5`):**
   - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
   - `sm_120` dry compile (`-arch=sm_120 -DBASALT_CUDA_CC=120`): `hc_fused.cu` `30.2 s`, `hc_fused_a3b.cu` `25.0 s`, 0 errors/warnings. `sm_89` compile (`nvcc --time`): `hc_fused.cu` `38.1 s` (`cicc 17.3 s, ptxas 18.0 s`), `hc_fused_a3b.cu` `34.5 s`.
   - Parity (`CUDA_VISIBLE_DEVICES=0`): `hc_fused_parity`, `mid_chain_parity`, `mid_chain_parity_a3b`, `mid_chain_hold`, `mid_chain_hold_abort`, `qsa_mid_parity` — **6/6 green**. `hc_fused_parity --tol --stress 50`: max relative error vs FP32 reference **`1.49e-7`** (limit `2e-6`), **0** routed experts differing, **0** differing stress reads (64/64), **0** differing window-size / reversal / counting / shared-expert cases.
@@ -706,7 +736,7 @@ Two changes targeting exposed host/GPU idle between verify windows on Ada (`sm_8
 1. **Per-step MTP graphs on `sm_89` (`src/models/qwen4exp/decode/mtp/load.cpp`, `conditional.cpp`, `graphs.cpp`):** Disabled CUDA conditional draft graphs when `cc_major < 9` (`cond_off_ = true`), prewarmed `round_exec_` + `step_exec_` in `MtpDrafter::prewarm()`, and switched `capture_round` / `capture_step` to stage all `2 * max_t_` `step_`/`pos_` rows once in `mtp_stage` (eliminating 2 `copy_i32_from_mapped` launches per draft step).
 2. **Sparse kernel-arg residency updates (`include/basalt/models/qwen4exp/kernels/dec_moe.hpp`, `src/models/qwen4exp/kernels/dec_moe_host.cuh`, `src/models/qwen4exp/decode/verify/expert_plan.cpp`, `src/models/qwen4exp/serve/tiers.cpp`):** Added `DmResPut` / `dec_moe_res_put` (`kDmResPutMax = 224`, warmed in `dec_moe_table_load`, stack limit unchanged at `1120 B`) so `Verifier::dm_sync()` updates `d->res0`, `hits_.d_res`, `d->ptab0`, and peer `d->res1` / `x.res` via one-block kernel-arg launches instead of `copy_small` 16 KB `cudaMemcpyAsync` bursts (~14 calls/w spanning `119 µs`). Skipped redundant synchronous `res_upload()` (`98 KB` `cudaMemcpy` + `cudaStreamSynchronize(cudaStreamLegacy)` on 67% of windows) in `xq_advance` when `ver.dm_active() && stages.empty()` already updated `d_res` via `dm_presync` (with `xq_drain()` still syncing `res_upload()` between requests).
 
-- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `13.5` / CUDA `13.5`):**
+- **Verification (RTX 4080 SUPER 320 W + RTX 5060 Ti 180 W, driver `620.73.04` / CUDA `13.5`):**
   - `tools/check_stderr_logging.sh` & `tools/check_cu_includes.sh`: ok.
   - Tests (`CUDA_VISIBLE_DEVICES=0`): `mtp_plan_bytes_test`, `mtp_store_span_test`, `hc_fused_parity`, `mid_chain_parity`, `mid_chain_parity_a3b`, `mid_chain_hold`, `mid_chain_hold_abort`, `dec_moe_parity_kq`, `dec_moe_parity_a3b_kq` — **9/9 green** (2 designed skips).
   - Greedy 128-token identity (`Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens, window sizes, accepted counts, and adaptive swap counts.
@@ -764,7 +794,7 @@ Harness: `basalt-bench -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --g
 - **Parity & greedy identity (RTX 4080 SUPER `320 W` + RTX 5060 Ti `180 W`):**
   - `iq_multi_parity`: `0` failures; added CPU double-precision check `Q4_K/Q8_0 2560 × 640` bitwise equal to old kernel (`max abs 6.73e-04`, `rel 6.64e-08`, `worst entry rel 1.30e-07`).
   - `native_grouped_parity`, `native_grouped_parity --glue`, `mixed_gu_parity`, `dec_moe_parity --kq`, `dec_moe_parity --a3b-kq`: all passed / bitwise equal.
-  - `ctest -L gpu` (`CUDA_VISIBLE_DEVICES=0`): `162/163` passed/designed-skipped on first pass; isolated `prefill_mmq_mxfp4_test` (`iq2_xs` D2H compare) passed `1/1` on rerun (host DRAM fault).
+  - `ctest -L gpu` (`CUDA_VISIBLE_DEVICES=0`): `162/163` passed/designed-skipped on first pass; isolated `prefill_mmq_mxfp4_test` (`iq2_xs` D2H compare) passed `1/1` on rerun.
   - 128-token greedy identity (`UD-Q4_K_XL`, `--gpu 0,1 --gpu-mode peer --kv int8 --max-context 8192 --expert-cache 2000 --greedy --reproducible`): **100% bitwise identical** tokens, window sizes (`T1:14 T2:21 T3:22 T4:5 T5:2 T8:1`), accepted counts, adaptive swaps (`1536`), and `--draft-log`.
 - **Microbench (RTX 4080 SUPER `320 W`, `CUDA_VISIBLE_DEVICES=0`, `05a68980c` → `row_dot_80_sub16`):**
   - `iq_multi_parity --bench` (`16` groups, `m=1,2,3,4,8`): `Q4_K/Q8_0` `66.2/80.1/113.9/127.7/209.2 → 51.1/61.4/89.6/101.0/163.4 µs` (`866/716/503/449/274 → 1123/934/640/567/351 GB/s`), `Q5_K/Q8_0` `66.2/81.4/117.2/132.0/219.0 → 50.9/62.7/92.8/105.3/173.0 µs`, `Q8_0/Q8_0` `130.2/134.7/158.6/169.1/251.1 → 129.7/129.8/138.7/146.4/207.9 µs`, `IQ3_S/Q8_0` `74.9/87.7/110.3/127.1/204.8 → 59.9/69.3/86.3/100.9/159.5 µs`, `IQ4_XS/Q8_0` `66.4/78.9/106.4/118.7/197.6 → 51.2/60.3/82.1/92.0/151.9 µs`.
@@ -825,7 +855,7 @@ Upstream `v0.8.0` (`27e02db1b`) moved `qwen4exp` native `Q8_0` dense prefill pro
 
 ## AVX2 `Q6_K` `bsums[16]` + selective non-VNNI `nt == 1` + `Q8_0` `R=1` sequential streaming (2026-12-19)
 
-Three CPU expert-pool changes targeting `UD-Q6_K_XL` (`Q6_K/Q8_0` layers 0–1 and 3–47, `Q8_0/Q8_0` layer 2, `H=2560`, `FF=640`) on AVX2 CPUs without AVX-512 / AVX-VNNI (`AMD EPYC 7443`, 23 pool workers, ~110 GB/s DDR4, `10.128.1.22`, baseline `17570612a3`):
+Three CPU expert-pool changes targeting `UD-Q6_K_XL` (`Q6_K/Q8_0` layers 0–1 and 3–47, `Q8_0/Q8_0` layer 2, `H=2560`, `FF=640`) on AVX2 CPUs without AVX-512 / AVX-VNNI (`AMD EPYC 7443`, 23 pool workers, ~110 GB/s DDR4, the remote box, baseline `17570612a3`):
 
 - **`q6k_dot<NT>` (`src/kernels/cpu/kq_avx2_rows.inc`):** Replaced per-subblock `vpmaddubsw(32, y) + vpsubw` with `block_q8_K::bsums[16]` (`neg_sc32 = -(scales16 << 5)` folded into `kq_acc_i16` in Half 1 for `NT >= 2` and `a0..a3` for `NT == 1`), accumulating into the 8-lane `AccStore<NT, (NT > 2)>`. Added `kq_eval_i256` at the end of Half 1 so GCC evaluates `a0 + a1` before Half 2 instead of spilling `4 × NT` partials across the split (`q6k_dot<4>` stack frame `0x320 → 0x1a0`, eliminating the `nt=3` spill cliff where `q6_K` dropped from `17.2 → 14.2 µs` on 23-thread cold DRAM). Bitwise identical across `NT = 1..8` and `_base` vs `_vnni`; differs from `ggml` only in the last float bits.
 - **Selective non-VNNI `nt == 1` routing (`src/kernels/cpu/native_expert.cpp`):** `kq256_use_type` routes `GGML_TYPE_Q6_K` (and mixed K-quant pairs containing `Q6_K`) for all `nt >= 1` on every AVX2 CPU for width invariance. On non-AVX-512 non-VNNI CPUs it routes `nt == 1` only for measured winners (`Q2_K`, `Q6_K`, `Q5_0`, `Q5_1`, `Q8_0`), leaving `Q3_K` (`0.96×`), `Q4_K` (`0.89×`), and `Q5_K` (`0.93×`) on `ggml`. AVX-VNNI keeps routing all 8 formats at `nt == 1`.
@@ -836,7 +866,7 @@ Three CPU expert-pool changes targeting `UD-Q6_K_XL` (`Q6_K/Q8_0` layers 0–1 a
 2. **`q8_0` `abs(qy)` sign-flip:** not bit-exact when `qx == -128 && qy < 0` (int8 negation wraparound); rejected.
 3. **`rows_q8_0` `R=2`/`R=3` multi-row striping:** won 1-thread L1/L2-hot microbench (`+4–11%`), but created 46–69 concurrent strided DRAM streams across 23 cores, collapsing DDR4 bandwidth `-26%..-41%` on cold DRAM (`22.6–28.2 µs` vs `17.4–19.9 µs` at `R=1`) and regressing `tg struct` (`179.76 → 177.18 tok/s`, `T=8` `38.90 → 39.80 ms`).
 
-- **Parity & hygiene (`10.128.1.22`):**
+- **Parity & hygiene (the remote box):**
   - `kq_cpu_rows_test --bench`: `0` failures (`memcmp == 0` vs `ggml` for the 7 bit-exact formats; `Q6_K` bitwise width/position/ISA invariant, `error / sum|terms|` vs double `1.83e-8..3.04e-8`, boundary extremes pass).
   - `ctest --test-dir build -L cpu -j12`: `162/162` passed.
   - `CUDA_VISIBLE_DEVICES=0 build/native_expert_parity --synthetic q6_K/q8_0 q4_K/q5_1 q5_K/q8_0 q8_0/q8_0`: `0` failures, `0` width-invariance diffs.
@@ -919,7 +949,7 @@ Two `v0.8.0` merge regressions restored on `qwen4exp`:
 
 ## 2-GPU Peer Baselines for Multi-GPU Scaling (2026-12-23, commit `5e27805f6`)
 
-Reference 2-GPU baselines before adding further peer GPUs. Hardware: AMD EPYC 7443 (24 cores, 128 GiB 8-channel DDR4-2400, `109.3 GB/s` RAM read, 100% 2 MiB huge pages), RTX 4080 SUPER (`320 W`, PCIe 4.0 x16 `26.0 GB/s` H2D) main + RTX 5060 Ti (`180 W`, PCIe 4.0 x8 `14.2 GB/s` H2D) peer, CUDA `13.5`, `0` SSD spills.
+Reference 2-GPU baselines before adding further peer GPUs. Hardware: AMD EPYC 7443 (24 cores, 128 GiB 8-channel DDR4, `109.3 GB/s` RAM read, 100% 2 MiB huge pages), RTX 4080 SUPER (`320 W`, PCIe 4.0 x16 `26.0 GB/s` H2D) main + RTX 5060 Ti (`180 W`, PCIe 4.0 x8 `14.2 GB/s` H2D) peer, CUDA `13.5`, `0` SSD spills.
 
 Command:
 `basalt-bench --model <PACK> -p 16384 -t conv,struct,prose -r 2 --seed 7 --gpu 0,1 --gpu-mode peer -- --kv int8 --max-context 204800`
@@ -954,7 +984,7 @@ Added a second RTX 5060 Ti (`180 W`, PCIe 4.0 x8 `14.1 GB/s` H2D); `4080 SUPER` 
 
 ### 3-GPU Peer — Unlocked `4080 SUPER` + Multi-Peer Adaptation, Async `rank_ahead` & Async `cudaGraphLaunch` (2026-12-24, commits `1ecef7544..0bef4ef5c`)
 
-With `gpu_unlock` active on the RTX 4080 SUPER (`0000:81:00.0`, `ad103_experimental=Y`; `10.128.1.23`), four commits landed and were verified end-to-end:
+With `gpu_unlock` active on the RTX 4080 SUPER (`ad103_experimental=Y`, main bench box - its bus id that day was `0000:81:00.0`, and ids renumber, see The machine), four commits landed and were verified end-to-end:
 
 1. **`1ecef7544` (`dec_moe_wait` 3+ GPU `--wait-stats` deadlock fix):** Added `DmPlan::peer_counts[1 + kDmMaxX]` and passed `xpeer_done0`/`xpeer_done1` into `dm_wait_kernel`/`dm_poll_tiers` so the `stats != nullptr` branch honors `skip_peer` (`trigger & 2`) and polls every active peer instead of deadlocking on layer 8.
 2. **`99a2c84f0` (3+ GPU adaptation & cross-layer ranking):** Passed all peer tiers' residency (not only `peer.residency()`) into `rank_input()` and re-enabled cross-layer adaptation (`xq_across`) when `!xpeers.empty()`. Cut `--wait-stats` waits (`Q4 conv`: `3.21/2.87 → 2.00/1.86 ms/w`, `−36%`; `peer-late −42%`, `CPU-late −36%`; `struct B4-B6`: `1.27/1.70/2.01 → 0.71/0.94/1.09 ms/w`, `−45%`, `peer-late −56%`; `prose`: `1.94/1.43 → 1.31/1.18 ms/w`, `−26%`).

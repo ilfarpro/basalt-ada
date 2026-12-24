@@ -1,8 +1,8 @@
 # DeepSeek V4.1 Flash STQ-Trellis on Ada (`sm_89`) — Audit & Design
 
-**Branch:** `feat/ds41-stq-trellis`
-**Target pack:** `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` ([florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt))
-**Target hardware:** `sm_89` main GPU (`RTX 4080 SUPER` 16 GiB) + Ada (`sm_89`) / Blackwell (`sm_120`, `RTX 5060 Ti` 16 GiB) peer GPUs + EPYC 7443 (DDR4 110 GB/s, AVX2 non-VNNI) on `10.128.1.22` (`ssh -i ~/.ssh/ai-pc`).
+**Branch:** `feat/ds41-stq-trellis` — merged into `main` (`7783d8444`…`89229fc7f`, PR #5); §3–§4 are the verification record of 2026-12-20.
+**Target pack:** `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` ([florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt)). Staged on the main bench box: `/mnt/2TB/DeepSeek-V4.1-Flash-1214-STQ-Basalt/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (`334 GB` = `311.1 GiB`, Engram included, 2026-12-20) + config `/mnt/2TB/Basalt/config/DeepSeek-V4.1-Flash-1214-STQ-2SLOT.json` (`--gpu 0,1 --gpu-mode peer --kv fp8 --vision dynamic`, ctx `262144`).
+**Target hardware:** `sm_89` main GPU (`RTX 4080 SUPER` 16 GiB) + Ada (`sm_89`) / Blackwell (`sm_120`, `RTX 5060 Ti` 16 GiB) peer GPUs + EPYC 7443 (DDR4 110 GB/s, AVX2 non-VNNI) on the remote 2-GPU box (the boxes are described in [The machine](ada-optimizations.md#the-machine)).
 **Runtime targets:** `--kv fp8`, `dspark` speculative drafter, `--gpu-mode peer` (and single-GPU), `--ple-io direct` (NVMe Engram). Vision (`--vision dynamic`, `BF16`) needed, lower priority.
 
 ## 1. Pack Tensor Composition
@@ -11,7 +11,7 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 
 | Component | Format | Decode Path | Prefill Path | `sm_89` Status |
 | :--- | :--- | :--- | :--- | :--- |
-| Routed experts (40 layers × 384) | STQ-Trellis `PAIR1` v8 (`2.250 bpw`) | `exl3_kernels.cu` (`m16n8k16` FP16 MMA + `cp.async.cg`), `stq_pair_avx2.cpp` (CPU), `PeerExperts::launch_stq_v8` (peer) | `prefill_ffn_stq.cpp` + `stq_peer_prefill.cpp` (`exl3_expert_grouped` / `exl3_dequant_*_f16` + `cublasGemmEx`) | **Compiles & native `sm_89`**; needs microbench/occupancy tuning on 4080 SUPER |
+| Routed experts (40 layers × 384) | STQ-Trellis `PAIR1` v8 (`2.250 bpw`) | `exl3_kernels.cu` (`m16n8k16` FP16 MMA + `cp.async.cg`), `stq_pair_avx2.cpp` (CPU), `PeerExperts::launch_stq_v8` (peer) | `prefill_ffn_stq.cpp` + `stq_peer_prefill.cpp` (`exl3_expert_grouped` / `exl3_dequant_*_f16` + `cublasGemmEx`) | **Compiles & native `sm_89`**; microbench/occupancy tuning closed by §4 (Tasks 1–2) |
 | Backbone (attention, shared experts, embeddings, `lm_head`) | Native `MXFP8` (type 46) / `BF16` (type 30) | `native_mmvq_mx.cu` + `mx_mma.cuh` (`__nv_cvt_fp8x2_to_halfraw2` + `m16n8k16` FP16/BF16 MMA) | `attn_batch.cpp` / `prefill_ffn.cpp` → `moe_mmq.cu` → **`src/prefill/moe_mxfp8.cu`** | **Verified `sm_89`** (`moe_mxfp8_test` + `qwen4_mx8_prefill_parity` PASS, `98.2 TOP/s` vs `212.6 TFLOP/s` peak) |
 | Sparse attention (`--kv fp8`) | FP8 window + FP4 compressed | `attn_mqa.cu` + `mqa_tc_helpers.cuh` (`m16n8k16.f16` + portable `fp4x8_to_h8`) | `prefill_attn.cu` + `mqa_tc_helpers.cuh` | **Verified `sm_89`** (`ds41_attn_mqa_parity` + `ds41_prefill_attn_parity` PASS) |
 | Sparse indexer (`--kv fp8`) | FP4p keys (`E2M1` + `UE8M0`) | `attn_index_score.cuh` (`idx_score_l2_tc_kernel`), `attn_index_window.cuh` (`index_key_kernel`) | `attn_index_score.cuh` (`idx_score_tc_kernel`), `attn_index_batch.cuh` (`wmma` BF16) | **Verified `sm_89`** (`ds41_attn_index_parity` + `ds41_prefill_index_parity` PASS, overlap `1.0000`, `0` diffs) |
@@ -21,42 +21,39 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 
 ## 2. Hard `sm_89` Blockers & Native Ada Designs
 
-### B1. `MXFP8` Prefill GEMM — `src/prefill/moe_mxfp8.cu` *(implemented locally)*
+### B1. `MXFP8` Prefill GEMM — `src/prefill/moe_mxfp8.cu`
 - **Problem:** `#if BASALT_CUDA_CC >= 120` compiled an abort stub on `sm_89` (`std::exit(1)`). Every `MXFP8` dense/attention/shared-expert prefill product in `deepseek41` goes through `mmq` → `basalt::prefill::mxfp8::*`.
 - **Native `sm_89` implementation:**
   - Removed the top-level `#if BASALT_CUDA_CC >= 120 ... not_built()` split so all quantizers, `plan_blocks`, `write_table`, and `run` compile natively for `sm_89`.
   - Added `ue8m0_f32` (handling `0xFF -> 0.0f` and `0x00 -> 2^-127` without `__vcmpeq4` masking) and `mma_e4m3_k32_zero` (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`).
   - Added `"memory"` clobbers to `cp_commit()` / `cp_wait<N>()`.
   - Kept the 2-stage `cp.async.cg` pipeline (`kBK = 128` = 4 `k32` steps per stage, `kSmemBytes = 70,656 B` < 99 KiB).
-  - Verified locally via warp math simulation (`max_rel = 0.00e+00` vs float64).
-  - **Pending GPU verification:** `moe_mxfp8_test` + `qwen4_mx8_prefill_parity` + TFLOP/s microbench vs 4080 SUPER FP8→FP32 peak (`165 TFLOP/s`).
+  - Verified locally via warp math simulation (`max_rel = 0.00e+00` vs float64). GPU verification closed in §3 (`moe_mxfp8_test` + `qwen4_mx8_prefill_parity` PASS, `98.2 TOP/s` against the measured `212.6 TFLOP/s` FP8 peak).
 
-### B2. Sparse Indexer Scoring (`--kv fp8`) — `src/models/deepseek41/kernels/attn_index_score.cuh` *(implemented locally)*
+### B2. Sparse Indexer Scoring (`--kv fp8`) — `src/models/deepseek41/kernels/attn_index_score.cuh`
 - **Problem:** `mma16864_mxfp4` used `sm_120a`-only `mma.sync.aligned.kind::mxf4nvf4.block_scale...m16n8k64` and `pack_e2m1x8` used `sm_120a`-only `cvt.rn.satfinite.e2m1x2.f32`.
 - **Native `sm_89` implementation:**
   - Added `mma16832_e4m3_zero`, branchless `e2m1x4_to_e4m3x4` (`__byte_perm`, exact across all 65,536 inputs incl. signed zero), `pack_q_group32_e4m3`, `load_q_fp8_ada`, and `score_8keys_ada` under `#else` (`BASALT_CUDA_CC < 120`).
   - Fused the `n` loop with the ReLU × `w0`/`w1` warp reduction in both `idx_score_tc_kernel<kTok>` and `idx_score_l2_tc_kernel` so only one `acc[4]` stays live per tile (keeps regs within `__launch_bounds__`).
-  - Verified locally via warp math simulation (`max_rel = 1.78e-16` vs float64).
-  - **Pending GPU verification:** `ds41_attn_index_parity` + `ds41_prefill_index_parity` + `ptxas` register/spill check + microbench vs 736 GB/s HBM BW.
+  - Verified locally via warp math simulation (`max_rel = 1.78e-16` vs float64). GPU verification closed in §3 (parity PASS, `REG:64/80` zero spills, indexer microbench `394.6`/`567.8 GB/s`).
 
-### B3. Index Key Projection Cluster — `src/models/deepseek41/kernels/attn_index_window.cuh` & `attn_index.cu` *(implemented locally)*
+### B3. Index Key Projection Cluster — `src/models/deepseek41/kernels/attn_index_window.cuh` & `attn_index.cu`
 - **Problem:** `index_key_kernel` used `__cluster_dims__(8, 1, 1)` + `cg::this_cluster()` + `cl.map_shared_rank(...)` (`sm_90+` only).
 - **Native `sm_89` implementation:**
   - Guarded `<cooperative_groups.h>` and `namespace cg` under `#if BASALT_CUDA_CC >= 90` in `attn_index_common.cuh`, `attn_index_window.cuh`, and `attn_index.cu`.
-  - Added single-CTA `index_key_kernel` (`kKeyWarps = 16`, `kKeyRowsPerWarp = 8`, `dim3(1, n_tokens)`, 512 threads) for `BASALT_CUDA_CC < 90`: loads `x[512]` into SMEM once, computes 8 rows/warp into `y[128]`, RMSNorm + RoPE + `put_idx` in the same CTA.
-  - **Pending GPU verification:** `ds41_attn_index_parity` + `ds41_prefill_index_parity`.
+  - Added single-CTA `index_key_kernel` (`kKeyWarps = 16`, `kKeyRowsPerWarp = 8`, `dim3(1, n_tokens)`, 512 threads) for `BASALT_CUDA_CC < 90`: loads `x[512]` into SMEM once, computes 8 rows/warp into `y[128]`, RMSNorm + RoPE + `put_idx` in the same CTA. Verified in §3 (`index_key_kernel` `REG:40`, parity PASS).
 
-### B4. Blackwell Peer Support on `sm_89` Main — `src/models/deepseek41/adapter.cpp` *(implemented locally)*
+### B4. Blackwell Peer Support on `sm_89` Main — `src/models/deepseek41/adapter.cpp`
 - Updated `adapter.cpp:82` `gpu_modes()` to `{kMaxSecondCards + 1, 2, 0, true, true}` (`peer_ada = true`, `peer_blackwell = true`).
 - **Peer kernel coverage check (verified):**
   - Decode (`PeerExperts::launch_stq_v8`): `quantize_act.cu`, `exl3_kernels.cu`, `elementwise.cu` — all already in `BASALT_PEER_ARCH_FLAGS` (`cmake/core_libs.cmake`).
   - Prefill (`StqPeerPrefill`): `exl3_kernels.cu`, `prefill_ffn.cu`, `moe_mmq.cu`, `cublasGemmEx` — all already in `BASALT_PEER_ARCH_FLAGS`.
 
-### B5. Build & Test Configuration (`cmake/`, `tests/`) *(implemented locally)*
+### B5. Build & Test Configuration (`cmake/`, `tests/`)
 - Updated `cmake/models.cmake` default for `BASALT_CUDA_CC STREQUAL "89"` from `"qwen4exp"` to `"qwen4exp;deepseek41"`.
 - Lowered `moe_mxfp8_test.cpp` and `qwen4_mx8_prefill_parity.cpp` skip guards from `120` to `89`.
 - Updated `src/models/deepseek41/prefill_ffn_parity.cpp` Engram main-card check from `prop.major >= 12` to `prop.major * 10 + prop.minor == basalt::core::kCudaCC`.
-- Configure/build/`ctest` commands to run on `10.128.1.22` once the GPU server is free:
+- Reproduction recipe (ran clean on the remote box 2026-12-20; all these targets are still registered):
   ```bash
   cmake -B build-ada -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_BLACKWELL=ON \
@@ -70,7 +67,7 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
     -R "^(moe_mxfp8_test|qwen4_mx8_prefill_parity|ds41_|exl3_|stq_)"
   ```
 
-## 3. Verification Results on `10.128.1.22` (2026-12-20, RTX 4080 SUPER `sm_89` + RTX 5060 Ti `sm_120`)
+## 3. Verification Results on the remote box (2026-12-20, RTX 4080 SUPER `sm_89` + RTX 5060 Ti `sm_120`)
 
 ### Build & `cuobjdump --dump-resource-usage` (`-DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_BLACKWELL=ON -DBASALT_MODELS="qwen4exp;deepseek41"`)
 - **Clean build:** 110/110 compiled & linked with zero errors and zero warnings (incl. `basalt` and `deepseek41_vision`).
@@ -99,12 +96,12 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 - `ds41_attn_index_parity`: `indexer Full T=1 n=98304 = 46.51 us` (`394.6 GB/s`), `compress ratio 2 T=1 = 18.47 us` (`567.8 GB/s`).
 - `ds41_dspark_parity`: `5 rows × top-3 expert = 360.7 us` (`782 GB/s` pair-reads).
 - **Flagged for post-bringup tuning:**
-  - `moe_mxfp8` reaches ~46% of peak FP8 TC; verify KLD-100 on the real `STQ-2.250bpw` pack (Ada FP22 accumulator) and tune occupancy/tile scheduling if prefill is compute-bound.
-  - `ds41_prefill_attn_parity`: `mqa_tc` is `57.9 us` vs scalar `12.1 us` at `T=1` and `58.0 us` vs `22.2 us` at `T=4` (only small-T decode test; check prefill `T >= 64` during real pack benchmarking).
+  - `moe_mxfp8` reaches ~46% of peak FP8 TC; verify KLD-100 on the real `STQ-2.250bpw` pack (Ada FP22 accumulator) and tune occupancy/tile scheduling if prefill is compute-bound. The pack now sits on the main bench box (see header), so no remote box is needed; KLD-100 additionally still needs a BF16 reference — no box holds a DeepSeek `.kld`.
+  - `ds41_prefill_attn_parity`: `mqa_tc` is `57.9 us` vs scalar `12.1 us` at `T=1` and `58.0 us` vs `22.2 us` at `T=4` (only small-T decode test; check prefill `T >= 64` during real pack benchmarking — runnable on the main bench box now).
 
 ## 4. End-to-End Verification & Optimization on `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (2026-12-20)
 
-### Hardware Baseline (`basalt-bench --hardware` + microbenches on `10.128.1.22`)
+### Hardware Baseline (`basalt-bench --hardware` + microbenches on the remote box)
 - **CPU:** AMD EPYC 7443 (24 cores / 48 threads, AVX2 non-VNNI, 128 MiB L3 across 4 CCXs, 1 NUMA node)
 - **RAM:** `125 GiB` total (`109.6 GB/s` measured read bandwidth) — `STQ-2.250bpw` (`~154 GiB` active) spills `3680` experts (`38.7 GiB`) on 2-GPU and `4960–5000` (`52.1–52.6 GiB`) on 1-GPU to NVMe.
 - **GPU 0 (main):** `RTX 4080 SUPER` (`sm_89`, 16 GiB, 320 W, PCIe 4.0 x16, `26.2 GB/s` H2D)
@@ -117,7 +114,7 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 
 ### Smoke, Numerical Consistency & Vision
 - **Smoke test (2-GPU peer, `--kv fp8 --ple-io direct --max-new 64 --temperature 0`):** Passed cleanly (`exit 0`, 64 tokens in `6953 ms`, DSpark `41/125` accepted on baseline `7783d8444`).
-- **Numerical consistency (`--kv fp8` vs `--kv fp16` on 512-token slice of `data/bench/deepseek41/prefill.ids`, 32 greedy tokens):** **Exact `32/32` token match** both on baseline `7783d8444` and after Item 4 optimizations (same `first 8: 9543 24187 200 200 20859 15 21 200`). *Note:* no BF16 DeepSeek `.kld` reference file is present on `10.128.1.22`, so full KLD-100 validation against BF16 is **not** claimed.
+- **Numerical consistency (`--kv fp8` vs `--kv fp16` on 512-token slice of `data/bench/deepseek41/prefill.ids`, 32 greedy tokens):** **Exact `32/32` token match** both on baseline `7783d8444` and after Item 4 optimizations (same `first 8: 9543 24187 200 200 20859 15 21 200`). *Note:* no BF16 DeepSeek `.kld` reference file is present on the remote box, so full KLD-100 validation against BF16 is **not** claimed.
 - **Vision (`basalt --serve --vision` `ENC` on `assets/basalt-lockup-dark.png`):** Passed on first try: `ENC OK 184 0 0 844` (`3,768,340 B` = `184 × 5120` f32 + 20 B header, `non_finite=0`, `max_abs=0.742`, `rms=0.0394`). *Minor note:* after `ENC`, engine logged `warning: VRAM expert tier takes back 8 of its 9 slots per layer (4190 MiB free)`. (`basalt-vision` CLI only accepts `qwen3vl_merger`, not `deepseek41v`.)
 
 ### Item 4 Optimizations Implemented
@@ -152,8 +149,6 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
   - 2-GPU chunk 2–3 (20 layers, ~19.35 GB SSD): `4.70–4.72 s` → **`4.12 GB/s` end-to-end** (`73%` of `5.63 GB/s` raw 8-thread NVMe `pread`, incl. H2D + dequant + GEMM + peer sync). Chunk 4 (40 layers, ~38.7 GB SSD): `9.94 s` (`3.89 GB/s`).
   - 1-GPU chunk 1–3 (20 layers, ~26.3 GB SSD): `6.51–6.59 s` → **`4.02 GB/s` end-to-end** (`71%` of raw peak). Chunk 4 (40 layers, ~52.6 GB SSD): `13.57 s` (`3.88 GB/s`).
 - **Pre-existing warning (unchanged between baseline and optimized):** at `15443` positions, `compressed caches borrowed VRAM tier slots` and `takes back 0.00 of its 0.03 GiB lent (26–28 MiB free)`.
-- **Future upside (not changed here):**
-  - CPU STQ AVX2 non-VNNI on EPYC 7443 runs `35.9 GB/s` at `nt=1` (33% of `109.6 GB/s` DDR4) and `19.6 GB/s` at `nt=6`; L3/CCX-grouped `ExpertPool` and Zen 3 inner-loop tuning remain headroom for `tg`.
 
 ### Task 1: File-Mode Promotion on Scratch-Fetched Misses (2026-12-20)
 - **Root cause:** In `865b37eef`, `ExpertTier::fetch_impl()` streamed the hottest pinned misses over PCIe (`admit = false`, clearing `lk.host[i]` on main scratch), while `ExpertTier::promote()` skipped `lk.fetched[i]` unconditionally and `ops_kernels_routed.cpp` guarded `promote()` with `if (cpu || reading)`.
