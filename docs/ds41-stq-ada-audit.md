@@ -2,7 +2,7 @@
 
 **Branch:** `feat/ds41-stq-trellis` — merged into `main` (`7783d8444`…`89229fc7f`, PR #5); §3–§4 are the verification record of 2026-12-20.
 **Target pack:** `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` ([florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt)). Staged on the main bench box: `/mnt/2TB/DeepSeek-V4.1-Flash-1214-STQ-Basalt/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (`334 GB` = `311.1 GiB`, Engram included, 2026-12-20) + config `/mnt/2TB/Basalt/config/DeepSeek-V4.1-Flash-1214-STQ-2SLOT.json` (`--gpu 0,1 --gpu-mode peer --kv fp8 --vision dynamic`, ctx `262144`).
-**Target hardware:** `sm_89` main GPU (`RTX 4080 SUPER` 16 GiB) + Ada (`sm_89`) / Blackwell (`sm_120`, `RTX 5060 Ti` 16 GiB) peer GPUs + EPYC 7443 (DDR4 110 GB/s, AVX2 non-VNNI) on the remote 2-GPU box (the boxes are described in [The machine](ada-optimizations.md#the-machine)).
+**Target hardware:** `sm_89` main GPU (`RTX 4080 SUPER` 16 GiB) + Ada (`sm_89`) / Blackwell (`sm_120`, `RTX 5060 Ti` 16 GiB) peer GPUs + EPYC 7443 (DDR4 107.5–110 GB/s, AVX2 non-VNNI) — 2-GPU on the remote box and 4-GPU (`0` SSD spill) on the main bench box (the boxes are described in [The machine](ada-optimizations.md#the-machine)).
 **Runtime targets:** `--kv fp8`, `dspark` speculative drafter, `--gpu-mode peer` (and single-GPU), `--ple-io direct` (NVMe Engram). Vision (`--vision dynamic`, `BF16`) needed, lower priority.
 
 ## 1. Pack Tensor Composition
@@ -186,3 +186,20 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 | **1-GPU** | `tg struct` `W=6 / 7 / 8` ms | `188.0 / 204.3 / 244.1` | **`146.5 / 161.6 / 188.9`** | **`144.9 / 158.2 / 186.3`** | `190.7 / 212.3 / 252.3` | **`-23.1% / -23.2% / -24.4%`** |
 | **1-GPU** | `tg conv` / `prose` tok/s | `21.4 / 20.9` | `21.1 / 21.4` | `21.3 / 20.5` | `21.8 / 20.1` | `-1.9% / +2.2%` (`W=5 -22.9%`) |
 | **1-GPU** | `CPU` / `bus` share | `41.9% / 29.7%` | **`44.2% / 27.6%`** | **`44.3% / 27.6%`** | `41.2% / 29.8%` | Auto-shifted to faster CPU |
+
+### Task 3: Compact v8 Peer Adaptation (`homes_.file == 0`, 4-GPU) (2026-12-25)
+- **Root cause:** With `has_per_expert(l) && homes_.file == 0`, `load_ram()` enabled `ram_compact_[l] = 1` with `spare_[l] = -1` and `open()` set `peer_compact_ = true`. `move_to_peer()` returned immediately on `spare_[l] < 0`, freezing all 4,080 peer slots (`102/layer` across three `5060 Ti` peers) to the static profile. Outside `file_mode`, `promote()` also skipped `lk.fetched[i]` and gated `move_to_peer()` behind the main card's `admit_margin`, causing `52.4k–52.9k` promotions to churn the 9-slot/layer main cache.
+- **Fix (`fix/v8-compact-peer-adapt`):** Stored `peer_cap_` per compact peer slot, allocated one optional `max_blob` pinned staging spare per layer in `ram_[l]` (`+0.4 GiB` total: `103.4 → 103.8 GiB`), implemented capacity-safe `move_to_peer()` (`in_bytes <= pcap`, `out_bytes <= in_cap`, victim `(looks_, stamp_, pcap)`, overflow-safe `kPeerMoveAge`, `admit_margin` vs peer victim), tracked `Lookup::admitted` in `fetch_impl()`, and routed non-admitted `fetched` misses in `promote()` to `move_to_peer()` (`peer_only`).
+- **Verification:** `check_stderr_logging.sh` + `check_cu_includes.sh` ok; `CUDA_VISIBLE_DEVICES=1,0 ./build/expert_tier_test` PASS (`v8 compact peer swap ok (moved=6/6, offloaded=7228)`, `41.8%` second-card hits, `promoted 12`, bit-exact on main/peer/RAM across 2 shifted phases); `3/3 ctest` PASS (`tier_policy_test`, `expert_tier_test`, `ds41_peer_parity`); exact `32/32` `--diag-tier-frozen` greedy match vs `4ff794ebdc`.
+- **4-arm ABBA (main bench box, `A = 4ff794ebdc`, `B = ed2b20d0d5`, order `A1, B1, B2, A2`; `--gpu 1,0,2,3 --gpu-mode peer -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`; `4080S 320 W` `gpu_unlock` + `3× 5060 Ti 180 W`, RAM `107.5 GB/s`, `0` SSD spill, `102` peer / `282` RAM / `9` main copies, `0` warnings; logs `/tmp/ds41-peer-abba-{A1,B1,B2,A2}`):**
+  - *Note on `tg prose`:* per-width verify latency improved (`W2: 41.0 → 38.7 ms`, `-5.5%`; `W3: 49.1 → 46.0 ms`, `-6.4%`); mean `ms/w` rose `+3.1%` (`49.9 → 51.4`) because DSpark mean draft length increased (`1.23/1.10 → 1.48/1.59`), yielding `+3.1%` net `tok/s`.
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp16384` (`tok/s`) | `1065.8` | `1072.2` | `1080.7` | `1067.4` | `1066.6` | **`1076.4`** | **`+0.92%`** |
+| `tg struct` (`tok/s`) | `56.97` | **`80.68`** | **`81.20`** | `56.43` | `56.70` | **`80.94`** | **`+42.76%`** |
+| `tg struct` (`ms/w` / `p/s`) | `112.52 / 8.89` | **`79.52 / 12.58`** | **`79.02 / 12.65`** | `113.71 / 8.79` | `113.11 / 8.84` | **`79.27 / 12.62`** | **`-29.92% / +42.69%`** |
+| `tg struct` `W6 / 7 / 8` (`ms`) | `98.6 / 109.5 / 121.0` | **`67.0 / 74.2 / 82.0`** | **`66.7 / 73.4 / 81.1`** | `100.0 / 109.0 / 121.6` | `99.3 / 109.2 / 121.3` | **`66.9 / 73.8 / 81.6`** | **`-32.7% / -32.4% / -32.7%`** |
+| `tg conv` (`tok/s` / `ms/w`) | `38.98 / 60.46` | **`40.75 / 58.05`** | **`40.64 / 57.57`** | `37.39 / 59.78` | `38.18 / 60.12` | **`40.70 / 57.81`** | **`+6.57% / -3.84%`** |
+| `tg prose` (`tok/s` / `ms/w`) | `35.37 / 49.79` | `35.16 / 50.97` | `35.74 / 51.86` | `33.40 / 49.93` | `34.39 / 49.86` | **`35.45`** `/ 51.42*` | **`+3.09%`** `/ +3.12%*` |
+| `TIER final` peer / bus / CPU | `33.2% / 19.9% / 22.3%` | **`70.1% / 5.5% / 6.1%`** | **`68.9% / 5.6% / 6.2%`** | `33.0% / 20.6% / 21.7%` | `33.1% / 20.3% / 22.0%` | **`69.5% / 5.6% / 6.2%`** | `promoted 52.6k → 34.7k` |
