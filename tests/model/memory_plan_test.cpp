@@ -470,8 +470,46 @@ int main() {
         int64_t on_peers = 0;
         for (size_t i = 1; i < p.cards.size(); ++i) on_peers += p.cards[i].role == "peer" ? p.cards[i].experts : 0;
         CHECK(on_peers == 12 * 64 && p.host.experts == 0);
-        CHECK(p.cards[1].experts > 0 && p.cards[2].experts > 0 && p.cards[3].experts > p.cards[1].experts);
+        CHECK(p.cards[1].experts == 4 * 64 && p.cards[2].experts == 4 * 64 && p.cards[3].experts == 4 * 64);
         CHECK(p.cards[0].experts == 12 * 64);
+    }
+    // PeerDeal::Blocks across 40 layers and 3 equal 16 GiB peer cards: balanced blocks, every peer fills within one blob,
+    // and main + peer + host experts match total.
+    {
+        std::vector<CardRoom> rooms;
+        const GpuCards gc = gpu_cards(basalt::program::GpuMode::Peer, {16, 16, 16, 16}, rooms);
+        TierAsk t;
+        t.blob.assign(40, 10 * kMiB);
+        t.n_expert = 384;
+        t.top_k = 6;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 256ull << 30;
+        t.host_available = 256ull << 30;
+        TierPeers peers;
+        peers.cards = &gc;
+        peers.rooms = rooms;
+        peers.keep = 256 * kMiB;
+        peers.reserve = 128 * kMiB;
+        CardMemory c;
+        c.free = rooms[0].free;
+        c.weights = 8 * kGiB;
+        MemoryPlan p;
+        p.experts_total = 40 * 384;
+        plan_tier_card(c, t, 40, "made-up: not enough device memory for the expert tier", p, &peers);
+        CHECK(p.why.empty() && p.cards.size() == 4);
+        int64_t on_peers = 0;
+        for (size_t i = 1; i < p.cards.size(); ++i) {
+            const CardMemory& q = p.cards[i];
+            CHECK(q.role == "peer" && q.used() + q.reserve <= q.free);
+            CHECK(q.free - (q.used() + q.reserve) < 10 * kMiB);
+            on_peers += q.experts;
+        }
+        CHECK(p.cards[1].experts == 1600 && p.cards[2].experts == 1600 && p.cards[3].experts == 1600);
+        CHECK(p.cards[0].experts + on_peers + p.host.experts == p.experts_total);
     }
     // the KV floor (--kv-pool): "on" backs what the start backs; "full" the slots' whole contexts; N tokens whole conversations
     // and the rest in one; a floor the card cannot hold is refused as the start refuses it, with the count that fits

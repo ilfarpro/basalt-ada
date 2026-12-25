@@ -344,8 +344,13 @@ public:
     }
     /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
     uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
-    /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
+    /// Number of peer homes per layer (minimum across layers when layers differ; 0 without peers) and whether v8 compact
+    /// per-expert peer slots are active.
     int peer_homes() const { return homes_.peer; }
+    /// Number of peer homes in `layer`.
+    int peer_homes(int layer) const { return peer_n(layer); }
+    /// Total peer homes across all layers.
+    int64_t peer_homes_total() const { return peer_lo_.empty() ? (int64_t) n_layers_ * homes_.peer : peer_lo_.back(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -641,6 +646,14 @@ private:
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
     }
+    int peer_n(int layer) const { return peer_n_.empty() ? homes_.peer : peer_n_[(size_t) layer]; }
+    int ram_n(int layer) const { return ram_n_.empty() ? homes_.ram : ram_n_[(size_t) layer]; }
+    int file_n(int layer) const { return file_n_.empty() ? homes_.file : file_n_[(size_t) layer]; }
+    std::vector<int> peer_n_;               ///< [layer] second-card homes in this layer (empty => uniform homes_.peer)
+    std::vector<int> ram_n_;                ///< [layer] RAM homes in this layer (empty => uniform homes_.ram)
+    std::vector<int> file_n_;               ///< [layer] file-backed experts in this layer (empty => uniform homes_.file)
+    std::vector<int64_t> peer_lo_;          ///< [layer] first global slot in peer_owner_/peer_cap_; [n_layers] total
+    std::vector<int32_t> peer_local_lo_;    ///< [layer] first local slot on peer_for(layer)
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]

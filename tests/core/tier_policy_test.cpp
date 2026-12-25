@@ -862,6 +862,132 @@ int main() {
         }
     }
 
+    // balanced split_by_bytes, fill_peer_block_slots, uniform_peer_layer_slots, split_compact_peer_blocks,
+    // and compact_peer_layer_slots
+    {
+        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+        const uint64_t res = 600 * MiB;
+        auto align256 = [](uint64_t x) { return (x + 255) / 256 * 256; };
+
+        // Balanced split_by_bytes on equal layers and equal cards: larger blocks go earlier, never lopsided late.
+        {
+            const std::vector<uint64_t> lb40(40, align256(10 * MiB));
+            int h = 0;
+            const PeerBlocks b = split_by_bytes(lb40, {16 * GiB, 16 * GiB, 16 * GiB}, res, 384, h);
+            CHECK(h > 0 && b.lo.size() == 3);
+            CHECK(b.lo[0] == 0 && b.hi[0] == 14 && b.lo[1] == 14 && b.hi[1] == 27 && b.lo[2] == 27 && b.hi[2] == 40);
+
+            const std::vector<uint64_t> lb10(10, 100);
+            int h2 = 0;
+            const PeerBlocks b2 = split_by_bytes(lb10, {1450, 1450}, 50, 8, h2);
+            CHECK(h2 == 2 && b2.lo[0] == 0 && b2.hi[0] == 5 && b2.lo[1] == 5 && b2.hi[1] == 10);
+        }
+
+        // fill_peer_block_slots and uniform_peer_layer_slots: per-card fill, weights, fallback, dense zero, cap.
+        {
+            const PeerBlocks b{{0, 2, 4}, {2, 4, 6}};
+            const std::vector<uint64_t> lb = {10 * MiB, 10 * MiB, 10 * MiB, 10 * MiB, 10 * MiB, 10 * MiB};
+            const std::vector<uint64_t> rooms = {100 * MiB, 250 * MiB, 100 * MiB};
+            const std::vector<uint64_t> base_res = {10 * MiB, 10 * MiB, 10 * MiB};
+            const std::vector<uint64_t> fetch_res = {95 * MiB, 20 * MiB, 95 * MiB};
+            const std::vector<float> weights = {1.0f, 3.0f, 1.0f, 2.0f, 1.0f, 1.0f};
+            // Card 0: 90 MiB -> 4/L + 1 remainder -> layer 1 gets the extra slot by weight.
+            // Card 1: 240 MiB -> 12/L -> capped at n_expert = 10.
+            // Card 2: 90 MiB -> 4/L + 1 remainder -> with weights {1,1}, earlier layer 4 gets it.
+            const std::vector<int> filled = fill_peer_block_slots(b, lb, rooms, base_res, 10, {}, weights, 0);
+            CHECK(filled == (std::vector<int>{4, 5, 10, 10, 5, 4}));
+            // Without weights, remainder goes to earlier layer in block.
+            const std::vector<int> filled_nw = fill_peer_block_slots(b, lb, rooms, base_res, 10, {}, {}, 0);
+            CHECK(filled_nw == (std::vector<int>{5, 4, 10, 10, 5, 4}));
+            // uniform_peer_layer_slots falls back to base_res on cards 0 and 2 where fetch_res gives floor 0.
+            const std::vector<int> uni =
+                uniform_peer_layer_slots(b, lb, rooms, fetch_res, base_res, 10, {}, weights, 0);
+            CHECK(uni == (std::vector<int>{4, 5, 10, 10, 5, 4}));
+            // Zero-byte dense layer stays safe and does not divide by zero or overflow.
+            const std::vector<uint64_t> lb_zero = {0, 10 * MiB, 0, 0, 10 * MiB, 10 * MiB};
+            const std::vector<int> z = fill_peer_block_slots(b, lb_zero, rooms, base_res, 6, {}, {}, 0);
+            CHECK(z[0] == 6 && z[1] == 6 && z[2] == 0 && z[3] == 0 && z[4] == 5 && z[5] == 4);
+        }
+
+        // split_compact_peer_blocks and compact_peer_layer_slots: heavier late layers (mirrors mixed-rate STQ).
+        {
+            std::vector<std::vector<uint64_t>> rb(40, std::vector<uint64_t>(384, 9 * MiB));
+            for (int l = 0; l < 40; ++l) {
+                const uint64_t avg = l < 14 ? (93 * MiB / 10) : (l < 27 ? (95 * MiB / 10) : (98 * MiB / 10));
+                for (int r = 0; r < 384; ++r) rb[(size_t) l][(size_t) r] = avg + (uint64_t) ((r % 5) * 65536ull);
+            }
+            const std::vector<int> off(40, 8);
+            const uint64_t peer_room = 15533 * MiB;
+            const uint64_t base_r = 64 * MiB + 641 * MiB;
+            const uint64_t fetch_r = base_r + 8 * 11 * MiB + 2 * MiB;
+            const std::vector<uint64_t> rooms(3, peer_room), fres(3, fetch_r), bres(3, base_r);
+            int h_uni = 0;
+            const PeerBlocks cb = split_compact_peer_blocks(rb, off, rooms, fres, 384, h_uni);
+            CHECK(h_uni > 0 && cb.lo.size() == 3);
+            CHECK(cb.lo[0] == 0 && cb.hi[0] == 14 && cb.lo[1] == 14 && cb.hi[1] == 27 && cb.lo[2] == 27 && cb.hi[2] == 40);
+            const std::vector<int> cl = compact_peer_layer_slots(cb, rb, off, rooms, fres, bres, 384);
+            int64_t tot_cl = 0;
+            for (size_t c = 0; c < 3; ++c) {
+                uint64_t used = 0;
+                uint64_t max_next = 0;
+                const uint64_t cap = rooms[c] - fres[c] - 64;
+                for (int l = cb.lo[c]; l < cb.hi[c]; ++l) {
+                    CHECK(cl[(size_t) l] >= h_uni && cl[(size_t) l] <= 384 - off[(size_t) l]);
+                    tot_cl += cl[(size_t) l];
+                    for (int k = 0; k < cl[(size_t) l]; ++k)
+                        used += align256(rb[(size_t) l][(size_t) (off[(size_t) l] + k)]);
+                    if (off[(size_t) l] + cl[(size_t) l] < 384) {
+                        const uint64_t nb = align256(rb[(size_t) l][(size_t) (off[(size_t) l] + cl[(size_t) l])]);
+                        if (max_next == 0 || nb < max_next) max_next = nb;
+                    }
+                }
+                CHECK(used <= cap);
+                CHECK(cap - used < max_next);
+            }
+            const int uni_old = compact_peer_slots(split_layers(40, 3), rb, off, rooms, fres, 384);
+            CHECK(tot_cl > (int64_t) 40 * uni_old);
+
+            // Heavier early layers (same max blob, higher average in early layers): early card gets fewer layers.
+            std::vector<std::vector<uint64_t>> rb_early(40, std::vector<uint64_t>(384, 8 * MiB));
+            for (int l = 0; l < 40; ++l) {
+                const uint64_t b = l < 20 ? 10 * MiB : 7 * MiB;
+                for (int r = 0; r < 384; ++r) rb_early[(size_t) l][(size_t) r] = r == 0 ? 11 * MiB : b;
+            }
+            int h_e = 0;
+            const PeerBlocks be = split_compact_peer_blocks(rb_early, off, rooms, fres, 384, h_e);
+            CHECK(h_e > 0 && (be.hi[0] - be.lo[0]) < (be.hi[2] - be.lo[2]));
+
+            // Tight card fallback to base_reserve in compact_peer_layer_slots.
+            const std::vector<uint64_t> tight_rooms = {base_r + 120 * MiB, peer_room, peer_room};
+            const std::vector<int> cl_tight = compact_peer_layer_slots(cb, rb, off, tight_rooms, fres, bres, 384);
+            for (int l = cb.lo[0]; l < cb.hi[0]; ++l) CHECK(cl_tight[(size_t) l] >= 0);
+            int64_t c0_sum = 0;
+            for (int l = cb.lo[0]; l < cb.hi[0]; ++l) c0_sum += cl_tight[(size_t) l];
+            CHECK(c0_sum > 0);
+
+            // Heterogeneous peer VRAM (24 GiB + 16 GiB + 16 GiB): every card fills within 1 blob of its cap.
+            const std::vector<uint64_t> het_rooms = {23 * GiB, 15 * GiB, 15 * GiB};
+            int h_het = 0;
+            const PeerBlocks bh = split_compact_peer_blocks(rb, off, het_rooms, fres, 384, h_het);
+            CHECK(h_het > 0 && (bh.hi[0] - bh.lo[0]) > (bh.hi[1] - bh.lo[1]));
+            const std::vector<int> cl_het = compact_peer_layer_slots(bh, rb, off, het_rooms, fres, bres, 384);
+            for (size_t c = 0; c < 3; ++c) {
+                uint64_t used = 0, min_next = 0;
+                const uint64_t cap = het_rooms[c] - fres[c] - 64;
+                for (int l = bh.lo[c]; l < bh.hi[c]; ++l) {
+                    for (int k = 0; k < cl_het[(size_t) l]; ++k)
+                        used += align256(rb[(size_t) l][(size_t) (off[(size_t) l] + k)]);
+                    if (off[(size_t) l] + cl_het[(size_t) l] < 384) {
+                        const uint64_t nb = align256(rb[(size_t) l][(size_t) (off[(size_t) l] + cl_het[(size_t) l])]);
+                        if (min_next == 0 || nb < min_next) min_next = nb;
+                    }
+                }
+                CHECK(used <= cap);
+                CHECK(min_next == 0 || cap - used < min_next);
+            }
+        }
+    }
+
     // the SSD share's rule: a file-only expert and one a read is filling now count as file lookups, a RAM-resident one
     // (including a place an earlier lookup's read filled) does not
     CHECK(file_lookup(false, false));

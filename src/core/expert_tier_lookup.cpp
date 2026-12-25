@@ -202,10 +202,13 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 uint64_t ExpertTier::ram_bytes() const {
     if (ram_.empty() || cover_ <= 0) return 0;
     uint64_t n = 0;
-    for (int l = 0; l < n_layers_; ++l)
+    for (int l = 0; l < n_layers_; ++l) {
+        const int rl = ram_n(l);
+        if (rl <= 0) continue;
         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                  ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
+                 : (uint64_t) (rl + 1) * s_.layers[(size_t) l].blob_bytes;
+    }
     return n;
 }
 
@@ -476,7 +479,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     uint64_t best_cap = ~0ull;
-    for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
+    const int64_t plo = peer_lo_[(size_t) layer], phi = peer_lo_[(size_t) layer + 1];
+    for (int64_t s = plo; s < phi; ++s) {
         const int32_t oe = peer_owner_[(size_t) s];
         if (oe < 0) continue;
         const uint64_t st = stamp_[base + oe];
@@ -508,7 +512,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
-    const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
+    const int32_t local = (int32_t) (peer_local_lo_[(size_t) layer] + (slot - plo));
     if (compact) {
         ram_compact_spare_busy_[(size_t) layer] = 1;
         uint8_t* to = ram_[(size_t) layer] + (size_t) ram_compact_spare_off_[(size_t) layer];

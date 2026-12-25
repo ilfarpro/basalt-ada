@@ -878,7 +878,8 @@ int main() {
                                         ++checked_peer;
                                     }
                                 }
-                                CHECK(checked_peer == k3Layers * out_homes);
+                                for (int l = 0; l < k3Layers; ++l) CHECK(tp.peer_homes(l) > 0);
+                                CHECK(checked_peer == tp.peer_homes_total());
                             };
                             int compact_h = 0, spill_h = 0;
                             run_peer_case(kExperts, /*expect_compact=*/true, compact_h);

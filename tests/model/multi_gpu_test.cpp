@@ -307,7 +307,9 @@ int main() {
         CHECK(err.empty() && p.homes == 2 && p.end[1] == 7 && p.first[2] == 7 && p.end[2] == 10);
         CHECK_EQ(peer_part(p, 2, 0), "6 experts, layers 7-9");
         p = deal_peers(c, s, {0, 1450, 1450}, err);
-        CHECK(err.empty() && p.homes == 2 && p.end[1] == 3 && p.first[2] == 3);
+        CHECK(err.empty() && p.homes == 2 && p.end[1] == 5 && p.first[2] == 5);
+        CHECK_EQ(peer_part(p, 1, 0), "14 experts, layers 0-4");
+        CHECK_EQ(peer_part(p, 2, 0), "14 experts, layers 5-9");
         c.given = {0.5, 0.375, 0.125};   // the peers 3:1 of their 2900 bytes: the second keeps 725
         p = deal_peers(c, s, {0, 1450, 1450}, err);
         CHECK(err.empty() && p.homes == 2 && p.end[1] == 7 && p.first[2] == 7);

@@ -118,6 +118,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     t.free = c.free > before ? c.free - before : 0;
     const size_t at = p.cards.size();
     p.cards.push_back(c);
+    std::vector<int> peer_lh;
     if (peers != nullptr && peers->rooms.size() > 1) {   // ExpertTier::peer_spec: blocks of layers, one slot of each a unit
         PeerSpec s;
         s.deal = PeerDeal::Blocks;
@@ -127,6 +128,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
         s.main_holds_all = plan_tier(t).room >= t.n_expert;
         const PeerPlacement d = plan_peers(*peers->cards, peers->rooms, s, std::vector<uint64_t>(peers->rooms.size(), peers->keep), p);
         t.peer_slots = d.homes;
+        peer_lh = d.layer_homes;
     }
     TierFit f = plan_tier(t);
     if (p.why.empty() && f.main == 0 && f.base < t.top_k) p.why = refusal;
@@ -139,8 +141,15 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     const int64_t give = f.one_each ? (int64_t) ((grow + f.one_each - 1) / f.one_each) : 0;
     c.experts_full = std::max<int64_t>(std::max<int64_t>(f.start - give, f.main), 0) * n_layers;
     p.cards[at] = c;
-    const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
-    p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
+    if (!peer_lh.empty() && peer_lh.size() == (size_t) n_layers) {
+        for (int l = 0; l < n_layers; ++l) {
+            const int64_t held = std::min<int64_t>(f.start + peer_lh[(size_t) l], t.n_expert);
+            p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held);
+        }
+    } else {
+        const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
+        p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
+    }
     p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
 }
 
@@ -260,8 +269,9 @@ PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, 
         m.expert_bytes = i < d.bytes.size() ? d.bytes[i] : 0;
         if (s.deal == PeerDeal::Blocks && i < d.first.size())   // a block deal: its homes in every layer of its block
             for (int l = d.first[i]; l < d.end[i]; ++l) {
-                m.experts += d.homes;
-                m.expert_bytes += (uint64_t) d.homes * s.unit[(size_t) l];
+                const int hl = (!d.layer_homes.empty() && l < (int) d.layer_homes.size()) ? d.layer_homes[(size_t) l] : d.homes;
+                m.experts += hl;
+                m.expert_bytes += (uint64_t) hl * s.unit[(size_t) l];
             }
         m.experts_full = m.experts;
         p.cards.push_back(m);

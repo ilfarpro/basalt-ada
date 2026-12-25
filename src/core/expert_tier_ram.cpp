@@ -27,21 +27,24 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     spare_.assign((size_t) n_layers_, -1);
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
-    if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
-    if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
-        peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
-        if (peer_compact_) peer_cap_.assign((size_t) n_layers_ * homes_.peer, 0);
+    const int64_t peer_total = peer_homes_total();
+    if (homes_.main > 0 || peer_total > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
+    if (!peers_.empty()) {   // peer_owner_ keeps global slots [peer_lo_[l], peer_lo_[l + 1]); each card numbers its own from 0
+        peer_owner_.assign((size_t) peer_total, -1);
+        if (peer_compact_) peer_cap_.assign((size_t) peer_total, 0);
         else peer_cap_.clear();
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
-                const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
-                for (int s = 0; s < homes_.peer; ++s) {
+                const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), ram_n(l));
+                const int pl = peer_n(l);
+                const int64_t plo = peer_lo_[(size_t) l];
+                for (int s = 0; s < pl; ++s) {
                     const int64_t sz = (peer_compact_ && has_per_expert(l))
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
                     sizes.push_back(sz);
-                    if (peer_compact_) peer_cap_[(size_t) l * homes_.peer + s] = (uint64_t) sz;
+                    if (peer_compact_) peer_cap_[(size_t) (plo + s)] = (uint64_t) sz;
                 }
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
@@ -59,10 +62,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        const core::policy::Homes hl{homes_.main, peer_n(l), ram_n(l), file_n(l)};
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            switch (core::policy::place_of_rank(hl, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -92,8 +96,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     break;
                 }
                 case core::policy::Place::Peer: {
-                    const int32_t slot = (int32_t) ((int64_t) l * homes_.peer + n_peer);   // global
-                    const int32_t local = core::policy::local_slot(blocks_, homes_.peer, l, n_peer++);
+                    const int32_t slot = (int32_t) (peer_lo_[(size_t) l] + n_peer);   // global
+                    const int32_t local = (int32_t) (peer_local_lo_[(size_t) l] + n_peer++);
                     peer_for(l)->admit(l, e, local);
                     peer_owner_[(size_t) slot] = e;
                     device_home[idx] = local;   // the load sink finds the card from the layer
@@ -115,6 +119,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_spare_busy_.assign((size_t) n_layers_, 0);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
+            const int rl = ram_n(l);
+            if (rl <= 0) continue;
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
             // pack them contiguously at their exact sizes (plus one optional staging spare for peer swaps).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
@@ -131,13 +137,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                         off += sz;
                     }
                 }
-                if (ram_compact_spare_ && homes_.peer > 0) {
+                if (ram_compact_spare_ && peer_n(l) > 0) {
                     ram_compact_spare_off_[(size_t) l] = off;
                     off += s_.layers[(size_t) l].blob_bytes;
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spare_[(size_t) l] = rl;   // one more RAM place per layer takes the experts on the move
             }
         }
     }
@@ -147,18 +153,20 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
+        const int rl = ram_n(l);
+        if (rl <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (rl + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = core::pin_huge_pages_ok(ram_total);   // (see pin_reaches_cma)
     platform::ThpAdvice thp_sum;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const int rl = ram_n(l);
+        if (rl <= 0) continue;
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (rl + 1);
         platform::ThpAdvice layer_thp;
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, huge ? &layer_thp : nullptr)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
@@ -375,10 +383,17 @@ bool ExpertTier::land_ram(std::string& err) {
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
+        std::string lock_note;
+        for (int l = 0; l < n_layers_; ++l) {
+            if (ram_[(size_t) l] == nullptr) continue;
+            if ((size_t) l < ram_pins_.size() && ram_pins_[(size_t) l].registered_bytes == 0) {
+                ++unpinned;
+                if (lock_note.empty()) lock_note = ram_pins_[(size_t) l].lock_note;
+            }
+        }
         if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
-                              ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
+                              lock_note.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
         std::vector<int> cards{-1};   // the main card is the current one
@@ -394,12 +409,17 @@ bool ExpertTier::land_ram(std::string& err) {
     platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
-    for (int l = 0; l < n_layers_; ++l)
+    int64_t total_ram_experts = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const int rl = ram_n(l);
+        total_ram_experts += rl;
         loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                             ? ram_compact_span_[(size_t) l]
-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) rl;
+    }
+    const int avg_ram = n_layers_ > 0 ? (int) ((total_ram_experts + n_layers_ / 2) / n_layers_) : cover_;
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
-                 (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
+                 (double) loaded_bytes / 1073741824.0, avg_ram, n_expert_, s);
     return true;
 }
 

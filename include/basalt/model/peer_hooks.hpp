@@ -9,6 +9,7 @@
 
 #include "basalt/model/multi_gpu.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@ struct PeerSpec {
 struct PeerPlacement {
     std::vector<int> first, end;    ///< block deal: card i holds layers [first[i], end[i]) (the main card none)
     int homes = 0;                  ///< block deal: a peer's experts in every layer of its block
+    std::vector<int> layer_homes;   ///< block deal: per-layer peer homes, empty => uniform `homes`
     std::vector<int> owner;         ///< expert deal: each expert's card, -1 none
     std::vector<int64_t> held;      ///< expert deal: per card, the experts it holds
     std::vector<uint64_t> bytes;    ///< expert deal: per card, their bytes
@@ -96,7 +98,18 @@ public:
     void peer_drop_stages() { placed_.stage_first.clear(); }
     void peer_set_stages(std::vector<int> first) { placed_.stage_first = std::move(first); }
     /// Updates the uniform per-layer peer home count once per-expert compact sizing settles it.
-    void peer_set_homes(int homes) { placed_.homes = homes; }
+    void peer_set_homes(int homes) {
+        placed_.homes = homes;
+        placed_.layer_homes.clear();
+    }
+    /// Updates peer layer blocks and per-layer home counts once sizing settles them.
+    void peer_set_blocks(std::vector<int> first, std::vector<int> end, std::vector<int> layer_homes) {
+        placed_.first = std::move(first);
+        placed_.end = std::move(end);
+        placed_.layer_homes = std::move(layer_homes);
+        if (!placed_.layer_homes.empty())
+            placed_.homes = *std::min_element(placed_.layer_homes.begin(), placed_.layer_homes.end());
+    }
 
 protected:
     // ---- the hooks a model writes (docs/architecture/multi-gpu.md, "Peer")

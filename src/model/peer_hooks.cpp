@@ -45,6 +45,8 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
             error = peer_holds_nothing(c, card, s.main_holds_all ? "the main card holds every expert" : "no room for an expert");
             return p;
         }
+        p.layer_homes = core::policy::fill_peer_block_slots(b, s.unit, rooms, std::vector<uint64_t>(rooms.size(), s.reserve),
+                                                            s.block_most);
     } else if (s.deal == PeerDeal::Experts) {
         std::vector<uint64_t> net;
         for (uint64_t r : rooms) net.push_back(r > s.reserve ? r - s.reserve : 0);
@@ -91,8 +93,13 @@ std::string peer_part(const PeerPlacement& p, size_t card, int stage_layers) {
     std::string part;
     char b[96];
     if (card < p.first.size() && p.end[card] > p.first[card]) {
-        std::snprintf(b, sizeof b, "%lld experts, layers %d-%d", (long long) (p.end[card] - p.first[card]) * p.homes, p.first[card],
-                      p.end[card] - 1);
+        int64_t total = 0;
+        if (!p.layer_homes.empty() && p.end[card] <= (int) p.layer_homes.size()) {
+            for (int l = p.first[card]; l < p.end[card]; ++l) total += p.layer_homes[(size_t) l];
+        } else {
+            total = (int64_t) (p.end[card] - p.first[card]) * p.homes;
+        }
+        std::snprintf(b, sizeof b, "%lld experts, layers %d-%d", (long long) total, p.first[card], p.end[card] - 1);
         part = b;
     } else if (card < p.held.size() && p.held[card] > 0) {
         std::snprintf(b, sizeof b, "%lld experts (%s)", (long long) p.held[card], gib(p.bytes[card]).c_str());
