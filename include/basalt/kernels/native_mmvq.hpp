@@ -168,6 +168,15 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// Block-diagonal MXFP8 / BF16 MMVQ over `n_groups` groups and `ncols` tokens:
+/// group g (0..n_groups-1) holds `n_out` rows of `n_in` values at weights + g * n_out * row_bytes,
+/// multiplied by Q8_1 columns (t * n_groups + g) of `x_q8_1` and written to y[(t * n_groups + g) * n_out ..].
+/// Bitwise identical to one native_{mxfp8,bf16}_mmvq call per (token, group).
+void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                               int n_groups, int ncols, void* stream);
+void native_bf16_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int n_groups, int ncols, void* stream);
+
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

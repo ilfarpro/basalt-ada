@@ -17,11 +17,20 @@ namespace {
 
 constexpr int kRows = kAttnGroups * kAttnOutRank;
 
-const char* type_name(int type) { return type == 14 ? "q6_k" : type == 13 ? "q5_k" : "q8_0"; }
+const char* type_name(int type) {
+    return type == 14 ? "q6_k" : type == 13 ? "q5_k" : type == 8 ? "q8_0" : type == 46 ? "mxfp8" : "bf16";
+}
 
 void put_half(uint8_t* p, float v) {
     const __half h = __float2half(v);
     std::memcpy(p, &h, 2);
+}
+
+void put_bf16(uint8_t* p, float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    const uint16_t b = (uint16_t) (u >> 16);
+    std::memcpy(p, &b, 2);
 }
 
 uint64_t fnv(const std::vector<float>& v) {
@@ -33,8 +42,9 @@ uint64_t fnv(const std::vector<float>& v) {
 cudaStream_t g_stream;
 
 int run(int type, int T, bool bench, dstest::Verdict& v) {
-    const size_t bsz = type == 14 ? 210 : type == 13 ? 176 : 34;
-    const int elems = type == 8 ? 32 : 256, kBlocks = kAttnGroupIn / elems;
+    const size_t bsz = type == 14 ? 210 : type == 13 ? 176 : type == 8 ? 34 : type == 46 ? 132 : 64;
+    const int elems = type == 46 ? 128 : (type == 8 || type == 30) ? 32 : 256;
+    const int kBlocks = kAttnGroupIn / elems;
     std::vector<uint8_t> w((size_t) kRows * kBlocks * bsz);
     std::mt19937 g(1234 + type);
     for (auto& b : w) b = (uint8_t) g();
@@ -42,7 +52,14 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
         uint8_t* b = &w[i * bsz];
         if (type == 14) put_half(b + 208, 0.003f + 0.001f * (float) (g() % 7));
         else if (type == 13) { put_half(b, 0.004f); put_half(b + 2, 0.002f); }
-        else put_half(b, 0.0002f + 0.0001f * (float) (g() % 7));
+        else if (type == 8) put_half(b, 0.0002f + 0.0001f * (float) (g() % 7));
+        else if (type == 46) {
+            for (int s = 0; s < 4; ++s) b[s] = (uint8_t) (118 + (g() % 11));
+            for (int j = 4; j < 132; ++j)
+                if ((b[j] & 0x7Fu) == 0x7Fu) b[j] &= 0xFEu;
+        } else {
+            for (int j = 0; j < 32; ++j) put_bf16(b + 2 * j, (float) ((int) (g() % 2001) - 1000) * 1e-4f);
+        }
     }
     const std::vector<float> attn = dstest::randn((size_t) T * kAttnHeads * kAttnHeadDim, 77 + T);
     Dev<uint8_t> dw(w.size());
@@ -52,7 +69,7 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
     Dev<uint8_t> xq(xq_bytes);
     Dev<float> oa_new((size_t) T * kAttnGroups * kAttnOutRank), oa_ref((size_t) T * kAttnGroups * kAttnOutRank);
     K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
-    if (!wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, nullptr)) { std::printf("FAIL: type unsupported\n"); return 1; }
+    if (!wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, g_stream)) { std::printf("FAIL: type unsupported\n"); return 1; }
     const size_t col_q8 = K::native_q8_1_bytes(kAttnGroupIn, 1);
     const size_t group_w = K::native_mmvq_weight_bytes(type, kAttnGroupIn, kAttnOutRank);
     for (int t = 0; t < T; ++t)
@@ -62,10 +79,25 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
     dstest::check(cudaStreamSynchronize(g_stream), "sync");
     const auto got = oa_new.down(), ref = oa_ref.down();
     const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
-    std::printf("type %d T=%d: bitwise vs native mmvq %s, hash %016llx\n", type, T, same ? "yes" : "NO", (unsigned long long) fnv(got));
+    std::printf("type %d (%s) T=%d: bitwise vs native mmvq %s, hash %016llx\n", type, type_name(type), T,
+                same ? "yes" : "NO", (unsigned long long) fnv(got));
     v.expect(same, "grouped wo_a equals native mmvq bitwise");
+    // Width-invariance: compare token 0 of T > 1 against a dedicated T=1 call sharing token 0's activations.
+    if (T > 1) {
+        std::vector<float> attn0(attn.begin(), attn.begin() + (ptrdiff_t) (kAttnHeads * kAttnHeadDim));
+        Dev<float> da0(attn0);
+        Dev<uint8_t> xq0(attn_out_scratch_bytes(1));
+        Dev<float> oa0(kAttnGroups * kAttnOutRank);
+        K::native_quantize_q8_1(da0.p, xq0.p, kAttnHeads * kAttnHeadDim, 1, g_stream);
+        if (!wo_a_grouped(type, dw.p, xq0.p, oa0.p, 1, g_stream)) { std::printf("FAIL: type unsupported\n"); return 1; }
+        dstest::check(cudaStreamSynchronize(g_stream), "sync0");
+        const auto got0 = oa0.down();
+        const bool winv = std::memcmp(got.data(), got0.data(), got0.size() * 4) == 0;
+        std::printf("  width-invariance tok0 vs T=1: %s\n", winv ? "bitwise" : "DIFFER");
+        v.expect(winv, "grouped wo_a token 0 is width-invariant");
+    }
     // CPU reference on a row subset, unquantised activations
-    double se = 0, sr = 0;
+    double se = 0, sr = 0, max_abs = 0, max_rel = 0;
     std::vector<float> wrow(256);
     for (int t = 0; t < T; ++t)
         for (int gi = 0; gi < kAttnGroups; ++gi)
@@ -75,35 +107,40 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
                     const uint8_t* b = &w[((size_t) (gi * kAttnOutRank + r) * kBlocks + kb) * bsz];
                     if (type == 14) basalt::dequantize_q6_K(b, wrow.data());
                     else if (type == 13) basalt::dequantize_q5_K(b, wrow.data());
-                    else basalt::dequantize_q8_0(b, wrow.data());
+                    else if (type == 8) basalt::dequantize_q8_0(b, wrow.data());
+                    else if (type == 46) basalt::dequantize_mxfp8(b, wrow.data());
+                    else basalt::dequantize_bf16(b, wrow.data(), elems);
                     for (int e = 0; e < elems; ++e) acc += (double) wrow[e] * attn[(size_t) (t * kAttnGroups + gi) * kAttnGroupIn + kb * elems + e];
                 }
                 const double o = got[(size_t) t * kAttnGroups * kAttnOutRank + (size_t) gi * kAttnOutRank + r];
-                se += (o - acc) * (o - acc);
+                const double diff = std::fabs(o - acc);
+                if (diff > max_abs) max_abs = diff;
+                const double denom = std::fabs(acc) > 1e-6 ? std::fabs(acc) : 1.0;
+                if (diff / denom > max_rel) max_rel = diff / denom;
+                se += diff * diff;
                 sr += acc * acc;
             }
     const double rel = std::sqrt(se / sr);
-    std::printf("  CPU reference rel RMS %.4f (q8_1 activation)\n", rel);
+    std::printf("  CPU reference rel RMS %.4f, max_abs %.3e, max_rel %.3e (q8_1 activation)\n", rel, max_abs, max_rel);
     v.expect(rel < 0.03, "CPU reference");
-    if (bench && T > 1) {
-        const double us_t = dstest::bench_stream_us([&](void* s) { wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, s); });
+    if (bench) {
+        const double bytes = (double) w.size();
+        const double us_new = dstest::bench_stream_us([&](void* s) { wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, s); });
         char name[64];
         std::snprintf(name, sizeof name, "wo_a grouped %s T=%d", type_name(type), T);
-        dstest::bench_line(name, us_t, (double) w.size());
-    }
-    if (bench && T == 1) {
-        const double us_new = dstest::bench_stream_us([&](void* s) { wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, s); });
-        const double us_old = dstest::bench_stream_us([&](void* s) {
-            for (int gi = 0; gi < kAttnGroups; ++gi)
-                K::native_mmvq(type, (const char*) dw.p + (size_t) gi * group_w, (const char*) xq.p + (size_t) gi * col_q8,
-                               oa_ref.p + (size_t) gi * kAttnOutRank, kAttnGroupIn, kAttnOutRank, 1, s);
-        });
-        const double bytes = (double) w.size();
-        char name[64];
-        std::snprintf(name, sizeof name, "wo_a grouped %s T=1", type_name(type));
         dstest::bench_line(name, us_new, bytes);
-        std::snprintf(name, sizeof name, "wo_a 8x native %s T=1", type_name(type));
-        dstest::bench_line(name, us_old, bytes);
+        if (T == 1 || T == 3 || T == 8) {
+            const double us_old = dstest::bench_stream_us([&](void* s) {
+                for (int t = 0; t < T; ++t)
+                    for (int gi = 0; gi < kAttnGroups; ++gi)
+                        K::native_mmvq(type, (const char*) dw.p + (size_t) gi * group_w,
+                                       (const char*) xq.p + (size_t) (t * kAttnGroups + gi) * col_q8,
+                                       oa_ref.p + (size_t) t * kAttnGroups * kAttnOutRank + (size_t) gi * kAttnOutRank,
+                                       kAttnGroupIn, kAttnOutRank, 1, s);
+            });
+            std::snprintf(name, sizeof name, "wo_a %dx native %s T=%d", 8 * T, type_name(type), T);
+            dstest::bench_line(name, us_old, bytes);
+        }
     }
     return 0;
 }
@@ -113,7 +150,7 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
 int main() {
     dstest::check(cudaStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
-    for (int type : {14, 13, 8})
+    for (int type : {14, 13, 8, 46, 30})
         for (int T : {1, 2, 3, 4, 8}) run(type, T, true, v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;

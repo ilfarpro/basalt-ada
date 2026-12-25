@@ -29,19 +29,21 @@ __host__ __device__ constexpr int64_t row_bytes(int n_in) {
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
-/// Rows [16 blockIdx.x, + 16) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
+/// Rows [16 bx, + 16) times columns [8 CT bz, + 8 CT) of the Q8_1 activations X (column c's blocks at
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
-template <int TY, int CT>
-__global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
-                                                           float* __restrict__ Y, int n_in, int n_out, int ncols) {
-    __shared__ float s_part[8 * CT * kRowsPerBlock * 9];
+/// When GROUPED is true, `grp` selects one of `n_groups` block-diagonal weight matrices and column c maps to (c * n_groups + grp).
+template <int TY, int CT, bool GROUPED>
+__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                              float* __restrict__ Y, int n_in, int n_out, int n_groups, int ncols,
+                                              int bx, int grp, int bz, float* s_part) {
     pdl_launch_dependents();
     pdl_wait();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int nb = n_in / 32, row0 = blockIdx.x * kRowsPerBlock, col0 = blockIdx.y * 8 * CT;
+    const int nb = n_in / 32, row0 = bx * kRowsPerBlock, col0 = bz * 8 * CT;
     const int64_t rb = row_bytes<TY>(n_in);
-    const uint8_t* wra = W + (int64_t) (row0 + g) * rb;
+    const uint8_t* Wg = GROUPED ? W + (int64_t) grp * n_out * rb : W;
+    const uint8_t* wra = Wg + (int64_t) (row0 + g) * rb;
     const uint8_t* wrb = wra + 8 * rb;
     // the thread's activation columns: B fragment column 8 ct + g, C fragment columns 8 ct + 2 t and the next
     const uint32_t* xg[CT];
@@ -50,9 +52,12 @@ __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __rest
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
         const int cg = col0 + 8 * ct + g, c0 = col0 + 8 * ct + 2 * t;
-        xg[ct] = cg < ncols ? X + (int64_t) cg * nb * 9 : nullptr;
-        x0[ct] = c0 < ncols ? X + (int64_t) c0 * nb * 9 : nullptr;
-        x1[ct] = c0 + 1 < ncols ? X + (int64_t) (c0 + 1) * nb * 9 : nullptr;
+        const int64_t cg_col = GROUPED ? (int64_t) cg * n_groups + grp : (int64_t) cg;
+        const int64_t c0_col = GROUPED ? (int64_t) c0 * n_groups + grp : (int64_t) c0;
+        const int64_t c1_col = GROUPED ? (int64_t) (c0 + 1) * n_groups + grp : (int64_t) (c0 + 1);
+        xg[ct] = cg < ncols ? X + cg_col * nb * 9 : nullptr;
+        x0[ct] = c0 < ncols ? X + c0_col * nb * 9 : nullptr;
+        x1[ct] = c0 + 1 < ncols ? X + c1_col * nb * 9 : nullptr;
     }
     float acc[CT][4][4] = {};
     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -120,12 +125,31 @@ __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __rest
         const float* p = s_part + (col * kRowsPerBlock + row) * 9;
         const float r0 = __fadd_rn(__fadd_rn(p[0], p[4]), __fadd_rn(p[2], p[6]));
         const float r1 = __fadd_rn(__fadd_rn(p[1], p[5]), __fadd_rn(p[3], p[7]));
-        Y[(int64_t) (col0 + col) * n_out + row0 + row] = __fadd_rn(r0, r1);
+        const int64_t out_col = GROUPED ? (int64_t) (col0 + col) * n_groups + grp : (int64_t) (col0 + col);
+        Y[out_col * n_out + row0 + row] = __fadd_rn(r0, r1);
     }
 #else
-    (void) W; (void) X; (void) Y; (void) n_in; (void) n_out; (void) ncols; (void) s_part;
+    (void) W; (void) X; (void) Y; (void) n_in; (void) n_out; (void) n_groups; (void) ncols;
+    (void) bx; (void) grp; (void) bz; (void) s_part;
     __trap();
 #endif
+}
+
+template <int TY, int CT>
+__global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                           float* __restrict__ Y, int n_in, int n_out, int ncols) {
+    __shared__ float s_part[8 * CT * kRowsPerBlock * 9];
+    mx_mmvq_stage<TY, CT, false>(W, X, Y, n_in, n_out, 1, ncols, (int) blockIdx.x, 0, (int) blockIdx.y, s_part);
+}
+
+template <int TY, int CT>
+__global__ void __launch_bounds__(kThreads) mx_mmvq_grouped_kernel(const uint8_t* __restrict__ W,
+                                                                   const uint32_t* __restrict__ X,
+                                                                   float* __restrict__ Y, int n_in, int n_out,
+                                                                   int n_groups, int ncols) {
+    __shared__ float s_part[8 * CT * kRowsPerBlock * 9];
+    mx_mmvq_stage<TY, CT, true>(W, X, Y, n_in, n_out, n_groups, ncols, (int) blockIdx.x, (int) blockIdx.y,
+                                (int) blockIdx.z, s_part);
 }
 
 template <int TY>
@@ -150,6 +174,35 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 / BF16 MMVQ launch: ") + cudaGetErrorString(e));
 }
 
+template <int TY>
+void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups, int ncols,
+                    void* stream) {
+    if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
+        throw std::invalid_argument(TY == 46 ? "native grouped MXFP8 MMVQ requires n_in a positive multiple of 128"
+                                             : "native grouped BF16 MMVQ requires n_in a positive multiple of 32");
+    if (n_out <= 0 || n_out % kRowsPerBlock != 0)
+        throw std::invalid_argument("native grouped MXFP8 / BF16 MMVQ requires n_out a multiple of 16");
+    if (n_groups <= 0) throw std::invalid_argument("native grouped MMVQ requires n_groups > 0");
+    if (ncols <= 0) throw std::invalid_argument("native grouped MMVQ requires ncols > 0");
+    if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
+        throw std::invalid_argument("native grouped MXFP8 / BF16 MMVQ: null or misaligned pointer");
+    const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
+    const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
+                    (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+    const dim3 threads(kThreads);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const uint32_t*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    else if (ct == 2)
+        launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("native grouped MXFP8 / BF16 MMVQ launch: ") + cudaGetErrorString(e));
+}
+
 }  // namespace
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -158,6 +211,16 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     launch<30>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                               int n_groups, int ncols, void* stream) {
+    launch_grouped<46>(weights, x_q8_1, y, n_in, n_out, n_groups, ncols, stream);
+}
+
+void native_bf16_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int n_groups, int ncols, void* stream) {
+    launch_grouped<30>(weights, x_q8_1, y, n_in, n_out, n_groups, ncols, stream);
 }
 
 }  // namespace basalt::kernels
