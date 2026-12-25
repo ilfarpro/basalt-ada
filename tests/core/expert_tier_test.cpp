@@ -909,8 +909,9 @@ int main() {
                                     ly.expert_bytes.resize(kExperts);
                                     uint64_t rel = 0;
                                     for (int e = 0; e < kExperts; ++e) {
-                                        const int ty = (e < 3 || e >= 45) ? kQ8_0 : (e < 13 ? kQ6K : kQ4K);
-                                        const uint64_t sz = (e < 3 || e >= 45) ? L_xl.bytes : (e < 13 ? L_md.bytes : L_sm.bytes);
+                                        // Place SM at e=0..3 (seeded on GPU 0's 4 copy slots) so cold XL victims live at e=4..6 on peer.
+                                        const int ty = (e >= 4 && e < 7) || e >= 45 ? kQ8_0 : (e >= 7 && e < 17 ? kQ6K : kQ4K);
+                                        const uint64_t sz = (e >= 4 && e < 7) || e >= 45 ? L_xl.bytes : (e >= 7 && e < 17 ? L_md.bytes : L_sm.bytes);
                                         ly.expert_gu_type[(size_t) e] = ty;
                                         ly.expert_up_type[(size_t) e] = ty;
                                         ly.expert_d_type[(size_t) e] = ty;
@@ -1079,7 +1080,7 @@ int main() {
                                             }
                                     CHECK(tsw.offloaded() > off_mid);
                                     CHECK(moved2 > 0 && moved2_small > 0);
-                                    CHECK(moved1_max + moved2_max > 0);
+                                    CHECK(moved1_max > 0 && moved2_max > 0);
                                     check_all_bytes();
                                     std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d max=%d/%d small=%d/%d, offloaded=%lld)\n",
                                                 moved1, moved2, moved1_max, moved2_max, moved1_small, moved2_small,
