@@ -712,12 +712,12 @@ int pair_v8_grouped_check(cudaStream_t s) {
                 kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL");
 
     // Band-pair cp.async (>= 512 blocks) and small-grid rows fallback (< 512 blocks on BOTH gu & down):
-    // covers all 21 PAIR1 rates (static + dynamic, KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=4/5/8.
+    // covers all 21 PAIR1 rates (KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=3/4/5/8.
     bool exact_bp = true;
-    const int cases[4][3] = {{H, FF, 24}, {1024, 384, 24}, {H, FF, 4}, {1024, 384, 4}};
+    const int cases[5][3] = {{H, FF, 24}, {1024, 384, 24}, {H, FF, 4}, {1024, 384, 4}, {5120, 2304, 24}};
     constexpr int kNR = (cpu::kStqPairMaxN - cpu::kStqPairMinN) / 2 + 1;
     constexpr int kSmGu[4] = {24, 40, 48, 64}, kSmDn[4] = {64, 48, 40, 24}, kSmCnt[4] = {3, 6, 8, 9};
-    for (int ci = 0; ci < 4; ++ci) {
+    for (int ci = 0; ci < 5; ++ci) {
         const int gH = cases[ci][0], gFF = cases[ci][1], kBGN = cases[ci][2];
         std::vector<k::NativeExpertLayout> blays(kBGN);
         std::vector<uint8_t*> bblobs(kBGN, nullptr);
@@ -794,12 +794,35 @@ int pair_v8_grouped_check(cudaStream_t s) {
         h2d(bd_gui, bgui.data(), (size_t) kBGN * 4); h2d(bd_di, bdi.data(), (size_t) kBGN * 4);
         k::exl3_expert_grouped_v8(gH, gFF, bd_ptr, bd_st, bd_ng, bd_dst, bd_tok, bd_vo, bd_do, bd_gui, bgub.data(),
                                   (int) bgub.size(), bd_di, bdb.data(), (int) bdb.size(), bne, bd_x, bd_scr, bd_v8, s, kLim);
+        std::vector<k::Exl3ExpertDesc> bdescs(kBGN);
+        for (int g = 0; g < kBGN; ++g) bdescs[g] = k::exl3_expert_desc_pair1(bgu_t[g], bd_t[g], gH, gFF);
+        std::vector<int32_t> beids(bne, 0);
+        for (int g = 0; g < kBGN; ++g)
+            for (int e = bstart[g]; e < bstart[g + 1]; ++e) beids[bdst[e]] = g;
+        k::Exl3ExpertDesc* bd_descs = nullptr;
+        int32_t* bd_eids = nullptr;
+        float* bd_dev = nullptr;
+        CK(cudaMalloc(&bd_descs, (size_t) kBGN * sizeof(k::Exl3ExpertDesc)));
+        CK(cudaMalloc(&bd_eids, (size_t) bne * 4));
+        CK(cudaMalloc(&bd_dev, (size_t) bne * gH * 4));
+        h2d(bd_descs, bdescs.data(), (size_t) kBGN * sizeof(k::Exl3ExpertDesc));
+        h2d(bd_eids, beids.data(), (size_t) bne * 4);
+        CK(cudaMemset(bd_dev, 0, (size_t) bne * gH * 4));
+        {
+            k::PdlScope pdl(true);
+            k::exl3_expert_grouped_v8_dev(gH, gFF, bd_descs, bd_eids, bd_ptr, bd_st, bd_ng, bd_dst, bd_tok, kBGN, bne,
+                                          bd_x, bd_scr, bd_dev, s, 0, kLim);
+        }
+        std::vector<float> hbd((size_t) bne * gH);
         CK(cudaMemcpyAsync(hbr.data(), bd_ref, hbr.size() * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(hbv.data(), bd_v8, hbv.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(hbd.data(), bd_dev, hbd.size() * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
-        const bool ok_b = std::memcmp(hbr.data(), hbv.data(), hbr.size() * 4) == 0;
+        const bool ok_b = std::memcmp(hbr.data(), hbv.data(), hbr.size() * 4) == 0 &&
+                          std::memcmp(hbr.data(), hbd.data(), hbr.size() * 4) == 0;
+        cudaFree(bd_descs); cudaFree(bd_eids); cudaFree(bd_dev);
         exact_bp = exact_bp && ok_b;
-        std::printf("PAIR1 v8 %s (%dx%d, %d grp, gu %d / dn %d blks, %zu/%zu bkt) vs separate: %s\n",
+        std::printf("PAIR1 v8+dev %s (%dx%d, %d grp, gu %d / dn %d blks, %zu/%zu bkt) vs separate: %s\n",
                     kBGN == 4 ? "rows fallback" : "band-pair cp.async", gH, gFF, kBGN,
                     2 * (gFF / 32) * kBGN, (gH / 32) * kBGN, bgub.size(), bdb.size(), ok_b ? "BIT-EXACT ok" : "DIFFER FAIL");
         for (auto* p : bblobs) cudaFree(p);
@@ -961,6 +984,88 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
     cudaFree(d_tabs); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok); cudaFree(d_eids);
 }
 
+// Mixed-rate DeepSeek STQ-2.250bpw benchmark (5120x2304, GU {30..40}, DN {32..42}).
+void gpu_bench_pair_v8_ds41(int groups, int per, cudaStream_t s) {
+    constexpr int kH = 5120, kFF = 2304;
+    constexpr int kGuN[6] = {30, 32, 34, 36, 38, 40};
+    constexpr int kDnN[6] = {32, 34, 36, 38, 40, 42};
+    const int ne = groups * per;
+    std::vector<k::NativeExpertLayout> lays((size_t) groups);
+    std::vector<int> gu_t((size_t) groups), d_t((size_t) groups);
+    std::vector<uint32_t> h_vo((size_t) groups), h_do((size_t) groups);
+    std::vector<size_t> offs((size_t) groups + 1, 0);
+    for (int g = 0; g < groups; ++g) {
+        gu_t[(size_t) g] = pair_type(kGuN[g % 6]);
+        d_t[(size_t) g] = pair_type(kDnN[g % 6]);
+        lays[(size_t) g] = k::exl3_expert_layout(gu_t[(size_t) g], d_t[(size_t) g], kH, kFF);
+        h_vo[(size_t) g] = (uint32_t) (lays[(size_t) g].bytes - cpu::exl3_vec_bytes(kH, kFF));
+        h_do[(size_t) g] = (uint32_t) lays[(size_t) g].down_off;
+        offs[(size_t) g + 1] = offs[(size_t) g] + lays[(size_t) g].bytes;
+    }
+    const size_t set_bytes = offs[(size_t) groups];
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const int rot = (int) std::max<size_t>(1, std::min<size_t>(12, free_b / 2 / set_bytes));
+    uint8_t* d_blobs = nullptr; float *d_x = nullptr, *d_out = nullptr; void* d_scr = nullptr;
+    unsigned long long* d_tabs = nullptr;
+    int32_t *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr, *d_gui = nullptr, *d_di = nullptr;
+    uint32_t *d_vo = nullptr, *d_do = nullptr;
+    CK(cudaMalloc(&d_blobs, set_bytes * (size_t) rot));
+    CK(cudaMemset(d_blobs, 0x55, set_bytes * (size_t) rot));
+    CK(cudaMalloc(&d_x, (size_t) per * kH * 4)); CK(cudaMemset(d_x, 0, (size_t) per * kH * 4));
+    CK(cudaMalloc(&d_scr, k::exl3_expert_scratch_bytes(ne, kH, kFF)));
+    CK(cudaMalloc(&d_out, (size_t) ne * kH * 4));
+    CK(cudaMalloc(&d_tabs, (size_t) rot * (size_t) groups * 8));
+    CK(cudaMalloc(&d_start, (size_t) (groups + 1) * 4)); CK(cudaMalloc(&d_ng, 4));
+    CK(cudaMalloc(&d_dst, (size_t) ne * 4)); CK(cudaMalloc(&d_tok, (size_t) ne * 4));
+    CK(cudaMalloc(&d_vo, (size_t) groups * 4)); CK(cudaMalloc(&d_do, (size_t) groups * 4));
+    CK(cudaMalloc(&d_gui, (size_t) groups * 4)); CK(cudaMalloc(&d_di, (size_t) groups * 4));
+    std::vector<unsigned long long> h_tabs((size_t) rot * (size_t) groups);
+    for (int r = 0; r < rot; ++r)
+        for (int g = 0; g < groups; ++g)
+            h_tabs[(size_t) r * (size_t) groups + (size_t) g] = (unsigned long long) (d_blobs + set_bytes * (size_t) r + offs[(size_t) g]);
+    std::vector<int32_t> h_start((size_t) groups + 1), h_dst((size_t) ne), h_tok((size_t) ne), h_gui((size_t) groups), h_di((size_t) groups);
+    std::vector<k::Exl3RateBucket> gu_b, d_b;
+    std::vector<bool> gd(groups, false), dd(groups, false);
+    for (int g0 = 0, gp = 0, dp = 0; g0 < groups; ++g0) {
+        if (!gd[g0]) { int off = gp; for (int g = g0; g < groups; ++g) if (!gd[g] && gu_t[g] == gu_t[g0]) { gd[g] = true; h_gui[gp++] = g; } gu_b.push_back({gu_t[g0], off, gp - off, lays[g0].up_off}); }
+        if (!dd[g0]) { int off = dp; for (int g = g0; g < groups; ++g) if (!dd[g] && d_t[g] == d_t[g0]) { dd[g] = true; h_di[dp++] = g; } d_b.push_back({d_t[g0], off, dp - off, 0}); }
+    }
+    for (int g = 0; g < groups; ++g) {
+        h_start[g] = g * per;
+        for (int j = 0; j < per; ++j) { h_dst[g * per + j] = g * per + j; h_tok[g * per + j] = j; }
+    }
+    h_start[groups] = ne;
+    const int32_t h_ng = groups;
+    CK(cudaMemcpy(d_tabs, h_tabs.data(), h_tabs.size() * 8, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_start, h_start.data(), h_start.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ng, &h_ng, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_dst, h_dst.data(), h_dst.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tok, h_tok.data(), h_tok.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_vo, h_vo.data(), h_vo.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_do, h_do.data(), h_do.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_gui, h_gui.data(), h_gui.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_di, h_di.data(), h_di.size() * 4, cudaMemcpyHostToDevice));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    auto run = [&](int i) {
+        k::exl3_expert_grouped_v8(kH, kFF, d_tabs + (size_t) (i % rot) * (size_t) groups, d_start, d_ng, d_dst, d_tok,
+                                  d_vo, d_do, d_gui, gu_b.data(), (int) gu_b.size(), d_di, d_b.data(), (int) d_b.size(),
+                                  ne, d_x, d_scr, d_out, s, 10.f);
+    };
+    for (int i = 0; i < 16; ++i) run(i);
+    CK(cudaEventRecord(e0, s));
+    for (int i = 0; i < 100; ++i) run(i);
+    CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1));
+    float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+    const double cold = 1e3 * ms / 100.0, mb = (double) set_bytes / 1e6;
+    std::printf("bench PAIR1 v8 ds41 (5120x2304, STQ-2.250): %2d experts x %d token%s: cold over %.0f MB %.1f us (%.0f GB/s) of %.1f MB weights\n",
+                groups, per, per > 1 ? "s" : "", mb * rot, cold, mb / cold * 1e3, mb);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_scr); cudaFree(d_out); cudaFree(d_tabs);
+    cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+    cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gui); cudaFree(d_di);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -976,6 +1081,8 @@ int main(int argc, char** argv) {
             for (const auto& [groups, per] : {std::pair<int, int>{1, 1}, {10, 1}, {10, 4}, {40, 2}}) gpu_bench_pair(n, groups, per, s);
         for (const auto& [groups, per] : {std::pair<int, int>{8, 1}, {8, 4}, {32, 2}})
             gpu_bench_pair_v8_dev(2048, 512, groups, per, s);
+        for (const auto& [groups, per] : {std::pair<int, int>{15, 1}, {32, 2}, {32, 6}})
+            gpu_bench_pair_v8_ds41(groups, per, s);
         return 0;
     }
     int failures = reference_checks();

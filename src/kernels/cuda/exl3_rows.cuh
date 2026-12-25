@@ -389,7 +389,7 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_kernel(PairV8Args a) {
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 3 ? 8 : (NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4))) exl3_pair_rows_v8_kernel(PairV8Args a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
@@ -448,7 +448,7 @@ struct PairV8DevArgs {
 };
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 3 ? 8 : (NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4))) exl3_pair_rows_v8_dev_kernel(
     PairV8DevArgs a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
