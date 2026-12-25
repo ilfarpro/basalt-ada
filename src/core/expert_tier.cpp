@@ -157,6 +157,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     peer_rows_ = h_rows;
     main_homes_ = main_homes;
     peer_compact_ = false;
+    ram_compact_spare_ = false;
     peer_init_room_.clear();
     if (!peer_open(s_.gpus, err)) return false;
     for (const auto& p : peers_) peer_init_room_.push_back(p->room());
@@ -416,6 +417,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             peer_compact_ = true;
             homes_.peer = cur_peer;
             homes_.ram = cur_ram;
+            ram_compact_spare_ =
+                cur_ram > 0 &&
+                core::ram_tier_room(avail, tier_reserve, true) >= new_cold + one_each_ram &&
+                (s_.resident_budget == 0 || s_.resident_budget >= new_cold + one_each_ram);
+            if (ram_compact_spare_) reads.planned_ram_bytes += one_each_ram;
         } else {
             peer_compact_ = false;
             homes_.peer = std::min(homes_.peer, uniform_peer_slots);
@@ -762,6 +768,21 @@ uint64_t ExpertTier::blob_rel_off_at(int layer, int e) const {
 
 uint64_t ExpertTier::blob_off_at(int layer, int e) const {
     return s_.range.offset + s_.layers[(size_t) layer].offset + blob_rel_off_at(layer, e);
+}
+
+uint64_t ExpertTier::peer_slot_cap(int layer, int64_t global_slot) const {
+    if ((size_t) global_slot < peer_cap_.size()) return peer_cap_[(size_t) global_slot];
+    return s_.layers[(size_t) layer].blob_bytes;
+}
+
+bool ExpertTier::can_move_to_peer(int layer) const {
+    if (homes_.peer == 0) return false;
+    if (!ram_compact_.empty() && ram_compact_[(size_t) layer]) {
+        return (size_t) layer < ram_compact_spare_off_.size() &&
+               ram_compact_spare_off_[(size_t) layer] != std::numeric_limits<uint64_t>::max() &&
+               !ram_compact_spare_busy_[(size_t) layer];
+    }
+    return spare_[(size_t) layer] >= 0;
 }
 
 uint8_t* ExpertTier::ram_ptr(int layer, int e) const {

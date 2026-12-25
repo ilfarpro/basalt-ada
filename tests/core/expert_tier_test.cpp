@@ -886,6 +886,153 @@ int main() {
                             CHECK(compact_h > spill_h);
                             std::printf("expert_tier_test: v8 peer compact ok (compact=%d > spill_uniform=%d homes/layer)\n",
                                         compact_h, spill_h);
+                            // Capacity-safe peer swaps in compact v8 RAM mode (homes_.file == 0):
+                            // shift demand to hot RAM experts across all 3 size classes and verify swaps migrate
+                            // them onto the peer GPU while every expert (GPU, peer, RAM) stays bit-exact.
+                            {
+                                core::ExpertTierSpec sw = s3;
+                                sw.name = "test-v8-peer-compact-swap";
+                                sw.diag_tier_ram = kExperts;
+                                sw.diag_tier_vram = 4;
+                                sw.fetch_scratch = 4;
+                                sw.victim_half_life = 4096;
+                                sw.admit_margin = 2;
+                                sw.layer_weights.clear();
+                                sw.lend_segment = 0;
+                                sw.peer_reserve_mib = tight_reserve;
+                                sw.gpus.mode = program::GpuMode::Peer;
+                                sw.gpus.cards.resize(2);
+                                sw.gpus.cards[0].device = 0;
+                                sw.gpus.cards[1].device = 1;
+                                core::ExpertTier tsw(sw);
+                                core::LoadPlan plsw;
+                                core::ExpertTier::Reserve rsw;
+                                std::string swerr;
+                                bool oksw = tsw.open(rsw, h_rows, plsw, swerr);
+                                if (oksw) {
+                                    core::Loader ld;
+                                    oksw = ld.run(plsw, swerr) && tsw.attach(swerr);
+                                }
+                                if (!oksw) std::fprintf(stderr, "%s: %s\n", sw.name.c_str(), swerr.c_str());
+                                CHECK(oksw);
+                                if (oksw) {
+                                    CHECK(tsw.peer_compact() && tsw.spill().experts == 0 && tsw.peer_homes() > 0);
+                                    auto check_all_bytes = [&]() {
+                                        std::vector<uint8_t> buf(L_xl.bytes);
+                                        for (int l = 0; l < k3Layers; ++l) {
+                                            const auto& ly = v3_layers[(size_t) l];
+                                            for (int e = 0; e < kExperts; ++e) {
+                                                const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                                const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                                const core::ExpertTier::Source s = tsw.locate(l, e);
+                                                if (s.dev) {
+                                                    CHECK(cudaMemcpy(buf.data(), s.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                                } else if (s.peer) {
+                                                    cudaSetDevice(1);
+                                                    CHECK(cudaMemcpy(buf.data(), s.peer, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                                    cudaSetDevice(0);
+                                                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                                } else {
+                                                    CHECK(s.pinned != nullptr);
+                                                    if (s.pinned) CHECK(std::memcmp(s.pinned, want, sz) == 0);
+                                                }
+                                            }
+                                        }
+                                    };
+                                    auto pick_hot_ram = [&](int l, const std::vector<int>& exclude, std::vector<int>& out) {
+                                        out.clear();
+                                        std::vector<uint64_t> sizes;
+                                        for (int e = 0; e < kExperts; ++e) {
+                                            const uint64_t b = v3_layers[(size_t) l].expert_bytes[(size_t) e];
+                                            if (std::find(sizes.begin(), sizes.end(), b) == sizes.end()) sizes.push_back(b);
+                                        }
+                                        std::sort(sizes.begin(), sizes.end());
+                                        for (uint64_t sz : sizes) {
+                                            for (int e = 0; e < kExperts; ++e) {
+                                                if (v3_layers[(size_t) l].expert_bytes[(size_t) e] != sz) continue;
+                                                if (std::find(exclude.begin(), exclude.end(), e) != exclude.end()) continue;
+                                                const core::ExpertTier::Source s = tsw.locate(l, e);
+                                                if (!s.dev && !s.peer && s.pinned) {
+                                                    out.push_back(e);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    auto warm_main = [&](int tokens) {
+                                        for (int t = 0; t < tokens; ++t) {
+                                            tsw.begin_token(4);
+                                            for (int l = 0; l < k3Layers; ++l) {
+                                                int32_t ids[4] = {};
+                                                int n = 0;
+                                                for (int e = 0; e < kExperts && n < 4; ++e)
+                                                    if (tsw.locate(l, e).dev) ids[n++] = e;
+                                                if (n == 0) continue;
+                                                core::ExpertTier::Lookup lk;
+                                                CHECK(tsw.lookup(l, ids, n, lk, swerr));
+                                            }
+                                        }
+                                    };
+                                    auto run_phase = [&](const std::vector<std::vector<int>>& hot_by_layer, int tokens) {
+                                        std::vector<std::vector<int>> main_by_layer(k3Layers);
+                                        for (int l = 0; l < k3Layers; ++l)
+                                            for (int e = 0; e < kExperts; ++e)
+                                                if (tsw.locate(l, e).dev) main_by_layer[(size_t) l].push_back(e);
+                                        for (int t = 0; t < tokens; ++t) {
+                                            tsw.begin_token(4);
+                                            for (int l = 0; l < k3Layers; ++l) {
+                                                const auto& hot = hot_by_layer[(size_t) l];
+                                                int32_t ids[4] = {};
+                                                int n = 0;
+                                                for (int e : hot)
+                                                    if (n < 3) ids[n++] = e;
+                                                // Rotate through main-card slots so all stay warm and on_main advances past kPeerMoveAge.
+                                                const auto& ms = main_by_layer[(size_t) l];
+                                                if (!ms.empty() && n < 4) {
+                                                    const int me = ms[(size_t) t % ms.size()];
+                                                    if (std::find(ids, ids + n, me) == ids + n) ids[n++] = me;
+                                                }
+                                                if (n == 0) continue;
+                                                core::ExpertTier::Lookup lk;
+                                                CHECK(tsw.lookup(l, ids, n, lk, swerr));
+                                                if (tsw.fetch(l, lk) > 0) {
+                                                    tsw.await_fetch(nullptr);
+                                                    tsw.release_fetch(nullptr);
+                                                }
+                                                tsw.promote(l, lk);
+                                                tsw.mark_gap(nullptr);
+                                                tsw.pump(l, 4);
+                                            }
+                                        }
+                                        tsw.settle();
+                                    };
+                                    warm_main(20);
+                                    std::vector<std::vector<int>> hot1(k3Layers), hot2(k3Layers);
+                                    for (int l = 0; l < k3Layers; ++l) pick_hot_ram(l, {}, hot1[(size_t) l]);
+                                    const int64_t prom_before = tsw.promoted();
+                                    run_phase(hot1, 700);
+                                    int moved1 = 0;
+                                    for (int l = 0; l < k3Layers; ++l)
+                                        for (int e : hot1[(size_t) l])
+                                            if (tsw.locate(l, e).peer != nullptr) ++moved1;
+                                    CHECK(tsw.promoted() > prom_before);
+                                    CHECK(moved1 > 0);
+                                    check_all_bytes();
+                                    for (int l = 0; l < k3Layers; ++l) pick_hot_ram(l, hot1[(size_t) l], hot2[(size_t) l]);
+                                    const int64_t prom_mid = tsw.promoted();
+                                    run_phase(hot2, 700);
+                                    int moved2 = 0;
+                                    for (int l = 0; l < k3Layers; ++l)
+                                        for (int e : hot2[(size_t) l])
+                                            if (tsw.locate(l, e).peer != nullptr) ++moved2;
+                                    CHECK(tsw.promoted() > prom_mid);
+                                    CHECK(moved2 > 0);
+                                    check_all_bytes();
+                                    std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d, promoted=%lld)\n",
+                                                moved1, moved2, (long long) (tsw.promoted() - prom_before));
+                                }
+                            }
                         }
                     }
                     platform::close_fd(v3_fd);

@@ -177,6 +177,7 @@ public:
         int experts[kMaxK] = {};
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
+        bool admitted[kMaxK] = {};         ///< `fetch` claimed a permanent main-card slot for this entry
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
     };
@@ -432,6 +433,8 @@ private:
         const uint8_t* from;
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
+        bool compact = false;   ///< compact RAM/peer swap staged through the layer's spare
+        uint64_t ram_off = 0, ram_cap = 0;   ///< compact RAM offset/capacity of `in`, reused by `out`
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -520,6 +523,10 @@ private:
     uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
     /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Byte capacity of a global second-card slot (`peer_cap_` when compact, else layer max blob_bytes).
+    uint64_t peer_slot_cap(int layer, int64_t global_slot) const;
+    /// True when `layer` has a free RAM swap spare for a peer exchange.
+    bool can_move_to_peer(int layer) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
@@ -567,6 +574,7 @@ private:
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
+    std::vector<uint64_t> peer_cap_;        ///< [second card slot] byte capacity when peer_compact_ is true
     std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
     std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
     std::vector<int> free_events_;
@@ -608,6 +616,10 @@ private:
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<uint64_t> ram_compact_cap_; ///< [layer * n_expert + e] byte capacity of the compact RAM slot holding e
+    std::vector<uint64_t> ram_compact_spare_off_; ///< [layer] offset of the layer's staging spare in ram_[layer], or UINT64_MAX
+    std::vector<uint8_t> ram_compact_spare_busy_; ///< [layer] 1 while a compact PeerMove uses the layer's spare
+    bool ram_compact_spare_ = false;        ///< true when compact RAM includes one max-blob staging spare per layer
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

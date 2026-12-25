@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
     if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
+        if (peer_compact_) peer_cap_.assign((size_t) n_layers_ * homes_.peer, 0);
+        else peer_cap_.clear();
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
@@ -38,6 +41,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
                     sizes.push_back(sz);
+                    if (peer_compact_) peer_cap_[(size_t) l * homes_.peer + s] = (uint64_t) sz;
                 }
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
@@ -106,10 +110,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_compact_cap_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_compact_spare_off_.assign((size_t) n_layers_, std::numeric_limits<uint64_t>::max());
+    ram_compact_spare_busy_.assign((size_t) n_layers_, 0);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
-            // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
+            // pack them contiguously at their exact sizes (plus one optional staging spare for peer swaps).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
             if (has_per_expert(l) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
@@ -118,9 +125,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 for (int e = 0; e < n_expert_; ++e) {
                     const size_t idx = (size_t) l * n_expert_ + (size_t) e;
                     if (ram_idx_[idx] >= 0) {
+                        const uint64_t sz = blob_bytes_at(l, e);
                         ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
+                        ram_compact_cap_[idx] = sz;
+                        off += sz;
                     }
+                }
+                if (ram_compact_spare_ && homes_.peer > 0) {
+                    ram_compact_spare_off_[(size_t) l] = off;
+                    off += s_.layers[(size_t) l].blob_bytes;
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
