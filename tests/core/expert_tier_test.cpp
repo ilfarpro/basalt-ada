@@ -887,11 +887,54 @@ int main() {
                             std::printf("expert_tier_test: v8 peer compact ok (compact=%d > spill_uniform=%d homes/layer)\n",
                                         compact_h, spill_h);
                             // Capacity-safe peer swaps in compact v8 RAM mode (homes_.file == 0):
-                            // shift demand to hot RAM experts across all 3 size classes and verify swaps migrate
+                            // shift demand to hot RAM experts across all size classes and verify swaps migrate
                             // them onto the peer GPU while every expert (GPU, peer, RAM) stays bit-exact.
+                            // Use a swap-specific file with 3 XL experts in RAM (e=45..47) and 3 XL on peer (e=0..2)
+                            // so both the O(1) max-blob offset swap and the parallel copy_bytes path are exercised.
                             {
+                                const std::string sw_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_v8_swap.bin";
+                                std::vector<uint8_t> sw_data;
+                                std::vector<core::ExpertTierSpec::Layer> sw_layers(k3Layers);
+                                Lcg sw_rng{98765};
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    auto& ly = sw_layers[(size_t) l];
+                                    ly.gu_type = kQ8_0;
+                                    ly.d_type = kQ8_0;
+                                    ly.offset = sw_data.size();
+                                    ly.blob_bytes = L_xl.bytes;
+                                    ly.expert_gu_type.resize(kExperts);
+                                    ly.expert_up_type.resize(kExperts);
+                                    ly.expert_d_type.resize(kExperts);
+                                    ly.expert_offset.resize(kExperts);
+                                    ly.expert_bytes.resize(kExperts);
+                                    uint64_t rel = 0;
+                                    for (int e = 0; e < kExperts; ++e) {
+                                        const int ty = (e < 3 || e >= 45) ? kQ8_0 : (e < 13 ? kQ6K : kQ4K);
+                                        const uint64_t sz = (e < 3 || e >= 45) ? L_xl.bytes : (e < 13 ? L_md.bytes : L_sm.bytes);
+                                        ly.expert_gu_type[(size_t) e] = ty;
+                                        ly.expert_up_type[(size_t) e] = ty;
+                                        ly.expert_d_type[(size_t) e] = ty;
+                                        ly.expert_offset[(size_t) e] = rel;
+                                        ly.expert_bytes[(size_t) e] = sz;
+                                        const size_t base = sw_data.size();
+                                        sw_data.resize(base + (size_t) sz);
+                                        for (size_t i = 0; i < (size_t) sz; ++i) sw_data[base + i] = (uint8_t) sw_rng.next();
+                                        rel += sz;
+                                    }
+                                }
+                                {
+                                    std::ofstream f(sw_path, std::ios::binary | std::ios::trunc);
+                                    f.write((const char*) sw_data.data(), (std::streamsize) sw_data.size());
+                                }
+                                const int sw_fd = platform::open_fd_utf8(sw_path);
+                                CHECK(sw_fd >= 0);
+                                if (sw_fd >= 0) {
                                 core::ExpertTierSpec sw = s3;
                                 sw.name = "test-v8-peer-compact-swap";
+                                sw.layers = sw_layers;
+                                sw.path = sw_path;
+                                sw.fd = sw_fd;
+                                sw.range = core::FileRange(sw_path, 0, sw_data.size());
                                 sw.diag_tier_ram = kExperts;
                                 sw.diag_tier_vram = 4;
                                 sw.fetch_scratch = 4;
@@ -920,10 +963,10 @@ int main() {
                                     auto check_all_bytes = [&]() {
                                         std::vector<uint8_t> buf(L_xl.bytes);
                                         for (int l = 0; l < k3Layers; ++l) {
-                                            const auto& ly = v3_layers[(size_t) l];
+                                            const auto& ly = sw_layers[(size_t) l];
                                             for (int e = 0; e < kExperts; ++e) {
                                                 const uint64_t sz = ly.expert_bytes[(size_t) e];
-                                                const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                                const uint8_t* want = sw_data.data() + ly.offset + ly.expert_offset[(size_t) e];
                                                 const core::ExpertTier::Source s = tsw.locate(l, e);
                                                 if (s.dev) {
                                                     CHECK(cudaMemcpy(buf.data(), s.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -944,13 +987,13 @@ int main() {
                                         out.clear();
                                         std::vector<uint64_t> sizes;
                                         for (int e = 0; e < kExperts; ++e) {
-                                            const uint64_t b = v3_layers[(size_t) l].expert_bytes[(size_t) e];
+                                            const uint64_t b = sw_layers[(size_t) l].expert_bytes[(size_t) e];
                                             if (std::find(sizes.begin(), sizes.end(), b) == sizes.end()) sizes.push_back(b);
                                         }
                                         std::sort(sizes.begin(), sizes.end());
                                         for (uint64_t sz : sizes) {
                                             for (int e = 0; e < kExperts; ++e) {
-                                                if (v3_layers[(size_t) l].expert_bytes[(size_t) e] != sz) continue;
+                                                if (sw_layers[(size_t) l].expert_bytes[(size_t) e] != sz) continue;
                                                 if (std::find(exclude.begin(), exclude.end(), e) != exclude.end()) continue;
                                                 const core::ExpertTier::Source s = tsw.locate(l, e);
                                                 if (!s.dev && !s.peer && s.pinned) {
@@ -1017,7 +1060,7 @@ int main() {
                                         for (int e : hot1[(size_t) l])
                                             if (tsw.locate(l, e).peer != nullptr) {
                                                 ++moved1;
-                                                if (v3_layers[(size_t) l].expert_bytes[(size_t) e] >= L_xl.bytes) ++moved1_max;
+                                                if (sw_layers[(size_t) l].expert_bytes[(size_t) e] >= L_xl.bytes) ++moved1_max;
                                                 else ++moved1_small;
                                             }
                                     CHECK(tsw.offloaded() > off_before);
@@ -1031,7 +1074,7 @@ int main() {
                                         for (int e : hot2[(size_t) l])
                                             if (tsw.locate(l, e).peer != nullptr) {
                                                 ++moved2;
-                                                if (v3_layers[(size_t) l].expert_bytes[(size_t) e] >= L_xl.bytes) ++moved2_max;
+                                                if (sw_layers[(size_t) l].expert_bytes[(size_t) e] >= L_xl.bytes) ++moved2_max;
                                                 else ++moved2_small;
                                             }
                                     CHECK(tsw.offloaded() > off_mid);
@@ -1041,6 +1084,8 @@ int main() {
                                     std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d max=%d/%d small=%d/%d, offloaded=%lld)\n",
                                                 moved1, moved2, moved1_max, moved2_max, moved1_small, moved2_small,
                                                 (long long) (tsw.offloaded() - off_before));
+                                }
+                                platform::close_fd(sw_fd);
                                 }
                             }
                         }
