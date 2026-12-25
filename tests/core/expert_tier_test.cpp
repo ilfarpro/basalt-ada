@@ -1012,25 +1012,35 @@ int main() {
                                     for (int l = 0; l < k3Layers; ++l) pick_hot_ram(l, {}, hot1[(size_t) l]);
                                     const int64_t off_before = tsw.offloaded();
                                     run_phase(hot1, 700);
-                                    int moved1 = 0;
+                                    int moved1 = 0, moved1_max = 0, moved1_small = 0;
                                     for (int l = 0; l < k3Layers; ++l)
                                         for (int e : hot1[(size_t) l])
-                                            if (tsw.locate(l, e).peer != nullptr) ++moved1;
+                                            if (tsw.locate(l, e).peer != nullptr) {
+                                                ++moved1;
+                                                if (v3_layers[(size_t) l].expert_bytes[(size_t) e] >= L_xl.bytes) ++moved1_max;
+                                                else ++moved1_small;
+                                            }
                                     CHECK(tsw.offloaded() > off_before);
-                                    CHECK(moved1 > 0);
+                                    CHECK(moved1 > 0 && moved1_small > 0);
                                     check_all_bytes();
                                     for (int l = 0; l < k3Layers; ++l) pick_hot_ram(l, hot1[(size_t) l], hot2[(size_t) l]);
                                     const int64_t off_mid = tsw.offloaded();
                                     run_phase(hot2, 700);
-                                    int moved2 = 0;
+                                    int moved2 = 0, moved2_max = 0, moved2_small = 0;
                                     for (int l = 0; l < k3Layers; ++l)
                                         for (int e : hot2[(size_t) l])
-                                            if (tsw.locate(l, e).peer != nullptr) ++moved2;
+                                            if (tsw.locate(l, e).peer != nullptr) {
+                                                ++moved2;
+                                                if (v3_layers[(size_t) l].expert_bytes[(size_t) e] >= L_xl.bytes) ++moved2_max;
+                                                else ++moved2_small;
+                                            }
                                     CHECK(tsw.offloaded() > off_mid);
-                                    CHECK(moved2 > 0);
+                                    CHECK(moved2 > 0 && moved2_small > 0);
+                                    CHECK(moved1_max + moved2_max > 0);
                                     check_all_bytes();
-                                    std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d, offloaded=%lld)\n",
-                                                moved1, moved2, (long long) (tsw.offloaded() - off_before));
+                                    std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d max=%d/%d small=%d/%d, offloaded=%lld)\n",
+                                                moved1, moved2, moved1_max, moved2_max, moved1_small, moved2_small,
+                                                (long long) (tsw.offloaded() - off_before));
                                 }
                             }
                         }

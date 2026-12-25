@@ -47,9 +47,21 @@ void ExpertTier::apply(const PeerMove& m) {
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
     if (m.compact) {
-        std::memcpy(ram_[(size_t) m.layer] + (size_t) m.ram_off, m.to, (size_t) m.out_bytes);
-        ram_compact_off_[base + m.out] = m.ram_off;
-        ram_compact_cap_[base + m.out] = m.ram_cap;
+        const uint64_t spare_cap = s_.layers[(size_t) m.layer].blob_bytes;
+        if (m.ram_cap >= spare_cap) {
+            // Vacated RAM region is already max-blob sized: O(1) offset swap with the staging spare (0 B copied).
+            const uint64_t spare_off = ram_compact_spare_off_[(size_t) m.layer];
+            ram_compact_off_[base + m.out] = spare_off;
+            ram_compact_cap_[base + m.out] = spare_cap;
+            ram_compact_spare_off_[(size_t) m.layer] = m.ram_off;
+        } else {
+            uint8_t* dst = ram_[(size_t) m.layer] + (size_t) m.ram_off;
+            const size_t nbytes = (size_t) m.out_bytes;
+            if (pool_ && !cpu_batch_active_) pool_->copy_bytes(dst, m.to, nbytes);
+            else std::memcpy(dst, m.to, nbytes);
+            ram_compact_off_[base + m.out] = m.ram_off;
+            ram_compact_cap_[base + m.out] = m.ram_cap;
+        }
         ram_idx_[base + m.out] = ram_idx_[base + m.in];
         ram_idx_[base + m.in] = -1;
         ram_compact_spare_busy_[(size_t) m.layer] = 0;

@@ -168,6 +168,12 @@ public:
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
     void idle_stop();
+    /// Parallel non-temporal copy of `bytes` from `src` to `dst` across all active workers and the host thread.
+    /// `[dst, dst + bytes)` and `[src, src + bytes)` must not overlap (as `std::memcpy`).  Acquires `batch_gate_`
+    /// so it never overlaps an active native or idle batch.  Buffers smaller than `kCopyMinBytes` copy directly
+    /// on the calling thread without waking workers.
+    void copy_bytes(uint8_t* dst, const uint8_t* src, size_t bytes);
+    static constexpr size_t kCopyMinBytes = 128u << 10;
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -294,7 +300,12 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    int mode_ = 0;   // 7 idle work, 8 the native batch, 9 grouped native, 10 parallel copy
+    // parallel copy batch (mode 10): chunked across active workers + host thread
+    uint8_t* copy_dst_ = nullptr;
+    const uint8_t* copy_src_ = nullptr;
+    size_t copy_bytes_ = 0;
+    size_t copy_chunk_ = 0;
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

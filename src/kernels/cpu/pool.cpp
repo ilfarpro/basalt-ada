@@ -15,7 +15,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "basalt/log.hpp"
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace basalt::kernels::cpu {
 
@@ -30,6 +35,38 @@ struct ExpertPool::Exl3PoolBuf {
 namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
+}
+
+void stream_copy_chunk(uint8_t* dst, const uint8_t* src, size_t bytes) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (bytes < 256) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    const uintptr_t mis = (uintptr_t) dst & 63u;
+    if (mis) {
+        const size_t lead = (std::min)(bytes, (size_t) (64u - mis));
+        std::memcpy(dst, src, lead);
+        dst += lead;
+        src += lead;
+        bytes -= lead;
+    }
+    size_t i = 0;
+    for (; i + 64 <= bytes; i += 64) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i*) (src + i));
+        const __m128i v1 = _mm_loadu_si128((const __m128i*) (src + i + 16));
+        const __m128i v2 = _mm_loadu_si128((const __m128i*) (src + i + 32));
+        const __m128i v3 = _mm_loadu_si128((const __m128i*) (src + i + 48));
+        _mm_stream_si128((__m128i*) (dst + i), v0);
+        _mm_stream_si128((__m128i*) (dst + i + 16), v1);
+        _mm_stream_si128((__m128i*) (dst + i + 32), v2);
+        _mm_stream_si128((__m128i*) (dst + i + 48), v3);
+    }
+    _mm_sfence();
+    if (i < bytes) std::memcpy(dst + i, src + i, bytes - i);
+#else
+    std::memcpy(dst, src, bytes);
+#endif
 }
 }  // namespace
 
@@ -512,6 +549,10 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+        } else if (mode_ == 10) {
+            const size_t off = (size_t) i * copy_chunk_;
+            const size_t len = (std::min)(copy_chunk_, copy_bytes_ - off);
+            stream_copy_chunk(copy_dst_ + off, copy_src_ + off, len);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
@@ -994,6 +1035,26 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
+}
+
+void ExpertPool::copy_bytes(uint8_t* dst, const uint8_t* src, size_t bytes) {
+    if (bytes == 0 || dst == src) return;
+    if (bytes < kCopyMinBytes) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    constexpr size_t kMinChunk = 64u << 10;
+    const size_t cap_chunk = (bytes + 0xfffeu) / 0xffffu;   // head_ packs njobs in 16 bits
+    const size_t chunk = (std::max)(kMinChunk, (cap_chunk + 4095u) & ~size_t(4095u));
+    const int n_tasks = (int) ((bytes + chunk - 1) / chunk);
+    batch_gate_.acquire();
+    copy_dst_ = dst;
+    copy_src_ = src;
+    copy_bytes_ = bytes;
+    copy_chunk_ = chunk;
+    run_phase(10, n_tasks);
+    mode_ = 0;
+    batch_gate_.release();
 }
 
 }  // namespace basalt::kernels::cpu

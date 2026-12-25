@@ -737,6 +737,95 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ExpertPool::copy_bytes (mode 10): sizes across threshold, misaligned src/dst, guard bytes, dst==src,
+    // after idle_start, active-worker sweeps, and L3-grouped pool.
+    {
+        auto check_copy_bytes = [&](cpu::ExpertPool& p, const char* tag) {
+            constexpr size_t kGuard = 128;
+            constexpr uint8_t kGuardByte = 0xa5;
+            constexpr size_t kMaxSz = (10u << 20) + 13u;
+            std::vector<uint8_t> src_buf(kMaxSz + 128);
+            std::vector<uint8_t> dst_buf(kMaxSz + 128 + 2 * kGuard);
+            std::mt19937_64 crng(0xc09700u);
+            for (size_t i = 0; i + 8 <= src_buf.size(); i += 8) {
+                const uint64_t v = crng();
+                std::memcpy(src_buf.data() + i, &v, 8);
+            }
+            const size_t sizes[] = {
+                0, 1, 7, 15, 16, 63, 64, 65, 255, 256, 4095, 65535,
+                cpu::ExpertPool::kCopyMinBytes - 1,
+                cpu::ExpertPool::kCopyMinBytes,
+                cpu::ExpertPool::kCopyMinBytes + 1,
+                512u << 10, (1u << 20) + 37u, kMaxSz,
+            };
+            const size_t dst_offs[] = {0, 1, 7, 16, 31, 33, 63};
+            const size_t src_offs[] = {0, 3, 17, 63};
+            for (size_t sz : sizes) {
+                for (size_t doff : dst_offs) {
+                    const size_t soff = src_offs[(sz + doff) % (sizeof(src_offs) / sizeof(src_offs[0]))];
+                    std::memset(dst_buf.data() + kGuard - 64, kGuardByte, 64);
+                    uint8_t* dst = dst_buf.data() + kGuard + doff;
+                    std::memset(dst - 16, kGuardByte, 16);
+                    std::memset(dst, 0x5a, sz);
+                    std::memset(dst + sz, kGuardByte, 64);
+                    p.copy_bytes(dst, src_buf.data() + soff, sz);
+                    ++checked;
+                    if (sz > 0 && std::memcmp(dst, src_buf.data() + soff, sz) != 0) {
+                        std::printf("FAIL: copy_bytes(%s) data mismatch sz=%zu doff=%zu soff=%zu\n", tag, sz, doff, soff);
+                        ++bad;
+                        return;
+                    }
+                    for (size_t g = 0; g < 16; ++g)
+                        if (dst[-(ptrdiff_t) g - 1] != kGuardByte) {
+                            std::printf("FAIL: copy_bytes(%s) pre-guard clobbered sz=%zu doff=%zu g=%zu\n", tag, sz, doff, g);
+                            ++bad;
+                            return;
+                        }
+                    for (size_t g = 0; g < 64; ++g)
+                        if (dst[sz + g] != kGuardByte) {
+                            std::printf("FAIL: copy_bytes(%s) post-guard clobbered sz=%zu doff=%zu g=%zu\n", tag, sz, doff, g);
+                            ++bad;
+                            return;
+                        }
+                }
+            }
+            // dst == src no-op safety
+            std::vector<uint8_t> same_ref(src_buf.begin(), src_buf.begin() + (int) (cpu::ExpertPool::kCopyMinBytes + 17));
+            p.copy_bytes(src_buf.data(), src_buf.data(), same_ref.size());
+            if (std::memcmp(src_buf.data(), same_ref.data(), same_ref.size()) != 0) {
+                std::printf("FAIL: copy_bytes(%s) dst==src mutated buffer\n", tag);
+                ++bad;
+            }
+            // Transition directly out of idle_start()
+            auto idle_spin = [](void*, int, int, const std::atomic<bool>& stop) {
+                while (!stop.load(std::memory_order_acquire)) std::this_thread::yield();
+            };
+            p.idle_start(idle_spin, nullptr);
+            uint8_t* dst = dst_buf.data() + kGuard;
+            const size_t sz = 2u << 20;
+            std::memset(dst, 0x33, sz);
+            p.copy_bytes(dst, src_buf.data(), sz);
+            p.idle_stop();
+            if (std::memcmp(dst, src_buf.data(), sz) != 0) {
+                std::printf("FAIL: copy_bytes(%s) after idle_start mismatch\n", tag);
+                ++bad;
+            }
+        };
+        const int saved_active = pool.active_workers();
+        for (int aw : {1, std::max(1, W / 2), W}) {
+            pool.set_active_workers(aw);
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "active=%d", aw);
+            check_copy_bytes(pool, tag);
+        }
+        pool.set_active_workers(saved_active);
+        const std::vector<std::vector<int>> l3 = basalt::platform::cpu_l3_groups();
+        if (l3.size() >= 2 && l3.size() <= (size_t) cpu::ExpertPool::kMaxGroups && W >= (int) l3.size()) {
+            cpu::ExpertPool gpool(W);
+            if (gpool.split_by_groups(l3)) check_copy_bytes(gpool, "grouped");
+        }
+    }
+
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
@@ -819,6 +908,45 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
+        // Cold-DRAM 10 MiB copy microbench: 1t std::memcpy vs ExpertPool::copy_bytes (16 distinct pairs > L3).
+        {
+            constexpr size_t kCopySz = 10u << 20;
+            constexpr int kPairs = 16;
+            constexpr int kReps = 64;
+            std::vector<uint8_t> src_ring((size_t) kPairs * kCopySz);
+            std::vector<uint8_t> dst_ring((size_t) kPairs * kCopySz);
+            for (size_t i = 0; i < src_ring.size(); i += 4096) src_ring[i] = (uint8_t) (i >> 12);
+            std::memset(dst_ring.data(), 0, dst_ring.size());
+            auto bench_copy = [&](bool parallel) -> double {
+                // Warm once outside timed loop
+                for (int r = 0; r < kPairs; ++r) {
+                    uint8_t* d = dst_ring.data() + (size_t) r * kCopySz;
+                    const uint8_t* s = src_ring.data() + (size_t) r * kCopySz;
+                    if (parallel) pool.copy_bytes(d, s, kCopySz);
+                    else std::memcpy(d, s, kCopySz);
+                }
+                std::vector<double> us;
+                us.reserve(kReps);
+                for (int r = 0; r < kReps; ++r) {
+                    const size_t idx = (size_t) (r % kPairs);
+                    uint8_t* d = dst_ring.data() + idx * kCopySz;
+                    const uint8_t* s = src_ring.data() + idx * kCopySz;
+                    const double t0 = now_ms();
+                    if (parallel) pool.copy_bytes(d, s, kCopySz);
+                    else std::memcpy(d, s, kCopySz);
+                    us.push_back((now_ms() - t0) * 1e3);
+                }
+                std::sort(us.begin(), us.end());
+                return us[us.size() / 2];
+            };
+            const double m_us = bench_copy(false);
+            const double p_us = bench_copy(true);
+            const double m_gbs = (double) kCopySz / (m_us * 1e3);
+            const double p_gbs = (double) kCopySz / (p_us * 1e3);
+            std::printf("  copy_bytes 10 MiB cold: 1t memcpy %.1f us (%.1f GB/s copy, %.1f GB/s DRAM 3x) | "
+                        "%d+1t stream_nt %.1f us (%.1f GB/s copy, %.1f GB/s DRAM 2x)\n",
+                        m_us, m_gbs, 3.0 * m_gbs, pool.workers(), p_us, p_gbs, 2.0 * p_gbs);
         }
     }
     return bad == 0 ? 0 : 1;
