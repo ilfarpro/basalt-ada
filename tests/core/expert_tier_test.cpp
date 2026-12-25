@@ -1010,27 +1010,27 @@ int main() {
                                     warm_main(20);
                                     std::vector<std::vector<int>> hot1(k3Layers), hot2(k3Layers);
                                     for (int l = 0; l < k3Layers; ++l) pick_hot_ram(l, {}, hot1[(size_t) l]);
-                                    const int64_t prom_before = tsw.promoted();
+                                    const int64_t off_before = tsw.offloaded();
                                     run_phase(hot1, 700);
                                     int moved1 = 0;
                                     for (int l = 0; l < k3Layers; ++l)
                                         for (int e : hot1[(size_t) l])
                                             if (tsw.locate(l, e).peer != nullptr) ++moved1;
-                                    CHECK(tsw.promoted() > prom_before);
+                                    CHECK(tsw.offloaded() > off_before);
                                     CHECK(moved1 > 0);
                                     check_all_bytes();
                                     for (int l = 0; l < k3Layers; ++l) pick_hot_ram(l, hot1[(size_t) l], hot2[(size_t) l]);
-                                    const int64_t prom_mid = tsw.promoted();
+                                    const int64_t off_mid = tsw.offloaded();
                                     run_phase(hot2, 700);
                                     int moved2 = 0;
                                     for (int l = 0; l < k3Layers; ++l)
                                         for (int e : hot2[(size_t) l])
                                             if (tsw.locate(l, e).peer != nullptr) ++moved2;
-                                    CHECK(tsw.promoted() > prom_mid);
+                                    CHECK(tsw.offloaded() > off_mid);
                                     CHECK(moved2 > 0);
                                     check_all_bytes();
-                                    std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d, promoted=%lld)\n",
-                                                moved1, moved2, (long long) (tsw.promoted() - prom_before));
+                                    std::printf("expert_tier_test: v8 compact peer swap ok (moved=%d/%d, offloaded=%lld)\n",
+                                                moved1, moved2, (long long) (tsw.offloaded() - off_before));
                                 }
                             }
                         }
