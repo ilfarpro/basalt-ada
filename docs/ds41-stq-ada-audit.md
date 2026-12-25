@@ -203,3 +203,15 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 | `tg conv` (`tok/s` / `ms/w`) | `38.98 / 60.46` | **`40.75 / 58.05`** | **`40.64 / 57.57`** | `37.39 / 59.78` | `38.18 / 60.12` | **`40.70 / 57.81`** | **`+6.57% / -3.84%`** |
 | `tg prose` (`tok/s` / `ms/w`) | `35.37 / 49.79` | `35.16 / 50.97` | `35.74 / 51.86` | `33.40 / 49.93` | `34.39 / 49.86` | **`35.45`** `/ 51.42*` | **`+3.09%`** `/ +3.12%*` |
 | `TIER final` peer / bus / CPU | `33.2% / 19.9% / 22.3%` | **`70.1% / 5.5% / 6.1%`** | **`68.9% / 5.6% / 6.2%`** | `33.0% / 20.6% / 21.7%` | `33.1% / 20.3% / 22.0%` | **`69.5% / 5.6% / 6.2%`** | `promoted 52.6k → 34.7k` |
+- **4-GPU `pp65536` reference (Candidate B `ed2b20d0d5`, `/tmp/ds41-4gpu-pp64k`):** `1263.4 tok/s` engine (`1261.3` wall, `61,665` tok in `48.81 s`). `4096`-token chunks (layers 0–19): `ffn 2337–2748 ms` (~86%), `attention 349–388 ms` (`+11%` over 61k ctx), `engram 0–1 ms`, `other 60 ms`; full-40-layer chunk: `attn 657 ms, ffn 4611 ms, other 87 ms`. Pre-existing reclaim warning at 61k ctx: `VRAM expert tier takes back 8 of its 9 slots per layer (4124 MiB free)`.
+- **Follow-up — narrow-window `protect_lru` (`src/core/expert_tier_lookup.cpp`):** Isolating fixtures on Candidate B showed `conv` (`83.3%` `T <= 3`) accounted for `15,079` promotions (`36.7/win`, `7.08%` of lookups) and `prose` (`96.3%` `T <= 3`) for `12,068` (`17.8/win`, `4.07%`), vs `struct` (`0.3%` `T <= 3`): `5,156` (`5.1/win`, `0.49%`), because `protect_lru` was off at `win_tok < 4`. Enabling `protect_lru` when `s_.admit_margin > 0 && !looks_.empty()` cut promotions **`-59.2%`** (`36,920 → 15,074`) and passed `3/3 ctest` + `32/32` greedy identity (`--diag-tier-frozen` vs `4ff794ebdc`).
+- **4-arm ABBA (`B = ed2b20d0d5`, `C = 638500a2ef`, order `B1, C1, C2, B2`; same command/hardware; logs `/tmp/ds41-prom-abba-{B1,C1,C2,B2}`):**
+  - *Sanity note:* main-cache hit rate dipped slightly on `C1/C2` (`conv 65.9% → 60.3%`, `prose 74.8% → 71.6%`, `CPU 6.0% → 6.6%`), yet wall-time, `ms/w`, `passes/s`, and `tok/s` improved across all three fixtures from reduced `copy_stream_` / `land()` contention.
+
+| Metric | B1 | C1 | C2 | B2 | Avg B | Avg C | Delta (C vs B) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `promoted` | `35,591` | **`14,735`** | **`15,414`** | `38,250` | `36,920` | **`15,074`** | **`-59.17%`** |
+| `pp16384` (`tok/s`) | `1074.2` | `1081.5` | `1088.2` | `1075.9` | `1075.1` | **`1084.9`** | **`+0.91%`** |
+| `tg conv` (`tok/s` / `ms/w` / `W3`) | `40.42 / 58.60 / 49.5` | `42.09 / 58.21 / 49.0` | `39.50 / 58.48 / 49.0` | `39.29 / 59.28 / 50.6` | `39.86 / 58.94 / 50.0` | **`40.79 / 58.35 / 49.0`** | **`+2.35% / -1.00% / -2.00%`** |
+| `tg prose` (`tok/s` / `ms/w` / `W3`) | `35.40 / 50.37 / 46.9` | `36.95 / 50.03 / 45.5` | `35.20 / 51.67 / 47.0` | `36.23 / 52.41 / 47.7` | `35.81 / 51.39 / 47.3` | **`36.07 / 50.85 / 46.3`** | **`+0.72% / -1.04% / -2.13%`** |
+| `tg struct` (`tok/s` / `ms/w` / `W7`) | `80.86 / 79.43 / 76.7` | `80.89 / 79.32 / 74.7` | `80.61 / 79.60 / 73.6` | `80.17 / 79.96 / 75.7` | `80.51 / 79.69 / 76.2` | **`80.75 / 79.46 / 74.1`** | **`+0.29% / -0.29% / -2.70%`** |
