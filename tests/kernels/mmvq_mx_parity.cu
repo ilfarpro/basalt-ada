@@ -219,7 +219,9 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     std::snprintf(what, sizeof what, "%s [%d x %d]: T-column calls bitwise equal to single-column calls", tn, n_out, n_in);
     check(same, what);
     if (bench) {
-        for (int T : {1, 8}) {
+        const bool is_head = m.type == 30 && n_out == 129280 && n_in == 5120;
+        const std::vector<int> widths = is_head ? std::vector<int>{1, 5, 8} : std::vector<int>{1, 8};
+        for (int T : widths) {
             const double us = cold_us([&] { native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s); }, s);
             std::printf("  bench %-5s [%6d x %5d] T=%d  %8.1f us  %7.1f GB/s of weights (L2 cold)\n", tn, n_out, n_in, T,
                         us, (double) m.bytes.size() / (us * 1e3));
@@ -359,6 +361,80 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 512, 5120, 2), 9, bench);
     native_case(make_matrix(46, 4096, 1280, 3), 17, bench);
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);
+    // Non-256-multiple n_in (nb % 8 != 0) exercises the cp.async.cg tail guard; +8B offset tests the fallback path.
+    native_case(make_matrix(30, 64, 160, 8), 16, false);
+    native_case(make_matrix(30, 64, 320, 9), 16, false);
+    {
+        const Matrix m = make_matrix(30, 64, 320, 10);
+        std::mt19937 rng(42);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int T = 8;
+        std::vector<float> x((size_t) T * m.cols);
+        for (float& f : x) f = nd(rng);
+        uint8_t* d_w16 = dev(m.bytes);
+        uint8_t* d_w8 = nullptr;
+        ck(cudaMalloc(&d_w8, m.bytes.size() + 8), "malloc aligned fallback");
+        ck(cudaMemcpy(d_w8 + 8, m.bytes.data(), m.bytes.size(), cudaMemcpyHostToDevice), "upload 8B");
+        float* d_x = dev(x);
+        void* d_q = nullptr;
+        ck(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(m.cols, T)), "malloc q fallback");
+        float *d_y16 = nullptr, *d_y8 = nullptr;
+        ck(cudaMalloc(&d_y16, sizeof(float) * (size_t) m.rows * T), "malloc y16");
+        ck(cudaMalloc(&d_y8, sizeof(float) * (size_t) m.rows * T), "malloc y8");
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream fallback");
+        native_quantize_q8_1(d_x, d_q, m.cols, T, s);
+        native_mmvq(30, d_w16, d_q, d_y16, m.cols, m.rows, T, s);
+        native_mmvq(30, d_w8 + 8, d_q, d_y8, m.cols, m.rows, T, s);
+        const std::vector<float> y16 = host(d_y16, (size_t) m.rows * T);
+        const std::vector<float> y8 = host(d_y8, (size_t) m.rows * T);
+        check(std::memcmp(y16.data(), y8.data(), y16.size() * 4) == 0,
+              "BF16 [64 x 320]: 16B cp.async path bitwise equal to 8B fallback");
+        cudaFree(d_w16);
+        cudaFree(d_w8);
+        cudaFree(d_x);
+        cudaFree(d_q);
+        cudaFree(d_y16);
+        cudaFree(d_y8);
+        cudaStreamDestroy(s);
+    }
+    {
+        const Matrix m = make_matrix(30, 64, 5120, 11);
+        std::mt19937 rng(43);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int T = 8;
+        std::vector<float> x((size_t) T * m.cols);
+        for (float& f : x) f = nd(rng);
+        uint8_t* d_w16 = dev(m.bytes);
+        uint8_t* d_w8 = nullptr;
+        ck(cudaMalloc(&d_w8, m.bytes.size() + 8), "malloc aligned fallback 5120");
+        ck(cudaMemcpy(d_w8 + 8, m.bytes.data(), m.bytes.size(), cudaMemcpyHostToDevice), "upload 8B 5120");
+        float* d_x = dev(x);
+        void* d_q = nullptr;
+        ck(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(m.cols, T)), "malloc q fallback 5120");
+        float *d_y16 = nullptr, *d_y8 = nullptr;
+        ck(cudaMalloc(&d_y16, sizeof(float) * (size_t) m.rows * T), "malloc y16 5120");
+        ck(cudaMalloc(&d_y8, sizeof(float) * (size_t) m.rows * T), "malloc y8 5120");
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream fallback 5120");
+        native_quantize_q8_1(d_x, d_q, m.cols, T, s);
+        bool same = true;
+        for (int nc : {1, 5, 8}) {
+            native_mmvq(30, d_w16, d_q, d_y16, m.cols, m.rows, nc, s);
+            native_mmvq(30, d_w8 + 8, d_q, d_y8, m.cols, m.rows, nc, s);
+            const std::vector<float> y16 = host(d_y16, (size_t) m.rows * nc);
+            const std::vector<float> y8 = host(d_y8, (size_t) m.rows * nc);
+            same = same && std::memcmp(y16.data(), y8.data(), y16.size() * 4) == 0;
+        }
+        check(same, "BF16 [64 x 5120]: 16B cp.async path bitwise equal to 8B fallback (T=1,5,8)");
+        cudaFree(d_w16);
+        cudaFree(d_w8);
+        cudaFree(d_x);
+        cudaFree(d_q);
+        cudaFree(d_y16);
+        cudaFree(d_y8);
+        cudaStreamDestroy(s);
+    }
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);

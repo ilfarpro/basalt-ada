@@ -14,15 +14,221 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
 
 constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
 constexpr int kRowsPerBlock = 16, kWarps = 8, kThreads = 32 * kWarps;
+// 128 words (512 B = 8 q32 blocks) of contiguous BF16 data plus 8 words of padding: 16 B aligned and 0-way bank conflicts.
+constexpr int kBf16RowWords = 136;
+constexpr int64_t kL2EvictFirstMinBytes = 64ll << 20;
+
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
+    return p;
+#else
+    return 0;
+#endif
+}
+
+template <bool EVICT_FIRST>
+__device__ __forceinline__ void bf16_cp_async_16(void* smem_ptr, const void* glob_ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
+    if constexpr (EVICT_FIRST) {
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                     :: "r"(smem_addr), "l"(glob_ptr), "l"(policy));
+    } else {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                     :: "r"(smem_addr), "l"(glob_ptr));
+    }
+#else
+    (void) policy;
+    *static_cast<uint4*>(smem_ptr) = __ldg(static_cast<const uint4*>(glob_ptr));
+#endif
+}
+
+__device__ __forceinline__ void bf16_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N_WAIT>
+__device__ __forceinline__ void bf16_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+#endif
+}
+
+template <int CT>
+union Bf16Smem {
+    uint32_t w[2][kRowsPerBlock][kBf16RowWords];
+    float part[8 * CT * kRowsPerBlock * 9];
+};
+
+template <int CT, bool GROUPED, bool EVICT_FIRST>
+__device__ __forceinline__ void mx_bf16_mmvq_stage(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                   float* __restrict__ Y, int n_in, int n_out, int n_groups,
+                                                   int ncols, int bx, int grp, int bz, Bf16Smem<CT>& smem,
+                                                   uint32_t (&s_x)[2][8 * CT][8][9]) {
+    pdl_launch_dependents();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int nb = n_in / 32, row0 = bx * kRowsPerBlock, col0 = bz * 8 * CT;
+    const int n_tiles = (nb + kWarps - 1) / kWarps;
+    const int64_t rb = (int64_t) n_in * 2;
+    const uint8_t* Wg = GROUPED ? W + (int64_t) grp * n_out * rb : W;
+    const uint8_t* w_r0 = Wg + (int64_t) (row0 + 2 * wp) * rb;
+    const uint8_t* w_r1 = w_r0 + rb;
+    const uint64_t policy = EVICT_FIRST ? l2_evict_first_policy() : 0ull;
+
+    const auto issue_w_tile = [&](int stage, int j) {
+        const int u_base = j * kWarps;
+        const int rem_u = nb - u_base;
+        if (rem_u >= kWarps || lane < rem_u * 4) {
+            const int64_t byte_off = (int64_t) u_base * 64 + (int64_t) lane * 16;
+            bf16_cp_async_16<EVICT_FIRST>(&smem.w[stage][2 * wp][4 * lane], w_r0 + byte_off, policy);
+            bf16_cp_async_16<EVICT_FIRST>(&smem.w[stage][2 * wp + 1][4 * lane], w_r1 + byte_off, policy);
+        }
+        bf16_cp_commit();
+    };
+
+    const auto load_x_tile = [&](int stage, int j) {
+        const int u_base = j * kWarps;
+        constexpr int kXWords = 8 * CT * 8 * 9;
+        for (int idx = tid; idx < kXWords; idx += kThreads) {
+            const int w = idx % 9;
+            const int q = idx / 9;
+            const int ul = q & 7;
+            const int cl = q >> 3;
+            const int u_load = u_base + ul;
+            uint32_t val = 0u;
+            if (col0 + cl < ncols && u_load < nb) {
+                const int64_t gcol = GROUPED ? (int64_t) (col0 + cl) * n_groups + grp : (int64_t) (col0 + cl);
+                val = __ldg(X + gcol * nb * 9 + 9 * u_load + w);
+            }
+            s_x[stage][cl][ul][w] = val;
+        }
+    };
+
+    // Preload immutable weights for tile 0 before waiting on dependent launches.
+    issue_w_tile(0, 0);
+    pdl_wait();
+    load_x_tile(0, 0);
+    bf16_cp_wait<0>();
+    __syncthreads();
+
+    float acc[CT][4][4] = {};
+    constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto step_tile = [&](int j, auto s_tag) {
+        constexpr int S = decltype(s_tag)::value;
+        constexpr int cur = S & 1;
+        constexpr int nxt = cur ^ 1;
+        if (j + 1 < n_tiles) {
+            issue_w_tile(nxt, j + 1);
+            load_x_tile(nxt, j + 1);
+        }
+        const int u = wp + kWarps * j;
+        if (u < nb) {
+            const uint32_t* wra_u = smem.w[cur][g] + 16 * wp;
+            const uint32_t* wrb_u = smem.w[cur][g + 8] + 16 * wp;
+            const uint2 va0 = *reinterpret_cast<const uint2*>(wra_u + 2 * t);
+            const uint2 va1 = *reinterpret_cast<const uint2*>(wra_u + 8 + 2 * t);
+            const uint2 vb0 = *reinterpret_cast<const uint2*>(wrb_u + 2 * t);
+            const uint2 vb1 = *reinterpret_cast<const uint2*>(wrb_u + 8 + 2 * t);
+            const uint32_t a0[4] = {va0.x, vb0.x, va0.y, vb0.y};
+            const uint32_t a1[4] = {va1.x, vb1.x, va1.y, vb1.y};
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                if (ct > 0 && col0 + 8 * ct >= ncols) break;
+                const uint32_t* xg = s_x[cur][8 * ct + g][wp];
+                const uint32_t q0 = xg[1 + t];
+                const uint32_t q1 = xg[5 + t];
+                const float d0 = __low2float(*reinterpret_cast<const half2*>(&s_x[cur][8 * ct + 2 * t][wp][0]));
+                const float d1 = __low2float(*reinterpret_cast<const half2*>(&s_x[cur][8 * ct + 2 * t + 1][wp][0]));
+                float c[4];
+                mxmma::mma_bf16_k16(c, a0, mxmma::s8x2_bf16x2(q0), mxmma::s8x2_bf16x2(q0 >> 16), kZero);
+                mxmma::mma_bf16_k16(c, a1, mxmma::s8x2_bf16x2(q1), mxmma::s8x2_bf16x2(q1 >> 16), c);
+                acc[ct][S][0] = __fmaf_rn(__fmul_rn(d0, 1.0f), c[0], acc[ct][S][0]);
+                acc[ct][S][1] = __fmaf_rn(__fmul_rn(d1, 1.0f), c[1], acc[ct][S][1]);
+                acc[ct][S][2] = __fmaf_rn(__fmul_rn(d0, 1.0f), c[2], acc[ct][S][2]);
+                acc[ct][S][3] = __fmaf_rn(__fmul_rn(d1, 1.0f), c[3], acc[ct][S][3]);
+            }
+        }
+        if (j + 1 < n_tiles) {
+            bf16_cp_wait<0>();
+            __syncthreads();
+        }
+    };
+    for (int j0 = 0; j0 < n_tiles; j0 += 4) {
+        step_tile(j0, std::integral_constant<int, 0>{});
+        if (j0 + 1 < n_tiles) step_tile(j0 + 1, std::integral_constant<int, 1>{});
+        if (j0 + 2 < n_tiles) step_tile(j0 + 2, std::integral_constant<int, 2>{});
+        if (j0 + 3 < n_tiles) step_tile(j0 + 3, std::integral_constant<int, 3>{});
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int col = 8 * ct + 2 * t + (q & 1), row = 8 * (q >> 1) + g;
+            const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]), u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
+            smem.part[(col * kRowsPerBlock + row) * 9 + wp] = __fadd_rn(u0, u1);
+        }
+    __syncthreads();
+    for (int idx = tid; idx < 8 * CT * kRowsPerBlock; idx += kThreads) {
+        const int row = idx & (kRowsPerBlock - 1), col = idx / kRowsPerBlock;
+        if (col0 + col >= ncols) continue;
+        const float* p = smem.part + (col * kRowsPerBlock + row) * 9;
+        const float r0 = __fadd_rn(__fadd_rn(p[0], p[4]), __fadd_rn(p[2], p[6]));
+        const float r1 = __fadd_rn(__fadd_rn(p[1], p[5]), __fadd_rn(p[3], p[7]));
+        const int64_t out_col = GROUPED ? (int64_t) (col0 + col) * n_groups + grp : (int64_t) (col0 + col);
+        Y[out_col * n_out + row0 + row] = __fadd_rn(r0, r1);
+    }
+#else
+    (void) W; (void) X; (void) Y; (void) n_in; (void) n_out; (void) n_groups; (void) ncols;
+    (void) bx; (void) grp; (void) bz; (void) smem; (void) s_x;
+    __trap();
+#endif
+}
+
+template <int CT, bool EVICT_FIRST>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_bf16_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, float* __restrict__ Y,
+                    int n_in, int n_out, int ncols) {
+    alignas(16) __shared__ Bf16Smem<CT> smem;
+    __shared__ uint32_t s_x[2][8 * CT][8][9];
+    mx_bf16_mmvq_stage<CT, false, EVICT_FIRST>(W, X, Y, n_in, n_out, 1, ncols, (int) blockIdx.x, 0, (int) blockIdx.y,
+                                               smem, s_x);
+}
+
+template <int CT, bool EVICT_FIRST>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_bf16_mmvq_grouped_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, float* __restrict__ Y,
+                            int n_in, int n_out, int n_groups, int ncols) {
+    alignas(16) __shared__ Bf16Smem<CT> smem;
+    __shared__ uint32_t s_x[2][8 * CT][8][9];
+    mx_bf16_mmvq_stage<CT, true, EVICT_FIRST>(W, X, Y, n_in, n_out, n_groups, ncols, (int) blockIdx.x,
+                                              (int) blockIdx.y, (int) blockIdx.z, smem, s_x);
+}
+
+template <class KernelFn>
+void prefer_max_shared(KernelFn fn) {
+    static std::atomic<bool> set{false};
+    if (!set.load(std::memory_order_relaxed)) {
+        (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        set.store(true, std::memory_order_relaxed);
+    }
+}
 
 template <int TY>
 __host__ __device__ constexpr int64_t row_bytes(int n_in) {
@@ -167,6 +373,26 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    if constexpr (TY == 30) {
+        if ((ct == 1 || ct == 2) && (reinterpret_cast<uintptr_t>(weights) & 15) == 0) {
+            const bool evict = (int64_t) n_out * row_bytes<30>(n_in) >= kL2EvictFirstMinBytes;
+            if (ct == 1) {
+                if (evict) {
+                    prefer_max_shared(mx_bf16_mmvq_kernel<1, true>);
+                    launch_pdl(mx_bf16_mmvq_kernel<1, true>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                } else {
+                    prefer_max_shared(mx_bf16_mmvq_kernel<1, false>);
+                    launch_pdl(mx_bf16_mmvq_kernel<1, false>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                }
+            } else {
+                if (evict) launch_pdl(mx_bf16_mmvq_kernel<2, true>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                else launch_pdl(mx_bf16_mmvq_kernel<2, false>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) throw std::runtime_error(std::string("native BF16 MMVQ launch: ") + cudaGetErrorString(e));
+            return;
+        }
+    }
     if (ct == 1) launch_pdl(mx_mmvq_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
     else if (ct == 2) launch_pdl(mx_mmvq_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
     else launch_pdl(mx_mmvq_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
@@ -194,6 +420,29 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    if constexpr (TY == 30) {
+        if ((ct == 1 || ct == 2) && (reinterpret_cast<uintptr_t>(weights) & 15) == 0) {
+            const bool evict = (int64_t) n_groups * n_out * row_bytes<30>(n_in) >= kL2EvictFirstMinBytes;
+            if (ct == 1) {
+                if (evict) {
+                    prefer_max_shared(mx_bf16_mmvq_grouped_kernel<1, true>);
+                    launch_pdl(mx_bf16_mmvq_grouped_kernel<1, true>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                } else {
+                    prefer_max_shared(mx_bf16_mmvq_grouped_kernel<1, false>);
+                    launch_pdl(mx_bf16_mmvq_grouped_kernel<1, false>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                }
+            } else {
+                if (evict)
+                    launch_pdl(mx_bf16_mmvq_grouped_kernel<2, true>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                else
+                    launch_pdl(mx_bf16_mmvq_grouped_kernel<2, false>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("native grouped BF16 MMVQ launch: ") + cudaGetErrorString(e));
+            return;
+        }
+    }
     if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     else if (ct == 2)
         launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
