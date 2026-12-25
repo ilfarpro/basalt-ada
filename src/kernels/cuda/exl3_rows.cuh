@@ -167,8 +167,8 @@ __device__ __forceinline__ void band_entries(const uint32_t* __restrict__ tiles,
     if (nc <= 4) band_rows<K2, N, true>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp], lane);
     else band_rows<K2, N, false>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp], lane);
     __syncthreads();
-    if (threadIdx.x < 16 * nc) {
-        const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
+    for (int idx = (int) threadIdx.x; idx < 16 * nc; idx += 32 * NWARP) {
+        const int c = idx >> 4, o = idx & 15;
         float v = part[0][c][o];
 #pragma unroll
         for (int w = 1; w < NWARP; ++w) v += part[w][c][o];
@@ -378,8 +378,8 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
         band_rows_pair_dyn<KIND, false>(tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x,
                                         row0, nc, n_in, part[warp], lane);
     __syncthreads();
-    if (threadIdx.x < 16 * nc) {
-        const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
+    for (int idx = (int) threadIdx.x; idx < 16 * nc; idx += 32 * NWARP) {
+        const int c = idx >> 4, o = idx & 15;
         float v = part[0][c][o];
 #pragma unroll
         for (int w = 1; w < NWARP; ++w) v += part[w][c][o];

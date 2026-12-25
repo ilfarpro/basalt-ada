@@ -459,8 +459,34 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
     kg::NativeExpertLayout Lp{};
     Lp.swiglu_limit = kLimit;
 
+    // Compute capability check: same-arch STQ-v8 must be bitwise identical; cross-arch (e.g. sm_89 vs sm_120)
+    // differs slightly in mma.sync.m16n8k16.f32.f16.f16.f32 internal accumulator rounding.
+    int maj0 = 0, min0 = 0, maj1 = 0, min1 = 0;
+    ck(cudaDeviceGetAttribute(&maj0, cudaDevAttrComputeCapabilityMajor, 0), "cc maj0");
+    ck(cudaDeviceGetAttribute(&min0, cudaDevAttrComputeCapabilityMinor, 0), "cc min0");
+    ck(cudaDeviceGetAttribute(&maj1, cudaDevAttrComputeCapabilityMajor, 1), "cc maj1");
+    ck(cudaDeviceGetAttribute(&min1, cudaDevAttrComputeCapabilityMinor, 1), "cc min1");
+    const bool same_arch = (maj0 == maj1 && min0 == min1);
+    const auto stq_row_match = [&](const float* got, const float* ref, int n, double& worst_abs, double& worst_rms_rel) {
+        if (same_arch) return std::memcmp(got, ref, (size_t) n * sizeof(float)) == 0;
+        double max_abs = 0.0, sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return false;
+            const double d = (double) got[i] - (double) ref[i];
+            const double a = std::fabs(d);
+            if (a > max_abs) max_abs = a;
+            sum_sq_err += d * d;
+            sum_sq_ref += (double) ref[i] * (double) ref[i];
+        }
+        const double rms_rel = std::sqrt(sum_sq_err / std::max(1e-30, sum_sq_ref));
+        if (max_abs > worst_abs) worst_abs = max_abs;
+        if (rms_rel > worst_rms_rel) worst_rms_rel = rms_rel;
+        return max_abs <= 1e-6 && rms_rel <= 1e-5;
+    };
+
     // 1. Shares of 1..6 mixed-rate experts landing in non-sequential rows
     bool same = true;
+    double w_abs = 0.0, w_rms = 0.0;
     for (int n = 1; n <= 6; ++n) {
         int32_t ids[8] = {}, kind[8] = {};
         for (int i = 0; i < n; ++i) {
@@ -474,11 +500,15 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             return;
         }
         for (int i = 0; i < n; ++i)
-            same = same && !std::memcmp(h_rows + (size_t) (n - 1 - i) * H, main_rows.data() + (size_t) ((i * 3) % NB) * H,
-                                        (size_t) H * sizeof(float));
+            same = same && stq_row_match(h_rows + (size_t) (n - 1 - i) * H, main_rows.data() + (size_t) ((i * 3) % NB) * H,
+                                         H, w_abs, w_rms);
     }
     check(same, "STQ v8 second card rows differ from main card");
-    std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s\n", same ? "bitwise same" : "DIFFER");
+    if (same && !same_arch)
+        std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: cross-arch ok (max_abs %.2e, rms_rel %.2e)\n",
+                    w_abs, w_rms);
+    else
+        std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s\n", same ? "bitwise same" : "DIFFER");
 
     // 2. Multi-token window + empty share + resident & fetched + fetched-only
     {
@@ -494,6 +524,7 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             {{7, 0, 1, 2, 7, 3}, {3, 0, 0, 0, 3, 3}, {7, 3}, {0, 4, 5}},   // fetched-only (groups == 0)
         };
         bool ok = true;
+        double f_abs = 0.0, f_rms = 0.0;
         for (const Round& rd : rounds) {
             for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -1.0f;
             ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
@@ -503,7 +534,8 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             for (int r = 0; r < kTok * kK; ++r) {
                 const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
                 if (act)
-                    ok = ok && !std::memcmp(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float));
+                    ok = ok && stq_row_match(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, H,
+                                             f_abs, f_rms);
                 else
                     for (int i = 0; i < H; ++i) ok = ok && h_rows[(size_t) r * H + (size_t) i] == -1.0f;
             }
@@ -514,12 +546,17 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && peer.raise(0, ids0, nullptr, err) && peer.finish(nullptr, err);
         for (int i = 0; i < kTok * kK * H; ++i) ok = ok && h_rows[i] == -1.0f;
         check(ok, "STQ v8 window / fetched / empty share");
-        std::printf("STQ-v8 /mixed   window + resident & fetched + fetched-only + empty: %s\n",
-                    ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+        if (ok && !same_arch)
+            std::printf("STQ-v8 /mixed   window + resident & fetched + fetched-only + empty: cross-arch ok (max_abs %.2e, rms_rel %.2e)\n",
+                        f_abs, f_rms);
+        else
+            std::printf("STQ-v8 /mixed   window + resident & fetched + fetched-only + empty: %s\n",
+                        ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
 
-        // DMA D2H output mode (`set_dma_out(true)`): bitwise identical rows in host_out() indexed by dma_row_of(r)
+        // DMA D2H output mode (`set_dma_out(true)`): rows in host_out() indexed by dma_row_of(r)
         peer.set_dma_out(true);
         bool dma_ok = peer.host_out() != nullptr;
+        double d_abs = 0.0, d_rms = 0.0;
         for (const Round& rd : rounds) {
             dma_ok = dma_ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
             for (int e : rd.fetch)
@@ -530,8 +567,8 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
                 const int dr = peer.dma_row_of(r);
                 if (act) {
                     dma_ok = dma_ok && dr >= 0 &&
-                             !std::memcmp(peer.host_out() + (size_t) dr * H, main_rows.data() + (size_t) rd.ids[r] * H,
-                                          (size_t) H * sizeof(float));
+                             stq_row_match(peer.host_out() + (size_t) dr * H, main_rows.data() + (size_t) rd.ids[r] * H,
+                                           H, d_abs, d_rms);
                 } else {
                     dma_ok = dma_ok && dr == -1;
                 }
@@ -539,8 +576,12 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         }
         peer.set_dma_out(false);
         check(dma_ok, "STQ v8 DMA D2H output mismatch");
-        std::printf("STQ-v8 /mixed   DMA D2H resident & fetched + fetched-only: %s\n",
-                    dma_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+        if (dma_ok && !same_arch)
+            std::printf("STQ-v8 /mixed   DMA D2H resident & fetched + fetched-only: cross-arch ok (max_abs %.2e, rms_rel %.2e)\n",
+                        d_abs, d_rms);
+        else
+            std::printf("STQ-v8 /mixed   DMA D2H resident & fetched + fetched-only: %s\n",
+                        dma_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
     }
 
     cudaFreeHost(pinned);
