@@ -233,3 +233,22 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 | `TIER final` | — | — | `1,560,071` lookups | `promoted 15,238`, `dropped 2` | `18.2%` VRAM, `70.0%` peer, `5.8%` bus (`53%/55%`), `6.0%` CPU, `0.0%` file |
 
 - **Sanity notes (vs §4 Task 3 Candidate C avg):** token-weighted decode `61.84 tok/s` (`8,497` tok / `137.41 s`). `tg conv` (`57.45` vs `58.35 ms/w`), `tg struct` (`79.88` vs `79.46 ms/w`), and `pp65536` (`1288.5` vs `1263.4 tok/s`, `+2.0%`) match closely. `tg prose` `ms/w` improved (`48.90` vs `50.85 ms/w`, `W3 46.3` identical), while `tok/s` read lower (`33.21` vs `36.07`) solely from shorter draft length/acceptance (`1.17` / `53.4%`). `pp16384` read `-4.5%` below Task 3 ABBA (`1036.3` vs `1084.9 tok/s`), consistent with normal single-run jitter (first 4096-tok chunk `ffn 2698 ms` vs `2489/2436` steady).
+
+### Opt 1: Grouped `MXFP8`/`BF16` `wo_a` Decode Kernel (`59159a080`, 2026-12-25)
+- **Root cause:** `wo_a_grouped()` only handled `Q6_K`/`Q5_K`/`Q8_0`, forcing `MXFP8` (`type 46`) `wo_a` (`34.60 MB`/layer) through `8 × T` separate `mx_mmvq_kernel<46, 1>` launches (`grid=(64,1)`), re-reading weights `T` times (`8.24 ms/w` `conv`, `14.11 ms/w` `struct` in `nsys`).
+- **Fix:** Extracted `mx_mmvq_stage<TY, CT, GROUPED>` in `src/kernels/cuda/native_mmvq_mx.cu`, exported `native_mxfp8_mmvq_grouped` / `native_bf16_mmvq_grouped` (`grid=(64, 8, ceil(T/8))`), wired types `46`/`30` in `attn_out_grouped.cu`, and extended `attn_out_parity.cpp` with `mxfp8`/`bf16`, width-invariance checks, and `8×T` baselines.
+- **Build, parity & microbench (`RTX 4080 SUPER` `sm_89`, `736 GB/s` GDDR6X):** `native_mmvq_mx.cu` `6.81 s`; `cuobjdump` `STACK:0, LOCAL:0` (`REG:63` `<46,1>`, `REG:61` `<30,1>`, `SHARED:4608`); `4/4 ctest` PASS (`ds41_attn_*`, `ds41_q_path_parity`); all 5 types bitwise vs `native_mmvq`, bitwise width-invariant, CPU fp64 ref PASS; exact `32/32` `--diag-tier-frozen` greedy match vs `fa926e913a`.
+  - `wo_a mxfp8` (`34.60 MB`): `T=1` `89.32 → 51.83 us` (`667.6 GB/s`, `1.72×`), `T=3` `269.13 → 56.69 us` (`610.4 GB/s`, `4.75×`), `T=8` `713.78 → 60.27 us` (`574.1 GB/s`, `11.84×`). *(Note: `q5_k`/`q6_k` `T=1` exceed `736 GB/s` due to 64 MiB L2 residency; `bf16` `T=1` `158.99 us` / `422.1 GB/s` confirms strided `uint2` bottleneck.)*
+- **4-arm ABBA (`A = fa926e913a`, `B = 59159a0800`, order `A1, B1, B2, A2`; main bench box, `4080S 320 W` `gpu_unlock` + `3× 5060 Ti 180 W`, `--gpu 1,0,2,3 --gpu-mode peer -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`, identical `9` main / `102` peer / `282` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-woa-abba/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp16384` (`tok/s`) | `1074.6` | `1077.8` | `1079.8` | `1076.8` | `1075.7` | **`1078.8`** | **`+0.29%`** |
+| `tg struct` (`tok/s` / `ms/w`) | `80.87 / 79.26` | **`94.60 / 67.89`** | **`93.65 / 68.58`** | `80.53 / 79.59` | `80.70 / 79.43` | **`94.13 / 68.23`** | **`+16.64% / -14.09%`** |
+| `tg struct` `p/s` / `W6 / W7 / W8` | `12.62 / 66.4 / 74.8 / 82.7` | **`14.73 / 57.0 / 64.7 / 68.4`** | **`14.58 / 57.8 / 66.3 / 69.3`** | `12.56 / 67.3 / 73.6 / 81.7` | `12.59 / 66.9 / 74.2 / 82.2` | **`14.66 / 57.4 / 65.5 / 68.9`** | **`+16.41% / -14.2% / -11.8% / -16.2%`** |
+| `tg conv` (`tok/s` / `ms/w` / `p/s`) | `41.34 / 56.23 / 17.78` | **`42.81 / 54.24 / 18.44`** | **`43.62 / 54.66 / 18.29`** | `39.61 / 55.73 / 17.94` | `40.48 / 55.98 / 17.86` | **`43.21 / 54.45 / 18.37`** | **`+6.76% / -2.73% / +2.80%`** |
+| `tg conv` `W2 / W3 / W4` (`ms`) | `41.7 / 48.0 / 54.7` | `41.8 / 45.5 / 51.2` | `41.2 / 45.2 / 50.4` | `42.7 / 48.7 / 56.3` | `42.2 / 48.4 / 55.5` | **`41.5 / 45.3 / 50.8`** | **`-1.79% / -6.25% / -8.50%`** |
+| `tg prose` (`tok/s` / `ms/w` / `p/s`) | `36.06 / 50.20 / 19.92` | **`39.32 / 48.51 / 20.62`** | **`39.03 / 47.49 / 21.06`** | `35.64 / 50.57 / 19.77` | `35.85 / 50.38 / 19.85` | **`39.18 / 48.00 / 20.84`** | **`+9.28% / -4.73% / +4.98%`** |
+| `tg prose` `W2 / W3 / W4` (`ms`) | `38.0 / 45.4 / 52.2` | **`35.7 / 42.6 / 49.0`** | **`36.4 / 41.4 / 47.8`** | `38.8 / 45.7 / 54.3` | `38.4 / 45.6 / 53.3` | **`36.0 / 42.0 / 48.4`** | **`-6.25% / -7.87% / -9.15%`** |
+
+- *Draft-length note:* `tg struct` ran identical `6,461` tokens (`draft_len 5.57 → 5.51`, `mix_v -15.14%`). `tg conv` (`draft_len 1.87 → 2.13`, `accept 67.8% → 63.5%`) and `tg prose` (`draft_len 1.45 → 1.55`) gained extra `tok/s` beyond per-width verify latency drops (`W3 -6.25%` / `-7.87%`).
