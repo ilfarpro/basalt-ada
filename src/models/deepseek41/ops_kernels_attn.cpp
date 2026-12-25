@@ -299,6 +299,21 @@ bool KernelOps::ensure_tier(std::string& err) {
     return true;
 }
 
+float* KernelOps::peer_d_out(core::PeerExperts* p) {
+    if (!p || !p->host_out()) return nullptr;
+    for (const auto& [k, v] : peer_out_dev_)
+        if (k == p) return v;
+    p->set_dma_out(true);
+    void* d_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&d_ptr, p->host_out(), 0) != cudaSuccess) {
+        p->set_dma_out(false);
+        return nullptr;
+    }
+    auto* fptr = static_cast<float*>(d_ptr);
+    peer_out_dev_.emplace_back(p, fptr);
+    return fptr;
+}
+
 // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
     copy_rows(x, d_x_host_, T * g_.n_embd, stream);

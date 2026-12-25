@@ -30,6 +30,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer) {
+        if (layer_is_exl3(el)) (void) peer_d_out(peer);
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
@@ -263,9 +264,19 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
+    float* peer_out = (peer && peer->dma_out()) ? peer_d_out(peer) : nullptr;
     WindowRowPtrs rp{};
-    for (int r = 0; r < T * K; ++r)
-        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+    for (int r = 0; r < T * K; ++r) {
+        const int u = uidx[r];
+        if (lk.dev[u]) rp.p[r] = ex_rows_ + (size_t) r * n;
+        else if (lk.dropped[u]) rp.p[r] = tier_->zero_row();
+        else if (lk.peer[u] && peer_out) {
+            const int dr = peer->dma_row_of(r);
+            rp.p[r] = dr >= 0 ? peer_out + (size_t) dr * n : d_rows_ + (size_t) r * n;
+        } else {
+            rp.p[r] = d_rows_ + (size_t) r * n;
+        }
+    }
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -281,9 +292,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.tier = tier_.get();
         join.now();
     }
-    if (cpu || reading || fetched) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
+    if (cpu || reading || fetched) tier_->promote(tl, lk);
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
@@ -343,6 +354,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);
     if (peer) {
+        if (layer_is_exl3(el)) (void) peer_d_out(peer);
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
@@ -550,9 +562,18 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
+    float* peer_out = (peer && peer->dma_out()) ? peer_d_out(peer) : nullptr;
     RowPtrs rp{};
-    for (int k = 0; k < K; ++k)
-        rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+    for (int k = 0; k < K; ++k) {
+        if (lk.dev[k]) rp.p[k] = ex_rows_ + (size_t) k * g_.n_embd;
+        else if (lk.dropped[k]) rp.p[k] = tier_->zero_row();
+        else if (lk.peer[k] && peer_out) {
+            const int dr = peer->dma_row_of(k);
+            rp.p[k] = dr >= 0 ? peer_out + (size_t) dr * g_.n_embd : d_rows_ + (size_t) k * g_.n_embd;
+        } else {
+            rp.p[k] = d_rows_ + (size_t) k * g_.n_embd;
+        }
+    }
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -568,9 +589,9 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         join.tier = tier_.get();
         join.now();
     }
-    if (cpu || reading || fetched) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
+    if (cpu || reading || fetched) tier_->promote(tl, lk);
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;

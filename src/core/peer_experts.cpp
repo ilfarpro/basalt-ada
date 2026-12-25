@@ -103,6 +103,9 @@ void PeerExperts::close() {
     n_ff_ = 0;
     armed_ = false;
     armed_stq_ = false;
+    dma_out_ = false;
+    dma_rows_ = 0;
+    dma_row_map_.clear();
     armed_layer_ = 0;
     queued_ = false;
     plan_experts_.clear();
@@ -236,6 +239,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaHostGetDevicePointer(&meta_map_, h_meta_, 0), "mapped plan", err) &&
+        ck(cudaHostAlloc((void**) &h_out_, row_bytes * g_cap, cudaHostAllocPortable | cudaHostAllocMapped), "dma row staging", err) &&
         ck(cudaHostAlloc((void**) &go_, 64, cudaHostAllocPortable | cudaHostAllocMapped), "plan word", err) &&
         ck(cudaHostGetDevicePointer((void**) &go_map_, go_, 0), "mapped plan word", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&

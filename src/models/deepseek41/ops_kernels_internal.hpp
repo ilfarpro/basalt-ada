@@ -258,6 +258,7 @@ public:
     Staging staging() const { return expert_staging(m_); }
     core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
     bool ensure_tier(std::string& err);
+    float* peer_d_out(core::PeerExperts* p);
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
@@ -329,6 +330,7 @@ private:
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
+    std::vector<std::pair<core::PeerExperts*, float*>> peer_out_dev_;   // main-card mapped pointers to peer DMA row buffers
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;

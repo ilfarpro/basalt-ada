@@ -159,6 +159,13 @@ public:
     /// Sets per-expert STQ/EXL3 v8 types for `layer` (empty vectors for a uniform STQ/EXL3 layer) and grows
     /// the peer scratch buffer for EXL3/STQ grouped dispatch if needed (before `room()` is queried).
     bool set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err);
+    /// When enabled, open_plain STQ shares DMA contiguous rows D2H into `host_out()` instead of SM scatter writes.
+    void set_dma_out(bool on) { dma_out_ = on; }
+    bool dma_out() const { return dma_out_; }
+    float* host_out() const { return h_out_; }
+    int32_t dma_row_of(int entry) const {
+        return entry >= 0 && entry < (int) dma_row_map_.size() ? dma_row_map_[(size_t) entry] : -1;
+    }
 
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
@@ -275,6 +282,9 @@ private:
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
+    bool dma_out_ = false;                            ///< opt-in contiguous DMA D2H into h_out_ instead of SM scatter
+    int32_t dma_rows_ = 0;                            ///< rows already queued into h_out_ for the current arm cycle
+    std::vector<int32_t> dma_row_map_;                ///< [entry] -> row index in h_out_, or -1
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;

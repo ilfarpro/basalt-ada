@@ -516,6 +516,31 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         check(ok, "STQ v8 window / fetched / empty share");
         std::printf("STQ-v8 /mixed   window + resident & fetched + fetched-only + empty: %s\n",
                     ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+
+        // DMA D2H output mode (`set_dma_out(true)`): bitwise identical rows in host_out() indexed by dma_row_of(r)
+        peer.set_dma_out(true);
+        bool dma_ok = peer.host_out() != nullptr;
+        for (const Round& rd : rounds) {
+            dma_ok = dma_ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+            for (int e : rd.fetch)
+                dma_ok = dma_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+            dma_ok = dma_ok && peer.raise(0, rd.ids, rd.kind, err) && peer.run_fetched(err) && peer.finish(nullptr, err);
+            for (int r = 0; r < kTok * kK; ++r) {
+                const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
+                const int dr = peer.dma_row_of(r);
+                if (act) {
+                    dma_ok = dma_ok && dr >= 0 &&
+                             !std::memcmp(peer.host_out() + (size_t) dr * H, main_rows.data() + (size_t) rd.ids[r] * H,
+                                          (size_t) H * sizeof(float));
+                } else {
+                    dma_ok = dma_ok && dr == -1;
+                }
+            }
+        }
+        peer.set_dma_out(false);
+        check(dma_ok, "STQ v8 DMA D2H output mismatch");
+        std::printf("STQ-v8 /mixed   DMA D2H resident & fetched + fetched-only: %s\n",
+                    dma_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
     }
 
     cudaFreeHost(pinned);

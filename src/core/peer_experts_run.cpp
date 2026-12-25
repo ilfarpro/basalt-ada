@@ -111,7 +111,6 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
         return false;
     }
     Meta* hm = (Meta*) h_meta;
-    Meta* dm = (Meta*) d_meta;
     const bool has_layer_types = layer >= 0 && (size_t) layer < stq_gu_types_.size() && !stq_gu_types_[(size_t) layer].empty();
     const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
     int gu_t_of[kMetaMax], d_t_of[kMetaMax];
@@ -176,24 +175,73 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             d_b[n_d++] = {t, off, dpos - off, 0};
         }
     }
+    const bool use_dma = out_override == nullptr && dma_out_ && h_out_ != nullptr;
+    int32_t dma_dst_off = 0;
+    if (use_dma) {
+        if (dma_rows_ + rows > (int32_t) g_cap) {
+            err = "peer experts: STQ DMA row buffer overflow";
+            return false;
+        }
+        dma_dst_off = dma_rows_;
+        dma_rows_ += rows;
+        for (int r = 0; r < rows; ++r) {
+            const int32_t er = hm->out_row[r];
+            if (er < 0 || er >= (int) dma_row_map_.size()) {
+                err = "peer experts: STQ DMA entry row out of range";
+                return false;
+            }
+            dma_row_map_[(size_t) er] = dma_dst_off + r;
+        }
+    }
+    // Pack active words forward in place so Meta upload moves only live entries instead of all 41 KiB.
+    static_assert(10 * kMetaMax + 4 <= kFullMetaWords, "compact STQ Meta must fit Meta");
+    const int off_start = 2 * groups;
+    const int off_dst = off_start + groups + 1;
+    const int off_tok = off_dst + rows;
+    const int off_count = off_tok + rows;
+    const int off_out_row = off_count + 2;
+    const int off_vec = off_out_row + rows;
+    const int off_dn = off_vec + groups;
+    const int off_gui = off_dn + groups;
+    const int off_di = off_gui + groups;
+    const int total_words = off_di + groups;
+    uint32_t* pw = (uint32_t*) h_meta;
+    std::memmove(pw + off_start, hm->start, (size_t) (groups + 1) * 4);
+    std::memmove(pw + off_dst, hm->dst, (size_t) rows * 4);
+    std::memmove(pw + off_tok, hm->tok, (size_t) rows * 4);
+    std::memmove(pw + off_count, hm->count, 2 * 4);
+    std::memmove(pw + off_out_row, hm->out_row, (size_t) rows * 4);
+    std::memmove(pw + off_vec, hm->vec_off, (size_t) groups * 4);
+    std::memmove(pw + off_dn, hm->dn_off, (size_t) groups * 4);
+    std::memmove(pw + off_gui, hm->gu_idx, (size_t) groups * 4);
+    std::memmove(pw + off_di, hm->d_idx, (size_t) groups * 4);
     if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
-        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, kFullMetaWords, s);
-    } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
+        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, total_words, s);
+    } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, (size_t) total_words * 4, cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }
-    basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
-                                            dm->vec_off, dm->dn_off, dm->gu_idx, gu_b, n_gu, dm->d_idx, d_b, n_d,
-                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
+    const uint32_t* dw = (const uint32_t*) d_meta;
+    basalt::kernels::exl3_expert_grouped_v8(
+        n_embd_, n_ff_, (const unsigned long long*) dw, (const int32_t*) (dw + off_start),
+        (const int32_t*) (dw + off_count), (const int32_t*) (dw + off_dst), (const int32_t*) (dw + off_tok),
+        dw + off_vec, dw + off_dn, (const int32_t*) (dw + off_gui), gu_b, n_gu, (const int32_t*) (dw + off_di), d_b, n_d,
+        rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
     if (out_override != nullptr) {
         try {
-            basalt::kernels::scatter_rows_f32(d_out_, out_override, dm->out_row, rows, n_embd_, s);
+            basalt::kernels::scatter_rows_f32(d_out_, out_override, (const int32_t*) (dw + off_out_row), rows, n_embd_, s);
         } catch (const std::exception& e) {
             err = std::string("peer experts: scatter: ") + e.what();
             return false;
         }
+    } else if (use_dma) {
+        if (!ck(cudaMemcpyAsync(h_out_ + (size_t) dma_dst_off * (size_t) n_embd_, d_out_,
+                                (size_t) rows * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
+                "stq dma rows", err))
+            return false;
     } else if (rows_map_ != nullptr) {
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, rows, n_embd_, s, dm->count + 1);
+        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, (const int32_t*) (dw + off_out_row), rows, n_embd_, s,
+                                          (const int32_t*) (dw + off_count) + 1);
     }
     return true;
 }
@@ -215,9 +263,11 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
     scratch_off_ = 0;
+    dma_rows_ = 0;
     fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
+    if (dma_out_) dma_row_map_.assign((size_t) cap, -1);
     On on(device_);
     const cudaStream_t s = stream_;
     if (x != x_host_) {
