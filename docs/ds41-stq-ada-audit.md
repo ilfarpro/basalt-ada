@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash STQ-Trellis on Ada (`sm_89`) — Audit & Design
 
 **Branch:** `feat/ds41-stq-trellis` — merged into `main` (`7783d8444`…`89229fc7f`, PR #5); §3–§4 are the verification record of 2026-12-20.
-**Target pack:** `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` ([florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt)). Staged on the main bench box: `/mnt/2TB/DeepSeek-V4.1-Flash-1214-STQ-Basalt/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (`334 GB` = `311.1 GiB`, Engram included, 2026-12-20) + config `/mnt/2TB/Basalt/config/DeepSeek-V4.1-Flash-1214-STQ-2SLOT.json` (`--gpu 0,1 --gpu-mode peer --kv fp8 --vision dynamic`, ctx `262144`).
+**Target pack:** `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` ([florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt)). Staged on the main bench box: `/mnt/2TB/Basalt/models/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (`334 GB` = `311.1 GiB`, Engram included, 2026-12-20) + config `/mnt/2TB/Basalt/config/DeepSeek-V4.1-Flash-1214-STQ-2SLOT.json` (`--gpu 0,1 --gpu-mode peer --kv fp8 --vision dynamic`, ctx `262144`).
 **Target hardware:** `sm_89` main GPU (`RTX 4080 SUPER` 16 GiB) + Ada (`sm_89`) / Blackwell (`sm_120`, `RTX 5060 Ti` 16 GiB) peer GPUs + EPYC 7443 (DDR4 107.5–110 GB/s, AVX2 non-VNNI) — 2-GPU on the remote box and 4-GPU (`0` SSD spill) on the main bench box (the boxes are described in [The machine](ada-optimizations.md#the-machine)).
 **Runtime targets:** `--kv fp8`, `dspark` speculative drafter, `--gpu-mode peer` (and single-GPU), `--ple-io direct` (NVMe Engram). Vision (`--vision dynamic`, `BF16`) needed, lower priority.
 
@@ -215,3 +215,21 @@ From the pack specification (`DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt`, `31
 | `tg conv` (`tok/s` / `ms/w` / `W3`) | `40.42 / 58.60 / 49.5` | `42.09 / 58.21 / 49.0` | `39.50 / 58.48 / 49.0` | `39.29 / 59.28 / 50.6` | `39.86 / 58.94 / 50.0` | **`40.79 / 58.35 / 49.0`** | **`+2.35% / -1.00% / -2.00%`** |
 | `tg prose` (`tok/s` / `ms/w` / `W3`) | `35.40 / 50.37 / 46.9` | `36.95 / 50.03 / 45.5` | `35.20 / 51.67 / 47.0` | `36.23 / 52.41 / 47.7` | `35.81 / 51.39 / 47.3` | **`36.07 / 50.85 / 46.3`** | **`+0.72% / -1.04% / -2.13%`** |
 | `tg struct` (`tok/s` / `ms/w` / `W7`) | `80.86 / 79.43 / 76.7` | `80.89 / 79.32 / 74.7` | `80.61 / 79.60 / 73.6` | `80.17 / 79.96 / 75.7` | `80.51 / 79.69 / 76.2` | **`80.75 / 79.46 / 74.1`** | **`+0.29% / -0.29% / -2.70%`** |
+
+## 5. Current 4-GPU Baseline (HEAD `fa926e913`, 2026-12-25)
+
+- **Build & stamp:** Release `v0.8.1`, commit `fa926e913a` (`DIRTY 0`), CUDA `13.5` (toolkit `13.5.79`), driver `620.73.04`, `-DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_BLACKWELL=ON`.
+- **Hardware (main bench box, idle before run):** `AMD EPYC 7443` (24 cores / 48 threads, 4 CCXs), RAM read `108.8 GB/s`; `RTX 4080 SUPER` (`320 W`, `gpu_unlock` on `0000:41:00.0`, PCIe 4.0 x16, H2D `26.3 GB/s`) main + three `RTX 5060 Ti` (`180 W`, PCIe 4.0 x8, H2D `14.1 / 14.1 / 14.2 GB/s`) peers.
+- **Command:** `./bin/basalt-bench --model /mnt/2TB/Basalt/models/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --fixtures data/bench/deepseek41 --gpu 1,0,2,3 --gpu-mode peer -p 16384,65536 -t conv,struct,prose --seed 1 -o json --logs /tmp/ds41-bench-fa926e913 -- --kv fp8 --ple-io direct` (auto `--max-context 61709`, cold single run, `EXIT=0`).
+- **Placement (`0` SSD spill, `316 MiB` VRAM free after load, `23` CPU workers):** main `9`/layer (`3.65 GiB`, `360` slots), peer `102`/layer (`1224` layers 0–11, `1428` layers 12–25, `1428` layers 26–39; `4440` total GPU slots), RAM `282`/layer (`103.8 GiB`). Engine log warning (pre-existing, only at end of `pp65536`): `VRAM expert tier takes back 8 of its 9 slots per layer (3860 MiB free)`.
+
+| Fixture / Metric | `tok/s` (wall) | `ms/w` / `passes/s` | Tokens / Time | Accept % (draft len) | Per-width verify ms / notes |
+| :--- | --: | --: | --: | --: | :--- |
+| `pp16384` | **`1036.3`** (`1032.6`) | — | `15,435` / `14.89 s` (`16.02 s` wall) | — | 4096-tok ch0–2 `ffn 2436–2698 ms` |
+| `pp65536` | **`1288.5`** (`1287.0`) | — | `61,665` / `47.86 s` (`47.91 s` wall) | — | 4096-tok ch0–13 `attn 343–388`, `ffn 2327–2523 ms` |
+| `tg conv` | **`39.97`** | `57.45` / `17.41` | `836` / `20.91 s` (`364` win) | `72.7%` (`1.79`) | `W2 43.6`, `W3 49.6`, `W4 58.9`, `mix_v 48.84` |
+| `tg struct` | **`80.40`** | `79.88` / `12.52` | `6,461` / `80.36 s` (`1006` win) | `97.7%` (`5.55`) | `W6 67.0`, `W7 75.4`, `W8 83.0`, `mix_v 71.69` |
+| `tg prose` | **`33.21`** | `48.90` / `20.45` | `1,200` / `36.13 s` (`739` win) | `53.4%` (`1.17`) | `W2 38.8`, `W3 46.3`, `W4 53.0`, `mix_v 40.00` |
+| `TIER final` | — | — | `1,560,071` lookups | `promoted 15,238`, `dropped 2` | `18.2%` VRAM, `70.0%` peer, `5.8%` bus (`53%/55%`), `6.0%` CPU, `0.0%` file |
+
+- **Sanity notes (vs §4 Task 3 Candidate C avg):** token-weighted decode `61.84 tok/s` (`8,497` tok / `137.41 s`). `tg conv` (`57.45` vs `58.35 ms/w`), `tg struct` (`79.88` vs `79.46 ms/w`), and `pp65536` (`1288.5` vs `1263.4 tok/s`, `+2.0%`) match closely. `tg prose` `ms/w` improved (`48.90` vs `50.85 ms/w`, `W3 46.3` identical), while `tok/s` read lower (`33.21` vs `36.07`) solely from shorter draft length/acceptance (`1.17` / `53.4%`). `pp16384` read `-4.5%` below Task 3 ABBA (`1036.3` vs `1084.9 tok/s`), consistent with normal single-run jitter (first 4096-tok chunk `ffn 2698 ms` vs `2489/2436` steady).
