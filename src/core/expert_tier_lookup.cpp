@@ -694,10 +694,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
     const int regime = core::policy::bus_regime(win_tok);
-    // On admit_uses == 0 tiers, narrow/medium windows (T <= 3: conv/prose) warm permanent VRAM slots first and use
-    // fetch_scratch only as overflow when claim() returns < 0; wide speculative bursts (T >= 4: struct) gate
-    // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
-    const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
+    // Gate permanent admission behind earns_slot() when admit_uses or admit_margin tracks slot heat, or on wide
+    // windows (T >= 4), so cold misses stream through non-evicting fetch_scratch without thrashing warm slots.
+    const bool protect_lru = s_.admit_uses > 0 || (s_.admit_margin > 0 && !looks_.empty()) || win_tok >= 4;
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
