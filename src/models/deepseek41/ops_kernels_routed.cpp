@@ -608,10 +608,19 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
-    kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
-    kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
-    kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
-    kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
+    if (gt->type == 46 && up->type == 46) {
+        kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
+    } else {
+        kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+        kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+    }
+    const int64_t n_act = (int64_t) nf * T;
+    if ((n_act & 31) == 0) {
+        kernels::swiglu_clamped_quantize_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, n_act, stream);
+    } else {
+        kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, n_act, n_act, stream);
+        kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
+    }
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
     return true;
 }

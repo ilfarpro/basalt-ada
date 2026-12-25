@@ -9,6 +9,7 @@
 //                         against the SwiGLU of the rows, within E4M3's rounding
 //
 //     build/mmvq_mx_parity [--bench]    --bench: decode GB/s (one and eight columns) and prompt TFLOPS at the model's shapes
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -438,7 +439,137 @@ int main(int argc, char** argv) {
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
-        native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
+        native_case(make_matrix(46, 2304, 5120, 12), 1, true);   // shared expert gate/up
+        native_case(make_matrix(46, 5120, 2304, 13), 1, true);   // shared expert down
+        native_case(make_matrix(46, 25600, 2048, 14), 1, true);  // engram_kv
+        native_case(make_matrix(30, 129280, 5120, 7), 1, true);  // the output head
+    }
+    // Odd-128 / 256 / 512 MXFP8 alignment & path tests (4blk cp.async.cg vs 2blk cp.async.ca vs fallback)
+    native_case(make_matrix(46, 64, 128, 15), 16, false);
+    native_case(make_matrix(46, 64, 256, 16), 16, false);
+    native_case(make_matrix(46, 64, 384, 17), 16, false);
+    native_case(make_matrix(46, 64, 512, 18), 16, false);
+    for (int cols_test : {512, 5120}) {
+        const Matrix m = make_matrix(46, 64, cols_test, 20 + cols_test);
+        std::mt19937 rng(60 + cols_test);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int T = 8;
+        std::vector<float> x((size_t) T * m.cols);
+        for (float& f : x) f = nd(rng);
+        uint8_t* d_w16 = dev(m.bytes);
+        uint8_t* d_w8 = nullptr;
+        ck(cudaMalloc(&d_w8, m.bytes.size() + 8), "malloc mx 8B");
+        ck(cudaMemcpy(d_w8 + 8, m.bytes.data(), m.bytes.size(), cudaMemcpyHostToDevice), "upload mx 8B");
+        float* d_x = dev(x);
+        void* d_q = nullptr;
+        ck(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(m.cols, T)), "malloc q mx");
+        float *d_y16 = nullptr, *d_y8 = nullptr;
+        ck(cudaMalloc(&d_y16, sizeof(float) * (size_t) m.rows * T), "malloc y16 mx");
+        ck(cudaMalloc(&d_y8, sizeof(float) * (size_t) m.rows * T), "malloc y8 mx");
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream mx");
+        native_quantize_q8_1(d_x, d_q, m.cols, T, s);
+        bool same = true;
+        for (int nc : {1, 3, 8}) {
+            native_mmvq(46, d_w16, d_q, d_y16, m.cols, m.rows, nc, s);
+            native_mmvq(46, d_w8 + 8, d_q, d_y8, m.cols, m.rows, nc, s);
+            const std::vector<float> y16 = host(d_y16, (size_t) m.rows * nc);
+            const std::vector<float> y8 = host(d_y8, (size_t) m.rows * nc);
+            same = same && std::memcmp(y16.data(), y8.data(), y16.size() * 4) == 0;
+        }
+        char label[128];
+        std::snprintf(label, sizeof label, "MXFP8 [64 x %d]: 4blk cp.async.cg == 2blk cp.async.ca (T=1,3,8)", cols_test);
+        check(same, label);
+        cudaFree(d_w16);
+        cudaFree(d_w8);
+        cudaFree(d_x);
+        cudaFree(d_q);
+        cudaFree(d_y16);
+        cudaFree(d_y8);
+        cudaStreamDestroy(s);
+    }
+    // Paired MXFP8 (shared expert gate + up) bitwise equality + bench
+    {
+        const Matrix m0 = make_matrix(46, 2304, 5120, 31);
+        const Matrix m1 = make_matrix(46, 2304, 5120, 32);
+        std::mt19937 rng(71);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int Tmax = 9;
+        std::vector<float> x((size_t) Tmax * m0.cols);
+        for (float& f : x) f = nd(rng);
+        uint8_t *d_w0 = dev(m0.bytes), *d_w1 = dev(m1.bytes);
+        float* d_x = dev(x);
+        void* d_q = nullptr;
+        ck(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(m0.cols, Tmax)), "malloc q pair");
+        float *d_y0a = nullptr, *d_y1a = nullptr, *d_y0b = nullptr, *d_y1b = nullptr;
+        const size_t yb = sizeof(float) * (size_t) m0.rows * Tmax;
+        ck(cudaMalloc(&d_y0a, yb), "y0a"); ck(cudaMalloc(&d_y1a, yb), "y1a");
+        ck(cudaMalloc(&d_y0b, yb), "y0b"); ck(cudaMalloc(&d_y1b, yb), "y1b");
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream pair");
+        native_quantize_q8_1(d_x, d_q, m0.cols, Tmax, s);
+        bool same = true;
+        for (int nc : {1, 3, 8, 9}) {
+            native_mmvq(46, d_w0, d_q, d_y0a, m0.cols, m0.rows, nc, s);
+            native_mmvq(46, d_w1, d_q, d_y1a, m1.cols, m1.rows, nc, s);
+            basalt::kernels::native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_y0b, d_y1b, m0.cols, m0.rows, nc, s);
+            const size_t n = (size_t) m0.rows * nc;
+            const auto y0a = host(d_y0a, n), y1a = host(d_y1a, n), y0b = host(d_y0b, n), y1b = host(d_y1b, n);
+            same = same && std::memcmp(y0a.data(), y0b.data(), n * 4) == 0 &&
+                   std::memcmp(y1a.data(), y1b.data(), n * 4) == 0;
+        }
+        check(same, "MXFP8 pair [2304 x 5120] x2 bitwise equal to two native_mmvq (T=1,3,8,9)");
+        if (bench) {
+            const double bytes2 = (double) (m0.bytes.size() + m1.bytes.size());
+            for (int nc : {1, 3, 8}) {
+                const double us_sep = cold_us([&] {
+                    native_mmvq(46, d_w0, d_q, d_y0a, m0.cols, m0.rows, nc, s);
+                    native_mmvq(46, d_w1, d_q, d_y1a, m1.cols, m1.rows, nc, s);
+                }, s);
+                const double us_pair = cold_us([&] {
+                    basalt::kernels::native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_y0b, d_y1b, m0.cols, m0.rows, nc, s);
+                }, s);
+                std::printf("  bench MXFP8 pair [2304 x 5120] x2 T=%d  sep %6.1f us (%5.1f GB/s)  pair %6.1f us (%5.1f GB/s)\n",
+                            nc, us_sep, bytes2 / (us_sep * 1e3), us_pair, bytes2 / (us_pair * 1e3));
+            }
+        }
+        cudaFree(d_w0); cudaFree(d_w1); cudaFree(d_x); cudaFree(d_q);
+        cudaFree(d_y0a); cudaFree(d_y1a); cudaFree(d_y0b); cudaFree(d_y1b);
+        cudaStreamDestroy(s);
+    }
+    // Fused swiglu_clamped_quantize_q8_1 bitwise check (incl. beyond +-limit, large finite, zero block)
+    {
+        const int64_t n = 2304 * 8;
+        std::mt19937 rng(88);
+        std::normal_distribution<float> nd(0.0f, 8.0f);
+        std::vector<float> hg((size_t) n), hu((size_t) n);
+        for (int64_t i = 0; i < n; ++i) {
+            hg[(size_t) i] = nd(rng);
+            hu[(size_t) i] = nd(rng);
+        }
+        // Block 0: all zeros; Block 1: values exceeding +-limit; Block 2: large finite forcing scale clamp.
+        std::fill(hg.begin(), hg.begin() + 32, 0.0f);
+        std::fill(hu.begin(), hu.begin() + 32, 0.0f);
+        for (int i = 32; i < 64; ++i) { hg[i] = (i & 1) ? 25.0f : -25.0f; hu[i] = (i & 2) ? 30.0f : -30.0f; }
+        for (int i = 64; i < 96; ++i) { hg[i] = 1e6f; hu[i] = 1e6f; }
+        float *dg = dev(hg), *du = dev(hu), *dh = nullptr;
+        ck(cudaMalloc(&dh, (size_t) n * sizeof(float)), "malloc dh");
+        const size_t qb = basalt::kernels::native_q8_1_bytes((int) n, 1);
+        void *dq_ref = nullptr, *dq_fused = nullptr;
+        ck(cudaMalloc(&dq_ref, qb), "malloc dq_ref");
+        ck(cudaMalloc(&dq_fused, qb), "malloc dq_fused");
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream swiglu");
+        const float limit = 10.0f;
+        basalt::kernels::swiglu_clamped(dg, du, limit, dh, 1, n, n, s);
+        native_quantize_q8_1(dh, dq_ref, (int) n, 1, s);
+        basalt::kernels::swiglu_clamped_quantize_q8_1(dg, du, limit, dq_fused, n, s);
+        const auto h_ref = host((const uint8_t*) dq_ref, qb);
+        const auto h_fused = host((const uint8_t*) dq_fused, qb);
+        check(std::memcmp(h_ref.data(), h_fused.data(), qb) == 0,
+              "swiglu_clamped_quantize_q8_1 bitwise equal to swiglu_clamped + quantize_q8_1");
+        cudaFree(dg); cudaFree(du); cudaFree(dh); cudaFree(dq_ref); cudaFree(dq_fused);
+        cudaStreamDestroy(s);
     }
 #if BASALT_CUDA_CC >= 120
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");

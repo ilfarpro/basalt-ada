@@ -177,6 +177,11 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
 void native_bf16_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                               int n_groups, int ncols, void* stream);
 
+/// Two MXFP8 matrices of the same shape sharing one Q8_1 input (e.g. shared-expert gate and up) in one launch.
+/// Bitwise identical to two native_mxfp8_mmvq calls.
+void native_mxfp8_mmvq_pair(const void* w0, const void* w1, const void* x_q8_1, float* y0, float* y1,
+                            int n_in, int n_out, int ncols, void* stream);
+
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

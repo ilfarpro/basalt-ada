@@ -27,6 +27,12 @@ constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 co
 constexpr int kRowsPerBlock = 16, kWarps = 8, kThreads = 32 * kWarps;
 // 128 words (512 B = 8 q32 blocks) of contiguous BF16 data plus 8 words of padding: 16 B aligned and 0-way bank conflicts.
 constexpr int kBf16RowWords = 136;
+// 4 block_mxfp8 (528 B = 132 words) padded to 140 words (560 B): 16 B aligned, 140 % 32 == 12 -> 0-way bank conflicts.
+constexpr int kMx4BlockBytes = 4 * kMxBlock;
+constexpr int kMx4RowWords = 140;
+// 2 block_mxfp8 (264 B = 66 words) padded to 68 words (272 B): 8 B aligned, 68 % 32 == 4 -> 0-way bank conflicts.
+constexpr int kMx2BlockBytes = 2 * kMxBlock;
+constexpr int kMx2RowWords = 68;
 constexpr int64_t kL2EvictFirstMinBytes = 64ll << 20;
 
 __device__ __forceinline__ uint64_t l2_evict_first_policy() {
@@ -40,7 +46,7 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() {
 }
 
 template <bool EVICT_FIRST>
-__device__ __forceinline__ void bf16_cp_async_16(void* smem_ptr, const void* glob_ptr, uint64_t policy) {
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
     if constexpr (EVICT_FIRST) {
@@ -56,14 +62,23 @@ __device__ __forceinline__ void bf16_cp_async_16(void* smem_ptr, const void* glo
 #endif
 }
 
-__device__ __forceinline__ void bf16_cp_commit() {
+__device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(glob_ptr));
+#else
+    *static_cast<uint2*>(smem_ptr) = __ldg(static_cast<const uint2*>(glob_ptr));
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 template <int N_WAIT>
-__device__ __forceinline__ void bf16_cp_wait() {
+__device__ __forceinline__ void cp_async_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 #endif
@@ -72,6 +87,18 @@ __device__ __forceinline__ void bf16_cp_wait() {
 template <int CT>
 union Bf16Smem {
     uint32_t w[2][kRowsPerBlock][kBf16RowWords];
+    float part[8 * CT * kRowsPerBlock * 9];
+};
+
+template <int CT>
+union Mx4Smem {
+    uint32_t w[2][kRowsPerBlock][kMx4RowWords];
+    float part[8 * CT * kRowsPerBlock * 9];
+};
+
+template <int CT>
+union Mx2Smem {
+    uint32_t w[2][kRowsPerBlock][kMx2RowWords];
     float part[8 * CT * kRowsPerBlock * 9];
 };
 
@@ -96,10 +123,10 @@ __device__ __forceinline__ void mx_bf16_mmvq_stage(const uint8_t* __restrict__ W
         const int rem_u = nb - u_base;
         if (rem_u >= kWarps || lane < rem_u * 4) {
             const int64_t byte_off = (int64_t) u_base * 64 + (int64_t) lane * 16;
-            bf16_cp_async_16<EVICT_FIRST>(&smem.w[stage][2 * wp][4 * lane], w_r0 + byte_off, policy);
-            bf16_cp_async_16<EVICT_FIRST>(&smem.w[stage][2 * wp + 1][4 * lane], w_r1 + byte_off, policy);
+            cp_async_cg_16<EVICT_FIRST>(&smem.w[stage][2 * wp][4 * lane], w_r0 + byte_off, policy);
+            cp_async_cg_16<EVICT_FIRST>(&smem.w[stage][2 * wp + 1][4 * lane], w_r1 + byte_off, policy);
         }
-        bf16_cp_commit();
+        cp_async_commit();
     };
 
     const auto load_x_tile = [&](int stage, int j) {
@@ -124,7 +151,7 @@ __device__ __forceinline__ void mx_bf16_mmvq_stage(const uint8_t* __restrict__ W
     issue_w_tile(0, 0);
     pdl_wait();
     load_x_tile(0, 0);
-    bf16_cp_wait<0>();
+    cp_async_wait<0>();
     __syncthreads();
 
     float acc[CT][4][4] = {};
@@ -165,7 +192,7 @@ __device__ __forceinline__ void mx_bf16_mmvq_stage(const uint8_t* __restrict__ W
             }
         }
         if (j + 1 < n_tiles) {
-            bf16_cp_wait<0>();
+            cp_async_wait<0>();
             __syncthreads();
         }
     };
@@ -219,6 +246,307 @@ mx_bf16_mmvq_grouped_kernel(const uint8_t* __restrict__ W, const uint32_t* __res
     __shared__ uint32_t s_x[2][8 * CT][8][9];
     mx_bf16_mmvq_stage<CT, true, EVICT_FIRST>(W, X, Y, n_in, n_out, n_groups, ncols, (int) blockIdx.x,
                                               (int) blockIdx.y, (int) blockIdx.z, smem, s_x);
+}
+
+// 4-block (512 inputs = 528 B = 33 uint4/row) 2-stage cp.async.cg MXFP8 kernel.
+// MODE: 0 = single, 1 = grouped (blockIdx.y = grp), 2 = pair (blockIdx.y = 0 or 1 selecting w0/y0 vs w1/y1).
+template <int CT, int MODE, bool EVICT_FIRST>
+__device__ __forceinline__ void mx_mxfp8_4blk_stage(const uint8_t* __restrict__ W, const uint8_t* __restrict__ W1,
+                                                    const uint32_t* __restrict__ X, float* __restrict__ Y,
+                                                    float* __restrict__ Y1, int n_in, int n_out, int n_groups,
+                                                    int ncols, int bx, int by, int bz, Mx4Smem<CT>& smem) {
+    pdl_launch_dependents();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool GROUPED = (MODE == 1);
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int nb = n_in / 32, row0 = bx * kRowsPerBlock, col0 = bz * 8 * CT;
+    const int n_tiles = nb / 16;   // precondition: n_in % 512 == 0
+    const int64_t rb = (int64_t) n_in / 128 * kMxBlock;
+    const uint8_t* Wg = MODE == 2 ? (by ? W1 : W) : (GROUPED ? W + (int64_t) by * n_out * rb : W);
+    float* Ysel = (MODE == 2 && by) ? Y1 : Y;
+    const uint8_t* w_r0 = Wg + (int64_t) (row0 + 2 * wp) * rb;
+    const uint8_t* w_r1 = w_r0 + rb;
+    const uint64_t policy = EVICT_FIRST ? l2_evict_first_policy() : 0ull;
+    const int sb = wp & 3, blk_lo = wp >> 2;
+
+    const auto issue_w_tile = [&](int stage, int jt) {
+        const int64_t byte_off = (int64_t) jt * kMx4BlockBytes;
+        cp_async_cg_16<EVICT_FIRST>(&smem.w[stage][2 * wp][4 * lane], w_r0 + byte_off + (int64_t) lane * 16, policy);
+        cp_async_cg_16<EVICT_FIRST>(&smem.w[stage][2 * wp + 1][4 * lane], w_r1 + byte_off + (int64_t) lane * 16, policy);
+        if (lane == 0) {
+            cp_async_cg_16<EVICT_FIRST>(&smem.w[stage][2 * wp][128], w_r0 + byte_off + 512, policy);
+            cp_async_cg_16<EVICT_FIRST>(&smem.w[stage][2 * wp + 1][128], w_r1 + byte_off + 512, policy);
+        }
+        cp_async_commit();
+    };
+
+    // Preload immutable weights for tile 0 before waiting on dependent launches.
+    issue_w_tile(0, 0);
+    pdl_wait();
+    const uint32_t* xg[CT];
+    const uint32_t* x0[CT];
+    const uint32_t* x1[CT];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        const int cg = col0 + 8 * ct + g, c0 = col0 + 8 * ct + 2 * t;
+        const int64_t cg_col = GROUPED ? (int64_t) cg * n_groups + by : (int64_t) cg;
+        const int64_t c0_col = GROUPED ? (int64_t) c0 * n_groups + by : (int64_t) c0;
+        const int64_t c1_col = GROUPED ? (int64_t) (c0 + 1) * n_groups + by : (int64_t) (c0 + 1);
+        xg[ct] = cg < ncols ? X + cg_col * nb * 9 : nullptr;
+        x0[ct] = c0 < ncols ? X + c0_col * nb * 9 : nullptr;
+        x1[ct] = c0 + 1 < ncols ? X + c1_col * nb * 9 : nullptr;
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float acc[CT][4][4] = {};
+    constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto step_sub = [&](int cur, int j, int blk, auto s_tag) {
+        constexpr int S = decltype(s_tag)::value;
+        const int u = wp + kWarps * j;
+        const uint32_t* ba = smem.w[cur][g] + blk * 33;
+        const uint32_t* bb = smem.w[cur][g + 8] + blk * 33;
+        const uint32_t wa0 = ba[1 + 8 * sb + t], wa1 = ba[1 + 8 * sb + 4 + t];
+        const uint32_t wb0 = bb[1 + 8 * sb + t], wb1 = bb[1 + 8 * sb + 4 + t];
+        uint32_t a0[4], a1[4];
+        a0[0] = mxmma::e4m3x2_half2(wa0); a0[1] = mxmma::e4m3x2_half2(wb0);
+        a0[2] = mxmma::e4m3x2_half2(wa0 >> 16); a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
+        a1[0] = mxmma::e4m3x2_half2(wa1); a1[1] = mxmma::e4m3x2_half2(wb1);
+        a1[2] = mxmma::e4m3x2_half2(wa1 >> 16); a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
+        const float dwa = mxmma::ue8m0_f32((ba[0] >> (8 * sb)) & 0xFFu);
+        const float dwb = mxmma::ue8m0_f32((bb[0] >> (8 * sb)) & 0xFFu);
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            if (ct > 0 && col0 + 8 * ct >= ncols) break;
+            const uint32_t q0 = xg[ct] ? __ldg(xg[ct] + 9 * u + 1 + t) : 0u;
+            const uint32_t q1 = xg[ct] ? __ldg(xg[ct] + 9 * u + 5 + t) : 0u;
+            const float d0 = x0[ct] ? __low2float(*reinterpret_cast<const half2*>(x0[ct] + 9 * u)) : 0.0f;
+            const float d1 = x1[ct] ? __low2float(*reinterpret_cast<const half2*>(x1[ct] + 9 * u)) : 0.0f;
+            float c[4];
+            mxmma::mma_f16_k16(c, a0, mxmma::s8x2_half2(q0), mxmma::s8x2_half2(q0 >> 16), kZero);
+            mxmma::mma_f16_k16(c, a1, mxmma::s8x2_half2(q1), mxmma::s8x2_half2(q1 >> 16), c);
+            acc[ct][S][0] = __fmaf_rn(__fmul_rn(d0, dwa), c[0], acc[ct][S][0]);
+            acc[ct][S][1] = __fmaf_rn(__fmul_rn(d1, dwa), c[1], acc[ct][S][1]);
+            acc[ct][S][2] = __fmaf_rn(__fmul_rn(d0, dwb), c[2], acc[ct][S][2]);
+            acc[ct][S][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][S][3]);
+        }
+    };
+    auto step_tile = [&](int jt, auto jt_tag) {
+        constexpr int JT = decltype(jt_tag)::value;
+        constexpr int cur = JT & 1;
+        constexpr int nxt = cur ^ 1;
+        if (jt + 1 < n_tiles) issue_w_tile(nxt, jt + 1);
+        step_sub(cur, 2 * jt, blk_lo, std::integral_constant<int, 2 * JT>{});
+        step_sub(cur, 2 * jt + 1, 2 + blk_lo, std::integral_constant<int, 2 * JT + 1>{});
+        if (jt + 1 < n_tiles) {
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+    };
+    for (int jt0 = 0; jt0 < n_tiles; jt0 += 2) {
+        step_tile(jt0, std::integral_constant<int, 0>{});
+        if (jt0 + 1 < n_tiles) step_tile(jt0 + 1, std::integral_constant<int, 1>{});
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int col = 8 * ct + 2 * t + (q & 1), row = 8 * (q >> 1) + g;
+            const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]), u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
+            smem.part[(col * kRowsPerBlock + row) * 9 + wp] = __fadd_rn(u0, u1);
+        }
+    __syncthreads();
+    for (int idx = tid; idx < 8 * CT * kRowsPerBlock; idx += kThreads) {
+        const int row = idx & (kRowsPerBlock - 1), col = idx / kRowsPerBlock;
+        if (col0 + col >= ncols) continue;
+        const float* p = smem.part + (col * kRowsPerBlock + row) * 9;
+        const float r0 = __fadd_rn(__fadd_rn(p[0], p[4]), __fadd_rn(p[2], p[6]));
+        const float r1 = __fadd_rn(__fadd_rn(p[1], p[5]), __fadd_rn(p[3], p[7]));
+        const int64_t out_col = GROUPED ? (int64_t) (col0 + col) * n_groups + by : (int64_t) (col0 + col);
+        Ysel[out_col * n_out + row0 + row] = __fadd_rn(r0, r1);
+    }
+#else
+    (void) W; (void) W1; (void) X; (void) Y; (void) Y1; (void) n_in; (void) n_out; (void) n_groups;
+    (void) ncols; (void) bx; (void) by; (void) bz; (void) smem;
+    __trap();
+#endif
+}
+
+template <int CT, bool EVICT_FIRST>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_mxfp8_4blk_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, float* __restrict__ Y,
+                     int n_in, int n_out, int ncols) {
+    alignas(16) __shared__ Mx4Smem<CT> smem;
+    mx_mxfp8_4blk_stage<CT, 0, EVICT_FIRST>(W, nullptr, X, Y, nullptr, n_in, n_out, 1, ncols, (int) blockIdx.x, 0,
+                                            (int) blockIdx.y, smem);
+}
+
+template <int CT, bool EVICT_FIRST>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_mxfp8_4blk_grouped_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, float* __restrict__ Y,
+                             int n_in, int n_out, int n_groups, int ncols) {
+    alignas(16) __shared__ Mx4Smem<CT> smem;
+    mx_mxfp8_4blk_stage<CT, 1, EVICT_FIRST>(W, nullptr, X, Y, nullptr, n_in, n_out, n_groups, ncols, (int) blockIdx.x,
+                                            (int) blockIdx.y, (int) blockIdx.z, smem);
+}
+
+template <int CT, bool EVICT_FIRST>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_mxfp8_4blk_pair_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict__ W1,
+                          const uint32_t* __restrict__ X, float* __restrict__ Y0, float* __restrict__ Y1,
+                          int n_in, int n_out, int ncols) {
+    alignas(16) __shared__ Mx4Smem<CT> smem;
+    mx_mxfp8_4blk_stage<CT, 2, EVICT_FIRST>(W0, W1, X, Y0, Y1, n_in, n_out, 1, ncols, (int) blockIdx.x,
+                                            (int) blockIdx.y, (int) blockIdx.z, smem);
+}
+
+// 2-block (256 inputs = 264 B = 33 uint2/row) 2-stage cp.async.ca MXFP8 kernel (8 B aligned, n_in % 256 == 0).
+template <int CT, int MODE>
+__device__ __forceinline__ void mx_mxfp8_2blk_stage(const uint8_t* __restrict__ W, const uint8_t* __restrict__ W1,
+                                                    const uint32_t* __restrict__ X, float* __restrict__ Y,
+                                                    float* __restrict__ Y1, int n_in, int n_out, int n_groups,
+                                                    int ncols, int bx, int by, int bz, Mx2Smem<CT>& smem) {
+    pdl_launch_dependents();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool GROUPED = (MODE == 1);
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int nb = n_in / 32, row0 = bx * kRowsPerBlock, col0 = bz * 8 * CT;
+    const int n_tiles = nb / 8;   // precondition: n_in % 256 == 0
+    const int64_t rb = (int64_t) n_in / 128 * kMxBlock;
+    const uint8_t* Wg = MODE == 2 ? (by ? W1 : W) : (GROUPED ? W + (int64_t) by * n_out * rb : W);
+    float* Ysel = (MODE == 2 && by) ? Y1 : Y;
+    const uint8_t* w_r0 = Wg + (int64_t) (row0 + 2 * wp) * rb;
+    const uint8_t* w_r1 = w_r0 + rb;
+    const int sb = wp & 3, blk = wp >> 2;
+
+    const auto issue_w_tile = [&](int stage, int j) {
+        const int64_t byte_off = (int64_t) j * kMx2BlockBytes;
+        cp_async_ca_8(&smem.w[stage][2 * wp][2 * lane], w_r0 + byte_off + (int64_t) lane * 8);
+        cp_async_ca_8(&smem.w[stage][2 * wp + 1][2 * lane], w_r1 + byte_off + (int64_t) lane * 8);
+        if (lane == 0) {
+            cp_async_ca_8(&smem.w[stage][2 * wp][64], w_r0 + byte_off + 256);
+            cp_async_ca_8(&smem.w[stage][2 * wp + 1][64], w_r1 + byte_off + 256);
+        }
+        cp_async_commit();
+    };
+
+    // Preload immutable weights for tile 0 before waiting on dependent launches.
+    issue_w_tile(0, 0);
+    pdl_wait();
+    const uint32_t* xg[CT];
+    const uint32_t* x0[CT];
+    const uint32_t* x1[CT];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        const int cg = col0 + 8 * ct + g, c0 = col0 + 8 * ct + 2 * t;
+        const int64_t cg_col = GROUPED ? (int64_t) cg * n_groups + by : (int64_t) cg;
+        const int64_t c0_col = GROUPED ? (int64_t) c0 * n_groups + by : (int64_t) c0;
+        const int64_t c1_col = GROUPED ? (int64_t) (c0 + 1) * n_groups + by : (int64_t) (c0 + 1);
+        xg[ct] = cg < ncols ? X + cg_col * nb * 9 : nullptr;
+        x0[ct] = c0 < ncols ? X + c0_col * nb * 9 : nullptr;
+        x1[ct] = c0 + 1 < ncols ? X + c1_col * nb * 9 : nullptr;
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float acc[CT][4][4] = {};
+    constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto step_tile = [&](int j, auto s_tag) {
+        constexpr int S = decltype(s_tag)::value;
+        constexpr int cur = S & 1;
+        constexpr int nxt = cur ^ 1;
+        if (j + 1 < n_tiles) issue_w_tile(nxt, j + 1);
+        const int u = wp + kWarps * j;
+        const uint32_t* ba = smem.w[cur][g] + blk * 33;
+        const uint32_t* bb = smem.w[cur][g + 8] + blk * 33;
+        const uint32_t wa0 = ba[1 + 8 * sb + t], wa1 = ba[1 + 8 * sb + 4 + t];
+        const uint32_t wb0 = bb[1 + 8 * sb + t], wb1 = bb[1 + 8 * sb + 4 + t];
+        uint32_t a0[4], a1[4];
+        a0[0] = mxmma::e4m3x2_half2(wa0); a0[1] = mxmma::e4m3x2_half2(wb0);
+        a0[2] = mxmma::e4m3x2_half2(wa0 >> 16); a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
+        a1[0] = mxmma::e4m3x2_half2(wa1); a1[1] = mxmma::e4m3x2_half2(wb1);
+        a1[2] = mxmma::e4m3x2_half2(wa1 >> 16); a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
+        const float dwa = mxmma::ue8m0_f32((ba[0] >> (8 * sb)) & 0xFFu);
+        const float dwb = mxmma::ue8m0_f32((bb[0] >> (8 * sb)) & 0xFFu);
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            if (ct > 0 && col0 + 8 * ct >= ncols) break;
+            const uint32_t q0 = xg[ct] ? __ldg(xg[ct] + 9 * u + 1 + t) : 0u;
+            const uint32_t q1 = xg[ct] ? __ldg(xg[ct] + 9 * u + 5 + t) : 0u;
+            const float d0 = x0[ct] ? __low2float(*reinterpret_cast<const half2*>(x0[ct] + 9 * u)) : 0.0f;
+            const float d1 = x1[ct] ? __low2float(*reinterpret_cast<const half2*>(x1[ct] + 9 * u)) : 0.0f;
+            float c[4];
+            mxmma::mma_f16_k16(c, a0, mxmma::s8x2_half2(q0), mxmma::s8x2_half2(q0 >> 16), kZero);
+            mxmma::mma_f16_k16(c, a1, mxmma::s8x2_half2(q1), mxmma::s8x2_half2(q1 >> 16), c);
+            acc[ct][S][0] = __fmaf_rn(__fmul_rn(d0, dwa), c[0], acc[ct][S][0]);
+            acc[ct][S][1] = __fmaf_rn(__fmul_rn(d1, dwa), c[1], acc[ct][S][1]);
+            acc[ct][S][2] = __fmaf_rn(__fmul_rn(d0, dwb), c[2], acc[ct][S][2]);
+            acc[ct][S][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][S][3]);
+        }
+        if (j + 1 < n_tiles) {
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+    };
+    for (int j0 = 0; j0 < n_tiles; j0 += 4) {
+        step_tile(j0, std::integral_constant<int, 0>{});
+        if (j0 + 1 < n_tiles) step_tile(j0 + 1, std::integral_constant<int, 1>{});
+        if (j0 + 2 < n_tiles) step_tile(j0 + 2, std::integral_constant<int, 2>{});
+        if (j0 + 3 < n_tiles) step_tile(j0 + 3, std::integral_constant<int, 3>{});
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int col = 8 * ct + 2 * t + (q & 1), row = 8 * (q >> 1) + g;
+            const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]), u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
+            smem.part[(col * kRowsPerBlock + row) * 9 + wp] = __fadd_rn(u0, u1);
+        }
+    __syncthreads();
+    for (int idx = tid; idx < 8 * CT * kRowsPerBlock; idx += kThreads) {
+        const int row = idx & (kRowsPerBlock - 1), col = idx / kRowsPerBlock;
+        if (col0 + col >= ncols) continue;
+        const float* p = smem.part + (col * kRowsPerBlock + row) * 9;
+        const float r0 = __fadd_rn(__fadd_rn(p[0], p[4]), __fadd_rn(p[2], p[6]));
+        const float r1 = __fadd_rn(__fadd_rn(p[1], p[5]), __fadd_rn(p[3], p[7]));
+        const int64_t out_col = GROUPED ? (int64_t) (col0 + col) * n_groups + by : (int64_t) (col0 + col);
+        Ysel[out_col * n_out + row0 + row] = __fadd_rn(r0, r1);
+    }
+#else
+    (void) W; (void) W1; (void) X; (void) Y; (void) Y1; (void) n_in; (void) n_out; (void) n_groups;
+    (void) ncols; (void) bx; (void) by; (void) bz; (void) smem;
+    __trap();
+#endif
+}
+
+template <int CT>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_mxfp8_2blk_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, float* __restrict__ Y,
+                     int n_in, int n_out, int ncols) {
+    alignas(8) __shared__ Mx2Smem<CT> smem;
+    mx_mxfp8_2blk_stage<CT, 0>(W, nullptr, X, Y, nullptr, n_in, n_out, 1, ncols, (int) blockIdx.x, 0,
+                               (int) blockIdx.y, smem);
+}
+
+template <int CT>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_mxfp8_2blk_grouped_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, float* __restrict__ Y,
+                             int n_in, int n_out, int n_groups, int ncols) {
+    alignas(8) __shared__ Mx2Smem<CT> smem;
+    mx_mxfp8_2blk_stage<CT, 1>(W, nullptr, X, Y, nullptr, n_in, n_out, n_groups, ncols, (int) blockIdx.x,
+                               (int) blockIdx.y, (int) blockIdx.z, smem);
+}
+
+template <int CT>
+__global__ void __launch_bounds__(kThreads, CT == 1 ? 4 : 2)
+mx_mxfp8_2blk_pair_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict__ W1,
+                          const uint32_t* __restrict__ X, float* __restrict__ Y0, float* __restrict__ Y1,
+                          int n_in, int n_out, int ncols) {
+    alignas(8) __shared__ Mx2Smem<CT> smem;
+    mx_mxfp8_2blk_stage<CT, 2>(W0, W1, X, Y0, Y1, n_in, n_out, 1, ncols, (int) blockIdx.x,
+                               (int) blockIdx.y, (int) blockIdx.z, smem);
 }
 
 template <class KernelFn>
@@ -393,6 +721,35 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
             return;
         }
     }
+    if constexpr (TY == 46) {
+        if (ct == 1 || ct == 2) {
+            if ((n_in % 512) == 0 && (reinterpret_cast<uintptr_t>(weights) & 15) == 0) {
+                const bool evict = (int64_t) n_out * row_bytes<46>(n_in) >= kL2EvictFirstMinBytes;
+                if (ct == 1) {
+                    if (evict) {
+                        prefer_max_shared(mx_mxfp8_4blk_kernel<1, true>);
+                        launch_pdl(mx_mxfp8_4blk_kernel<1, true>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                    } else {
+                        prefer_max_shared(mx_mxfp8_4blk_kernel<1, false>);
+                        launch_pdl(mx_mxfp8_4blk_kernel<1, false>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                    }
+                } else {
+                    if (evict) launch_pdl(mx_mxfp8_4blk_kernel<2, true>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                    else launch_pdl(mx_mxfp8_4blk_kernel<2, false>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                }
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+                return;
+            }
+            if ((n_in % 256) == 0) {
+                if (ct == 1) launch_pdl(mx_mxfp8_2blk_kernel<1>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                else launch_pdl(mx_mxfp8_2blk_kernel<2>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+                return;
+            }
+        }
+    }
     if (ct == 1) launch_pdl(mx_mmvq_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
     else if (ct == 2) launch_pdl(mx_mmvq_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
     else launch_pdl(mx_mmvq_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
@@ -443,6 +800,41 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
             return;
         }
     }
+    if constexpr (TY == 46) {
+        if (ct == 1 || ct == 2) {
+            if ((n_in % 512) == 0 && (reinterpret_cast<uintptr_t>(weights) & 15) == 0) {
+                const bool evict = (int64_t) n_groups * n_out * row_bytes<46>(n_in) >= kL2EvictFirstMinBytes;
+                if (ct == 1) {
+                    if (evict) {
+                        prefer_max_shared(mx_mxfp8_4blk_grouped_kernel<1, true>);
+                        launch_pdl(mx_mxfp8_4blk_grouped_kernel<1, true>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                    } else {
+                        prefer_max_shared(mx_mxfp8_4blk_grouped_kernel<1, false>);
+                        launch_pdl(mx_mxfp8_4blk_grouped_kernel<1, false>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                    }
+                } else {
+                    if (evict)
+                        launch_pdl(mx_mxfp8_4blk_grouped_kernel<2, true>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                    else
+                        launch_pdl(mx_mxfp8_4blk_grouped_kernel<2, false>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                }
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("native grouped MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+                return;
+            }
+            if ((n_in % 256) == 0) {
+                if (ct == 1)
+                    launch_pdl(mx_mxfp8_2blk_grouped_kernel<1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                else
+                    launch_pdl(mx_mxfp8_2blk_grouped_kernel<2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("native grouped MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+                return;
+            }
+        }
+    }
     if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     else if (ct == 2)
         launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
@@ -470,6 +862,59 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
 void native_bf16_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                               int n_groups, int ncols, void* stream) {
     launch_grouped<30>(weights, x_q8_1, y, n_in, n_out, n_groups, ncols, stream);
+}
+
+void native_mxfp8_mmvq_pair(const void* w0, const void* w1, const void* x_q8_1, float* y0, float* y1,
+                            int n_in, int n_out, int ncols, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0)
+        throw std::invalid_argument("native paired MXFP8 MMVQ requires n_in a positive multiple of 128");
+    if (n_out <= 0 || n_out % kRowsPerBlock != 0)
+        throw std::invalid_argument("native paired MXFP8 MMVQ requires n_out a multiple of 16");
+    if (ncols <= 0) throw std::invalid_argument("native paired MMVQ requires ncols > 0");
+    if (!w0 || !w1 || !x_q8_1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(w0) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(w1) & 7) != 0 || (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 ||
+        (reinterpret_cast<uintptr_t>(y0) & 3) != 0 || (reinterpret_cast<uintptr_t>(y1) & 3) != 0)
+        throw std::invalid_argument("native paired MXFP8 MMVQ: null or misaligned pointer");
+    const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
+    if (ct == 1 || ct == 2) {
+        const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+        const dim3 threads(kThreads);
+        const auto* p0 = static_cast<const uint8_t*>(w0);
+        const auto* p1 = static_cast<const uint8_t*>(w1);
+        const auto* x = static_cast<const uint32_t*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        if ((n_in % 512) == 0 && ((reinterpret_cast<uintptr_t>(w0) | reinterpret_cast<uintptr_t>(w1)) & 15) == 0) {
+            const bool evict = (int64_t) 2 * n_out * row_bytes<46>(n_in) >= kL2EvictFirstMinBytes;
+            if (ct == 1) {
+                if (evict) {
+                    prefer_max_shared(mx_mxfp8_4blk_pair_kernel<1, true>);
+                    launch_pdl(mx_mxfp8_4blk_pair_kernel<1, true>, grid, threads, 0, s, p0, p1, x, y0, y1, n_in, n_out, ncols);
+                } else {
+                    prefer_max_shared(mx_mxfp8_4blk_pair_kernel<1, false>);
+                    launch_pdl(mx_mxfp8_4blk_pair_kernel<1, false>, grid, threads, 0, s, p0, p1, x, y0, y1, n_in, n_out, ncols);
+                }
+            } else {
+                if (evict)
+                    launch_pdl(mx_mxfp8_4blk_pair_kernel<2, true>, grid, threads, 0, s, p0, p1, x, y0, y1, n_in, n_out, ncols);
+                else
+                    launch_pdl(mx_mxfp8_4blk_pair_kernel<2, false>, grid, threads, 0, s, p0, p1, x, y0, y1, n_in, n_out, ncols);
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("native paired MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+            return;
+        }
+        if ((n_in % 256) == 0) {
+            if (ct == 1) launch_pdl(mx_mxfp8_2blk_pair_kernel<1>, grid, threads, 0, s, p0, p1, x, y0, y1, n_in, n_out, ncols);
+            else launch_pdl(mx_mxfp8_2blk_pair_kernel<2>, grid, threads, 0, s, p0, p1, x, y0, y1, n_in, n_out, ncols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("native paired MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+            return;
+        }
+    }
+    launch<46>(w0, x_q8_1, y0, n_in, n_out, ncols, stream);
+    launch<46>(w1, x_q8_1, y1, n_in, n_out, ncols, stream);
 }
 
 }  // namespace basalt::kernels
