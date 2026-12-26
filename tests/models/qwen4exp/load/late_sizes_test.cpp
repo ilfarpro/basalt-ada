@@ -3,6 +3,7 @@
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
@@ -153,7 +154,11 @@ int main() {
     check(budget == 32ull * (22ull << 20), "the graph budget: 22 MiB for each of 32 rows' counts");
     check(sized.batch_graphs == budget && held.batch_graphs == 32 * models::qwen4exp::serve::kBatchGraphBytes, "sized at the budget, held as taken");
     check(sized.solo_graphs == models::qwen4exp::serve::kSoloGraphBytes, "one solo graph set (pooled mode skips home_ss_)");
-    check(sized.first > models::qwen4exp::serve::kPromptLateBytes, "non-elastic KV reserves wide sampler upfront");
+    // the upfront wide-sampler reservation rides on first; its bytes ask CUB for the sort's temp storage, which needs a
+    // live CUDA context, so the equality is the portable form of the reservation check (a GPU-less runner: both sides
+    // are just the prompt reads)
+    check(sized.first == models::qwen4exp::serve::kPromptLateBytes + kernels::sampler_wide_bytes((int) la.n_vocab),
+          "non-elastic KV reserves wide sampler upfront");
     la.elastic_kv = true;
     const generate::LateBytes elastic = generate::late_bytes(la, 32, budget, false);
     check(elastic.first == models::qwen4exp::serve::kPromptLateBytes, "elastic KV defers wide sampler to graph_room");
