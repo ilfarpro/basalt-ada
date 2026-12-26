@@ -12,6 +12,7 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
 #include "models/deepseek41/prefill_plan.hpp"
@@ -42,7 +43,11 @@ struct alignas(32) FusedPlan {
     int32_t ng;
 };
 
-constexpr size_t kFusedPlanBytes = 2 * sizeof(FusedPlan);
+// Per-layer double-buffered plans: enough for every expert of a layer without per-expert host syncs.
+constexpr size_t kFusedPlanCap = 512;
+constexpr size_t kFusedPlanBytes = 2 * kFusedPlanCap * sizeof(FusedPlan);
+constexpr size_t kV8PlanWords = (16 * kFusedPlanCap + 16) & ~size_t(1);
+constexpr size_t kV8PlanBytes = 2 * kV8PlanWords * sizeof(uint32_t);
 
 prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
     prefillp::StqPeerDims pd;
@@ -53,7 +58,7 @@ prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
     pd.max_blob_bytes = d.max_blob_bytes;
     pd.fused_scratch_bytes =
         (d.n_embd > 0 && d.n_ff > 0) ? (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff) : 0;
-    pd.fused_plan_bytes = kFusedPlanBytes;
+    pd.fused_plan_bytes = kFusedPlanBytes + kV8PlanBytes;
     return pd;
 }
 
@@ -68,8 +73,15 @@ uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
 struct StqPeerPrefill::Impl {
     StqPeerPrefill::Dims d{};
     bool open_ = false;
+    bool can_p2p_ = false;
     int64_t chunk_rows_ = 0;
     int main_device = 0, peer_device = 0;
+
+    float* h_ret_ = nullptr;
+    int64_t h_ret_rows_ = 0;
+    bool h_ret_owned_ = false;
+    cudaEvent_t ret_free_ev_ = nullptr;
+    bool ret_free_ev_owned_ = false;
 
     cudaStream_t copy_st_ = nullptr, dq_st_ = nullptr, comp_st_ = nullptr, out_st_ = nullptr;
     cublasHandle_t blas_ = nullptr;
@@ -82,8 +94,11 @@ struct StqPeerPrefill::Impl {
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
     void* d_fused_scr_ = nullptr;
     FusedPlan* d_fused_plan_ = nullptr;
-    FusedPlan* h_fused_plan_[2] = {nullptr, nullptr};   // pinned
-    int32_t* h_tok_[2] = {nullptr, nullptr};           // pinned
+    FusedPlan* h_fused_plan_[2] = {nullptr, nullptr};   // pinned, kFusedPlanCap entries each
+    uint32_t* d_v8_plan_ = nullptr;
+    uint32_t* h_v8_plan_[2] = {nullptr, nullptr};       // pinned, kV8PlanWords each
+    int64_t v8_max_rows_ = 0;
+    int32_t* h_tok_[2] = {nullptr, nullptr};            // pinned
 
     cudaEvent_t x_ready_ev_ = nullptr, x_free_ev_ = nullptr, x_on_peer_ev_ = nullptr, layer_done_ev_ = nullptr;
     cudaEvent_t tok_safe_ev_[2] = {nullptr, nullptr};
@@ -98,13 +113,14 @@ struct StqPeerPrefill::Impl {
     std::condition_variable cv;
     bool stop_ = false, in_flight_ = false;
     std::string worker_err_;
-    uint64_t tok_seq_ = 0, fused_seq_ = 0, blob_seq_ = 0, dq_seq_ = 0, out_seq_ = 0;
-    bool tok_used_[2] = {false, false}, fused_used_[2] = {false, false};
+    uint64_t tok_seq_ = 0, blob_seq_ = 0, dq_seq_ = 0, out_seq_ = 0;
+    bool tok_used_[2] = {false, false}, plan_used_[2] = {false, false};
 
     struct Job {
         const float* x_main = nullptr;
         const uint16_t* x_f16_main = nullptr;
         bool use_f16_x = false;
+        bool use_host_ret = false;
         float* dst_main = nullptr;
         void* main_stream = nullptr;
         int n_tokens = 0;
@@ -189,21 +205,45 @@ struct StqPeerPrefill::Impl {
         chunk_rows_ = std::min<int64_t>(picked, d.max_rows);
 
         // Peer access is opportunistic: where the cards reach each other's memory the copies cross the link directly,
-        // elsewhere the runtime stages them through host memory.
-        auto p2p = [&](int from, int to) {
+        // elsewhere D2H into a portable pinned buffer + main-device H2D avoids CUDA's blocking non-P2P bounce path.
+        auto p2p = [&](int from, int to) -> bool {
             int can = 0;
             OnDevice od(from);
             if (cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can) {
                 const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) {
+                    cudaGetLastError();
+                    return true;
+                }
             }
             cudaGetLastError();   // clear any stale error state
+            return false;
         };
-        p2p(peer_device, main_device);
-        p2p(main_device, peer_device);
+        can_p2p_ = p2p(peer_device, main_device) && p2p(main_device, peer_device);
 
         OnDevice od(peer_device);
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;
+        if (!can_p2p_) {
+            if (d.host_ret != nullptr && d.host_ret_rows > 0) {
+                h_ret_ = d.host_ret;
+                h_ret_rows_ = d.host_ret_rows;
+                h_ret_owned_ = false;
+            } else {
+                void* v = nullptr;
+                const size_t ret_bytes = (size_t) d.max_rows * (size_t) n * sizeof(float);
+                if (cudaHostAlloc(&v, ret_bytes, cudaHostAllocPortable) == cudaSuccess) {
+                    pin_.push_back(v);
+                    h_ret_ = (float*) v;
+                    h_ret_rows_ = d.max_rows;
+                    h_ret_owned_ = true;
+                } else {
+                    cudaGetLastError();
+                    h_ret_ = nullptr;
+                    h_ret_rows_ = 0;
+                    h_ret_owned_ = false;
+                }
+            }
+        }
         bool ok = dv(d_x_, (size_t) d.max_tokens * (size_t) n * 4) &&
                   dv(d_tok_, (size_t) d.max_rows * 4) && dv(d_ident_, (size_t) cr * 4) &&
                   dv(d_xq1_, (size_t) cr * (size_t) n * 2) && dv(d_xq2_, (size_t) cr * (size_t) ff * 2) &&
@@ -213,9 +253,23 @@ struct StqPeerPrefill::Impl {
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
                   dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
-                  dv(d_fused_plan_, kFusedPlanBytes) && pv(h_fused_plan_[0], sizeof(FusedPlan)) &&
-                  pv(h_fused_plan_[1], sizeof(FusedPlan)) && pv(h_tok_[0], (size_t) d.max_rows * 4) &&
+                  dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes) &&
+                  pv(h_fused_plan_[0], kFusedPlanCap * sizeof(FusedPlan)) &&
+                  pv(h_fused_plan_[1], kFusedPlanCap * sizeof(FusedPlan)) &&
+                  pv(h_v8_plan_[0], kV8PlanWords * sizeof(uint32_t)) &&
+                  pv(h_v8_plan_[1], kV8PlanWords * sizeof(uint32_t)) &&
+                  pv(h_tok_[0], (size_t) d.max_rows * 4) &&
                   pv(h_tok_[1], (size_t) d.max_rows * 4);
+        if (ok) {
+            const size_t gu_bytes = (size_t) cr * 2 * (size_t) ff * 4;
+            int64_t lo = 0, hi = std::min<int64_t>(cr, 65535);
+            while (lo < hi) {
+                const int64_t mid = (lo + hi + 1) / 2;
+                if (basalt::kernels::exl3_expert_scratch_bytes(mid, n, ff) <= gu_bytes) lo = mid;
+                else hi = mid - 1;
+            }
+            v8_max_rows_ = lo;
+        }
         // the fused plan's entries write contiguously: the destination rows are 0 .. chunk_rows - 1
         if (ok) {
             std::vector<int32_t> ident((size_t) cr);
@@ -239,6 +293,15 @@ struct StqPeerPrefill::Impl {
         if (ok) {
             OnDevice main_od(main_device);
             ok = cudaEventCreateWithFlags(&x_ready_ev_, cudaEventDisableTiming) == cudaSuccess;
+            if (ok && h_ret_ != nullptr) {
+                if (d.host_ret_free_ev != nullptr) {
+                    ret_free_ev_ = (cudaEvent_t) d.host_ret_free_ev;
+                    ret_free_ev_owned_ = false;
+                } else {
+                    ok = cudaEventCreateWithFlags(&ret_free_ev_, cudaEventDisableTiming) == cudaSuccess;
+                    ret_free_ev_owned_ = ok;
+                }
+            }
         }
         if (ok) ok = cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
         if (!ok) {
@@ -249,8 +312,8 @@ struct StqPeerPrefill::Impl {
         stop_ = false;
         in_flight_ = false;
         worker_err_.clear();
-        tok_seq_ = fused_seq_ = blob_seq_ = dq_seq_ = out_seq_ = 0;
-        tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
+        tok_seq_ = blob_seq_ = dq_seq_ = out_seq_ = 0;
+        tok_used_[0] = tok_used_[1] = plan_used_[0] = plan_used_[1] = false;
         try {
             worker = std::thread([this] { worker_loop(); });
         } catch (...) {
@@ -280,11 +343,18 @@ struct StqPeerPrefill::Impl {
         if (dq_st_) cudaStreamSynchronize(dq_st_);
         if (comp_st_) cudaStreamSynchronize(comp_st_);
         if (out_st_) cudaStreamSynchronize(out_st_);
-        if (x_ready_ev_) {
+        if (x_ready_ev_ || (ret_free_ev_ && ret_free_ev_owned_)) {
             OnDevice main_od(main_device);
-            cudaEventDestroy(x_ready_ev_);
-            x_ready_ev_ = nullptr;
+            if (x_ready_ev_) {
+                cudaEventDestroy(x_ready_ev_);
+                x_ready_ev_ = nullptr;
+            }
+            if (ret_free_ev_ && ret_free_ev_owned_) {
+                cudaEventDestroy(ret_free_ev_);
+            }
         }
+        ret_free_ev_ = nullptr;
+        ret_free_ev_owned_ = false;
         cudaEvent_t evs[] = {x_free_ev_, x_on_peer_ev_, layer_done_ev_, tok_safe_ev_[0], tok_safe_ev_[1],
                              plan_safe_ev_[0], plan_safe_ev_[1], blob_free_ev_[0], blob_free_ev_[1], blob_ready_ev_[0],
                              blob_ready_ev_[1], dq_free_ev_[0], dq_free_ev_[1], dq_ready_ev_[0], dq_ready_ev_[1],
@@ -322,10 +392,19 @@ struct StqPeerPrefill::Impl {
         d_fused_scr_ = nullptr;
         d_fused_plan_ = nullptr;
         h_fused_plan_[0] = h_fused_plan_[1] = nullptr;
+        d_v8_plan_ = nullptr;
+        h_v8_plan_[0] = h_v8_plan_[1] = nullptr;
+        v8_max_rows_ = 0;
         h_tok_[0] = h_tok_[1] = nullptr;
+        can_p2p_ = false;
+        h_ret_ = nullptr;
+        h_ret_rows_ = 0;
+        h_ret_owned_ = false;
+        ret_free_ev_ = nullptr;
+        ret_free_ev_owned_ = false;
         job_ = Job();
         stop_ = in_flight_ = false;
-        tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
+        tok_used_[0] = tok_used_[1] = plan_used_[0] = plan_used_[1] = false;
         worker_err_.clear();
     }
 
@@ -348,12 +427,55 @@ struct StqPeerPrefill::Impl {
         }
     }
 
-    // One expert with at most kFusedRows rows: the fused grouped kernel over the compressed blob, its rows landing
-    // contiguously in d_out_[ob][0 .. n), then one D2Main copy of the block.
-    bool queue_fused(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
-        const int n = d.n_embd;
+    struct V8Batch {
+        size_t plan_off = 0;
+        int ng = 0;
+        int64_t batch_rows = 0;
+        int64_t tok_off0 = 0;
+        int64_t out_off0 = 0;
+        size_t off_start = 0, off_ng = 0, off_vec = 0, off_dn = 0, off_gui = 0, off_di = 0;
+        basalt::kernels::Exl3RateBucket gu_b[32]{};
+        basalt::kernels::Exl3RateBucket d_b[32]{};
+        int n_gu = 0, n_d = 0;
+    };
+
+    bool queue_return(const Job& job, int ob, int64_t dst_row_off, int64_t rows) {
+        const size_t n = (size_t) d.n_embd;
+        const size_t bytes = (size_t) rows * n * sizeof(float);
+        if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
+        if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
+        if (job.use_host_ret) {
+            if (!ck(cudaMemcpyAsync(h_ret_ + (size_t) dst_row_off * n, d_out_[ob], bytes, cudaMemcpyDeviceToHost,
+                                    out_st_),
+                    "copy rows to host"))
+                return false;
+        } else {
+            if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) dst_row_off * n, main_device, d_out_[ob], peer_device,
+                                        bytes, out_st_),
+                    "copy rows to main"))
+                return false;
+        }
+        if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
+        return true;
+    }
+
+    bool queue_v8_batch(const V8Batch& vb, const Job& job) {
+        const int n = d.n_embd, ff = d.n_ff;
+        const int ob = (int) (out_seq_++ & 1);
+        if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
+        uint32_t* const dp = d_v8_plan_ + (size_t) job.tok_slot * kV8PlanWords + vb.plan_off;
+        basalt::kernels::exl3_expert_grouped_v8(
+            n, ff, (const unsigned long long*) dp, (const int32_t*) (dp + vb.off_start),
+            (const int32_t*) (dp + vb.off_ng), d_ident_, d_tok_ + vb.tok_off0, dp + vb.off_vec, dp + vb.off_dn,
+            (const int32_t*) (dp + vb.off_gui), vb.gu_b, vb.n_gu, (const int32_t*) (dp + vb.off_di), vb.d_b, vb.n_d,
+            vb.batch_rows, d_x_, d_gu_, d_out_[ob], comp_st_, job.clamp_limit);
+        return queue_return(job, ob, vb.out_off0, vb.batch_rows);
+    }
+
+    // One expert with at most kFusedRows rows: the fused grouped kernel over the compressed blob, using a
+    // pre-uploaded plan slot in `dplan`, its rows landing contiguously in d_out_[ob][0 .. n), then one D2Main copy.
+    bool queue_fused(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off, FusedPlan* dplan) {
         // a pinned blob crosses to VRAM once; the fused kernel never reads host memory
-        const void* blob_dev = e.blob;
         int blob_slot = -1;
         if (!e.on_peer) {
             if (d.max_blob_bytes == 0 || e.ebytes > d.max_blob_bytes) {
@@ -367,39 +489,16 @@ struct StqPeerPrefill::Impl {
                     "stage blob"))
                 return false;
             if (!ck(cudaEventRecord(blob_ready_ev_[b], copy_st_), "record blob_ready")) return false;
-            blob_dev = d_blob_[b];
         }
-        // one double-buffered plan slot per expert: never refill a slot the products have not consumed
-        const int b = (int) (fused_seq_++ & 1);
-        if (fused_used_[b] && !ck(cudaEventSynchronize(plan_safe_ev_[b]), "wait plan_safe")) return false;
-        fused_used_[b] = true;
-        FusedPlan& hp = *h_fused_plan_[b];
-        hp.ptr = (unsigned long long) blob_dev;
-        hp.start[0] = 0;
-        hp.start[1] = e.n;
-        hp.ng = 1;
-        if (!ck(cudaMemcpyAsync(d_fused_plan_ + b, h_fused_plan_[b], sizeof(FusedPlan), cudaMemcpyHostToDevice,
-                                comp_st_),
-                "upload fused plan"))
-            return false;
         const int ob = (int) (out_seq_++ & 1);
         if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(comp_st_, blob_ready_ev_[blob_slot], 0), "comp wait blob"))
             return false;
-        FusedPlan* const dp = d_fused_plan_ + b;
-        basalt::kernels::exl3_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
-                                             d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
-        if (!ck(cudaEventRecord(plan_safe_ev_[b], comp_st_), "record plan_safe")) return false;
+        basalt::kernels::exl3_expert_grouped(e.L, &dplan->ptr, dplan->start, &dplan->ng, d_ident_, d_tok_ + tok_off, 1,
+                                             e.n, d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], comp_st_), "record blob_free"))
             return false;
-        if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
-        if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
-        if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) e.out_off * (size_t) n, main_device, d_out_[ob],
-                                    peer_device, (size_t) e.n * (size_t) n * sizeof(float), out_st_),
-                "copy rows to main"))
-            return false;
-        if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
-        return true;
+        return queue_return(job, ob, e.out_off, e.n);
     }
 
     // One expert with more than kFusedRows rows: FP16 dequant on dq_st_, clamped-SwiGLU GEMMs on comp_st_ in row
@@ -456,13 +555,7 @@ struct StqPeerPrefill::Impl {
                 failc("down GEMM");
                 return false;
             }
-            if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
-            if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
-            if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) (e.out_off + r0) * (size_t) n, main_device, d_out_[ob],
-                                        peer_device, (size_t) nc * (size_t) n * sizeof(float), out_st_),
-                    "copy rows to main"))
-                return false;
-            if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
+            if (!queue_return(job, ob, e.out_off + r0, nc)) return false;
         }
         if (!ck(cudaEventRecord(dq_free_ev_[dq], comp_st_), "record dq_free")) return false;
         return true;
@@ -491,17 +584,226 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaEventRecord(x_on_peer_ev_, copy_st_), "record x_on_peer")) return;
         if (!ck(cudaEventRecord(tok_safe_ev_[job.tok_slot], copy_st_), "record tok_safe")) return;
         if (!ck(cudaStreamWaitEvent(comp_st_, x_on_peer_ev_, 0), "comp wait x_on_peer")) return;
+        if (job.use_host_ret && ret_free_ev_ &&
+            !ck(cudaStreamWaitEvent(out_st_, ret_free_ev_, 0), "out wait ret_free"))
+            return;
         if (cublasSetStream(blas_, comp_st_) != CUBLAS_STATUS_SUCCESS) {
             failc("cublasSetStream");
             return;
         }
-        int64_t tok_off = 0;
-        for (const StqPeerPrefill::Expert& e : job.experts) {
-            const bool ok = e.n <= kFusedRows ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off);
-            if (!ok) return;
-            tok_off += e.n;
+        const int slot = job.tok_slot;
+        // Double-buffered per-layer plan staging: synchronize once per layer for L+2 reuse instead of per expert.
+        if (plan_used_[slot] && !ck(cudaEventSynchronize(plan_safe_ev_[slot]), "wait plan_safe")) return;
+        plan_used_[slot] = true;
+
+        const size_t n_ex = job.experts.size();
+        std::vector<int64_t> tok_offs(n_ex, 0);
+        for (size_t i = 1; i < n_ex; ++i) tok_offs[i] = tok_offs[i - 1] + job.experts[i - 1].n;
+
+        // Batch contiguous on_peer small runs (length >= 2) into multi-rate exl3_expert_grouped_v8 launches.
+        std::vector<uint8_t> batched(n_ex, 0);
+        std::vector<V8Batch> v8_batches;
+        uint32_t* const hv8 = h_v8_plan_[slot];
+        size_t plan_off = 0;
+        if (v8_max_rows_ >= kFusedRows) {
+            const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n, d.n_ff);
+            for (size_t i = 0; i < n_ex;) {
+                const StqPeerPrefill::Expert& ei = job.experts[i];
+                if (!ei.on_peer || ei.n > kFusedRows) {
+                    ++i;
+                    continue;
+                }
+                size_t run_end = i + 1;
+                while (run_end < n_ex) {
+                    const StqPeerPrefill::Expert& prev = job.experts[run_end - 1];
+                    const StqPeerPrefill::Expert& cur = job.experts[run_end];
+                    if (!cur.on_peer || cur.n > kFusedRows || cur.out_off != prev.out_off + prev.n) break;
+                    ++run_end;
+                }
+                for (size_t b0 = i; b0 < run_end;) {
+                    size_t b1 = b0;
+                    int64_t batch_rows = 0;
+                    int gu_types[32], d_types[32];
+                    int n_gu_t = 0, n_d_t = 0;
+                    while (b1 < run_end) {
+                        const StqPeerPrefill::Expert& ec = job.experts[b1];
+                        if (batch_rows + ec.n > v8_max_rows_) break;
+                        bool gu_seen = false, d_seen = false;
+                        for (int k = 0; k < n_gu_t; ++k)
+                            if (gu_types[k] == ec.L.gu_type) { gu_seen = true; break; }
+                        for (int k = 0; k < n_d_t; ++k)
+                            if (d_types[k] == ec.L.d_type) { d_seen = true; break; }
+                        if ((!gu_seen && n_gu_t >= 32) || (!d_seen && n_d_t >= 32)) break;
+                        if (!gu_seen) gu_types[n_gu_t++] = ec.L.gu_type;
+                        if (!d_seen) d_types[n_d_t++] = ec.L.d_type;
+                        batch_rows += ec.n;
+                        ++b1;
+                    }
+                    const int ng = (int) (b1 - b0);
+                    if (ng < 2) {
+                        ++b0;
+                        continue;
+                    }
+                    // Layout: [ptr(2*ng) | gstart(ng+1) | ng(1) | vec_off(ng) | dn_off(ng) | gu_idx(ng) | d_idx(ng)]
+                    const size_t off_start = 2 * (size_t) ng;
+                    const size_t off_ng = off_start + (size_t) ng + 1;
+                    const size_t off_vec = off_ng + 1;
+                    const size_t off_dn = off_vec + (size_t) ng;
+                    const size_t off_gui = off_dn + (size_t) ng;
+                    const size_t off_di = off_gui + (size_t) ng;
+                    const size_t total_words = off_di + (size_t) ng;
+                    if (plan_off + total_words > kV8PlanWords) {
+                        b0 = b1;
+                        continue;
+                    }
+                    std::vector<unsigned long long> ptr((size_t) ng);
+                    std::vector<int32_t> gstart((size_t) ng + 1);
+                    std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
+                    std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
+                    std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
+                    int32_t row_cur = 0;
+                    for (int g = 0; g < ng; ++g) {
+                        const StqPeerPrefill::Expert& ec = job.experts[b0 + (size_t) g];
+                        ptr[(size_t) g] = (unsigned long long) ec.blob;
+                        gstart[(size_t) g] = row_cur;
+                        row_cur += ec.n;
+                        vec_off[(size_t) g] = (uint32_t) (ec.L.bytes - vec_bytes);
+                        dn_off[(size_t) g] = (uint32_t) ec.L.down_off;
+                    }
+                    gstart[(size_t) ng] = row_cur;
+                    V8Batch vb;
+                    vb.plan_off = plan_off;
+                    vb.ng = ng;
+                    vb.batch_rows = batch_rows;
+                    vb.tok_off0 = tok_offs[b0];
+                    vb.out_off0 = job.experts[b0].out_off;
+                    vb.off_start = off_start;
+                    vb.off_ng = off_ng;
+                    vb.off_vec = off_vec;
+                    vb.off_dn = off_dn;
+                    vb.off_gui = off_gui;
+                    vb.off_di = off_di;
+                    int gpos = 0, dpos = 0;
+                    for (int g0 = 0; g0 < ng; ++g0) {
+                        if (!gdone[(size_t) g0]) {
+                            const int t = job.experts[b0 + (size_t) g0].L.gu_type;
+                            const int off = gpos;
+                            for (int g = g0; g < ng; ++g)
+                                if (!gdone[(size_t) g] && job.experts[b0 + (size_t) g].L.gu_type == t) {
+                                    gdone[(size_t) g] = 1;
+                                    gu_idx[(size_t) gpos++] = g;
+                                }
+                            vb.gu_b[vb.n_gu++] = {t, off, gpos - off, job.experts[b0 + (size_t) g0].L.up_off};
+                        }
+                        if (!ddone[(size_t) g0]) {
+                            const int t = job.experts[b0 + (size_t) g0].L.d_type;
+                            const int off = dpos;
+                            for (int g = g0; g < ng; ++g)
+                                if (!ddone[(size_t) g] && job.experts[b0 + (size_t) g].L.d_type == t) {
+                                    ddone[(size_t) g] = 1;
+                                    d_idx[(size_t) dpos++] = g;
+                                }
+                            vb.d_b[vb.n_d++] = {t, off, dpos - off, 0};
+                        }
+                    }
+                    uint32_t* const hp = hv8 + plan_off;
+                    std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
+                    std::memcpy(hp + off_start, gstart.data(), ((size_t) ng + 1) * sizeof(int32_t));
+                    hp[off_ng] = (uint32_t) ng;
+                    std::memcpy(hp + off_vec, vec_off.data(), (size_t) ng * sizeof(uint32_t));
+                    std::memcpy(hp + off_dn, dn_off.data(), (size_t) ng * sizeof(uint32_t));
+                    std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
+                    std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
+                    plan_off = (plan_off + total_words + 1) & ~size_t(1);
+                    v8_batches.push_back(vb);
+                    for (size_t k = b0; k < b1; ++k) batched[k] = 1;
+                    b0 = b1;
+                }
+                i = run_end;
+            }
         }
-        // the activations are free once the products have run; the peer's row copies complete the layer
+
+        // Interleave RAM (!on_peer) and remaining peer-resident experts 1:1, starting with RAM so copy_st_
+        // saturates H2D while dq_st_/comp_st_ execute peer-resident work.
+        std::vector<size_t> rem_ram, rem_peer;
+        rem_ram.reserve(n_ex);
+        rem_peer.reserve(n_ex);
+        for (size_t i = 0; i < n_ex; ++i) {
+            if (batched[i]) continue;
+            if (job.experts[i].on_peer) rem_peer.push_back(i);
+            else rem_ram.push_back(i);
+        }
+        std::vector<size_t> order;
+        order.reserve(rem_ram.size() + rem_peer.size());
+        size_t ri = 0, pi = 0;
+        while (ri < rem_ram.size() || pi < rem_peer.size()) {
+            if (ri < rem_ram.size()) order.push_back(rem_ram[ri++]);
+            if (pi < rem_peer.size()) order.push_back(rem_peer[pi++]);
+        }
+
+        // Pre-populate single-expert fused plans using the exact blob_seq_ slot each !on_peer expert will use.
+        std::vector<FusedPlan> fused_plans;
+        fused_plans.reserve(order.size());
+        uint64_t plan_blob_seq = blob_seq_;
+        for (size_t idx : order) {
+            const StqPeerPrefill::Expert& e = job.experts[idx];
+            const void* blob_dev = e.blob;
+            if (!e.on_peer) blob_dev = d_blob_[plan_blob_seq++ & 1];
+            if (e.n <= kFusedRows) {
+                FusedPlan fp;
+                fp.ptr = (unsigned long long) blob_dev;
+                fp.start[0] = 0;
+                fp.start[1] = e.n;
+                fp.ng = 1;
+                fused_plans.push_back(fp);
+            }
+        }
+
+        // Upload v8 and initial single-fused plan slices once for the layer.
+        if (plan_off > 0) {
+            if (!ck(cudaMemcpyAsync(d_v8_plan_ + (size_t) slot * kV8PlanWords, hv8,
+                                    plan_off * sizeof(uint32_t), cudaMemcpyHostToDevice, comp_st_),
+                    "upload v8 plans"))
+                return;
+        }
+        size_t fused_cursor = 0;
+        const size_t init_fused = std::min(fused_plans.size(), kFusedPlanCap);
+        if (init_fused > 0) {
+            std::memcpy(h_fused_plan_[slot], fused_plans.data(), init_fused * sizeof(FusedPlan));
+            if (!ck(cudaMemcpyAsync(d_fused_plan_ + (size_t) slot * kFusedPlanCap, h_fused_plan_[slot],
+                                    init_fused * sizeof(FusedPlan), cudaMemcpyHostToDevice, comp_st_),
+                    "upload fused plans"))
+                return;
+        }
+
+        for (const V8Batch& vb : v8_batches) {
+            if (!queue_v8_batch(vb, job)) return;
+        }
+        size_t fused_idx = 0;
+        for (size_t idx : order) {
+            const StqPeerPrefill::Expert& e = job.experts[idx];
+            bool ok = false;
+            if (e.n <= kFusedRows) {
+                if (fused_idx == kFusedPlanCap) {
+                    if (!ck(cudaStreamSynchronize(comp_st_), "flush fused plans")) return;
+                    fused_cursor += kFusedPlanCap;
+                    const size_t chunk = std::min(fused_plans.size() - fused_cursor, kFusedPlanCap);
+                    std::memcpy(h_fused_plan_[slot], fused_plans.data() + fused_cursor, chunk * sizeof(FusedPlan));
+                    if (!ck(cudaMemcpyAsync(d_fused_plan_ + (size_t) slot * kFusedPlanCap, h_fused_plan_[slot],
+                                            chunk * sizeof(FusedPlan), cudaMemcpyHostToDevice, comp_st_),
+                            "upload fused plans"))
+                        return;
+                    fused_idx = 0;
+                }
+                FusedPlan* const dplan = d_fused_plan_ + (size_t) slot * kFusedPlanCap + fused_idx++;
+                ok = queue_fused(e, job, tok_offs[idx], dplan);
+            } else {
+                ok = queue_large(e, job, tok_offs[idx]);
+            }
+            if (!ok) return;
+        }
+        // the plans and activations are free once the products have run; the peer's row copies complete the layer
+        if (!ck(cudaEventRecord(plan_safe_ev_[slot], comp_st_), "record plan_safe")) return;
         if (!ck(cudaEventRecord(x_free_ev_, comp_st_), "record x_free")) return;
         if (!ck(cudaEventRecord(layer_done_ev_, out_st_), "record layer_done")) return;
     }
@@ -589,15 +891,17 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
         off += e.n;
     }
     bool any_fused = false;
+    bool contiguous = true;
+    int64_t exp_off = 0;
     for (const Expert& e : experts) {
-        if (e.n <= kFusedRows) {
-            any_fused = true;
-            break;
-        }
+        if (e.n <= kFusedRows) any_fused = true;
+        if (e.out_off != exp_off) contiguous = false;
+        exp_off += e.n;
     }
     m->job_.x_main = x_main;
     m->job_.x_f16_main = x_f16_main;
     m->job_.use_f16_x = (x_f16_main != nullptr && !any_fused);
+    m->job_.use_host_ret = (!m->can_p2p_ && m->h_ret_ != nullptr && total <= m->h_ret_rows_ && contiguous);
     m->job_.dst_main = dst_main;
     m->job_.main_stream = main_stream;
     m->job_.n_tokens = n_tokens;
@@ -611,7 +915,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     return true;
 }
 
-bool StqPeerPrefill::join(void* main_stream, std::string& err) {
+bool StqPeerPrefill::join(void* main_stream, std::string& err, void* copy_stream) {
     Impl* const m = m_;
     if (!m->open_) {
         err = "deepseek41: stq peer prefill: not open";
@@ -626,6 +930,35 @@ bool StqPeerPrefill::join(void* main_stream, std::string& err) {
         }
     }
     OnDevice od(m->main_device);
+    if (m->job_.use_host_ret) {
+        cudaStream_t st_main = (cudaStream_t) main_stream;
+        cudaStream_t st_h2d = copy_stream ? (cudaStream_t) copy_stream : st_main;
+        cudaError_t e = cudaStreamWaitEvent(st_h2d, m->layer_done_ev_, 0);
+        if (e != cudaSuccess) {
+            err = std::string("deepseek41: stq peer prefill: ordering host-return H2D failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        const size_t bytes = (size_t) m->job_.tok_rows * (size_t) m->d.n_embd * sizeof(float);
+        e = cudaMemcpyAsync(m->job_.dst_main, m->h_ret_, bytes, cudaMemcpyHostToDevice, st_h2d);
+        if (e != cudaSuccess) {
+            err = std::string("deepseek41: stq peer prefill: host-return H2D copy failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        e = cudaEventRecord(m->ret_free_ev_, st_h2d);
+        if (e != cudaSuccess) {
+            err = std::string("deepseek41: stq peer prefill: recording ret_free failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (st_h2d != st_main) {
+            e = cudaStreamWaitEvent(st_main, m->ret_free_ev_, 0);
+            if (e != cudaSuccess) {
+                err = std::string("deepseek41: stq peer prefill: ordering main stream behind host-return failed: ") +
+                      cudaGetErrorString(e);
+                return false;
+            }
+        }
+        return true;
+    }
     const cudaError_t e = cudaStreamWaitEvent((cudaStream_t) main_stream, m->layer_done_ev_, 0);
     if (e != cudaSuccess) {
         err = std::string("deepseek41: stq peer prefill: ordering the main stream failed: ") + cudaGetErrorString(e);

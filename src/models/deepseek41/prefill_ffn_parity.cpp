@@ -216,17 +216,19 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     }
     constexpr int T2 = 96;
     constexpr float kLimit2 = 10.0f;
-    // six experts mixing PAIR1 rates 24/28/36: small fused rows (8, 24, 16) and large GEMM rows (64, 128, 32),
-    // blobs on the peer card and in pinned RAM
+    // Nine experts mixing PAIR1 rates 24/28/36: three contiguous on_peer small experts (batched v8),
+    // two non-contiguous !on_peer small experts (multi-slot FusedPlan), and large GEMM experts on both sides.
     const auto p1 = [](int n) { return kc::kStqPairTypeBase + (n - 24) / 2; };
     struct PExp {
         int gu_t, d_t, rows;
         bool on_peer;
     };
-    const PExp pex[6] = {
-        {p1(24), p1(24), 8, true},    {p1(28), p1(28), 24, false}, {p1(36), p1(24), 64, true},
-        {p1(24), p1(36), 128, false}, {p1(36), p1(36), 16, false}, {p1(28), p1(28), 32, true},
+    const PExp pex[] = {
+        {p1(24), p1(24), 8, true},    {p1(28), p1(28), 24, true},  {p1(36), p1(24), 12, true},
+        {p1(28), p1(28), 20, false},  {p1(36), p1(24), 64, true},  {p1(24), p1(36), 128, false},
+        {p1(36), p1(36), 16, false},  {p1(28), p1(28), 32, true},  {p1(24), p1(28), 48, false},
     };
+    constexpr int kPeerExp = (int) (sizeof(pex) / sizeof(pex[0]));
     std::mt19937 rng2(4321);
     std::uniform_int_distribution<int> byte_d(0, 255);
     std::uniform_real_distribution<float> scale_d(0.25f, 4.0f);
@@ -238,10 +240,10 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         std::vector<int32_t> tok;
         int64_t row_off = 0;
     };
-    std::vector<PE> pes(6);
+    std::vector<PE> pes(kPeerExp);
     int64_t total_rows = 0;
     uint64_t max_blob = 0;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kPeerExp; ++i) {
         PE& pe = pes[(size_t) i];
         pe.L = kg::exl3_expert_layout(pex[i].gu_t, pex[i].d_t, H, FF);
         pe.blob.resize(pe.L.bytes);
@@ -292,7 +294,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     void* fused_scr2 = nullptr;
     check(cudaMalloc(&fused_scr2, kg::exl3_expert_scratch_bytes(24, H, FF)), "peer test fused scratch");
     const float one = 1.0f, zero = 0.0f;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kPeerExp; ++i) {
         const PE& pe = pes[(size_t) i];
         const int rows = pex[i].rows;
         uint8_t* blob0 = nullptr;
@@ -355,7 +357,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         check(cudaGetDeviceProperties(&p1, 1), "dev 1 props");
         const bool same_cc = (p0.major == p1.major && p0.minor == p1.minor);
         std::vector<StqPeerPrefill::Expert> pex_meta;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < kPeerExp; ++i) {
             const PE& pe = pes[(size_t) i];
             StqPeerPrefill::Expert xe;
             xe.blob = pex[i].on_peer ? pe.peer_blob : pe.pin_blob;

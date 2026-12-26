@@ -153,6 +153,13 @@ int main() {
         const StqPeerSplit s4 =
             plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
         CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+        // 5) Asymmetric 4080S (26.3 GB/s) + 5060 Ti (14.1 GB/s) at T=4096 hands peer a balanced RAM share
+        std::vector<StqPeerItem> peer_100(100, {100, blob});
+        std::vector<StqPeerItem> ram_220(220, {100, blob});
+        const StqPeerSplit s5 = plan_stq_peer_split(26.3e9, 14.1e9, 2.1e6, 1.5e6, 4096, 5120, 24, false, 0.0, 0.0,
+                                                    peer_100, ram_220);
+        CHECK(s5.pull_from_peer == 0);
+        CHECK(s5.give_from_ram >= 65 && s5.give_from_ram <= 110);
     }
 
     // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
@@ -186,6 +193,25 @@ int main() {
         bad.max_tokens = 0;
         CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
         CHECK(stq_peer_reserve_bytes(bad) == 0);
+    }
+
+    // STQ workspace sizing avoids MMQ R-row over-allocation and keeps a 4096-token chunk inside 3200 MiB (with kStqMargin)
+    // at DeepSeek V4.1 STQ geometry so 2-slot 262k context stays at 4096 instead of falling back to 2048.
+    {
+        Dims stq_d;
+        stq_d.n_embd = 5120;
+        stq_d.n_used = 8;
+        stq_d.n_expert = 384;
+        stq_d.n_ff_exp = 2304;
+        stq_d.engram_cols = 8 * 256;
+        stq_d.expert_blob_bytes = 11ull << 20;
+        stq_d.stq_dq_bytes = 167ull << 20;
+        stq_d.attn_fixed_bytes = 524ull << 20;
+
+        Dims mmq_d = stq_d;
+        mmq_d.stq_dq_bytes = 0;
+        CHECK(fixed_bytes(stq_d, 4096) < fixed_bytes(mmq_d, 4096));
+        CHECK(chunk_bytes(stq_d, 4096, kLong) + kStqMargin <= (3200ull << 20));
     }
 
     if (g_fail) return 1;

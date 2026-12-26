@@ -24,6 +24,9 @@ public:
         int64_t max_rows = 0;             // max total rows peer may compute in one layer
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
+        float* host_ret = nullptr;        // optional shared portable pinned return buffer (non-P2P)
+        int64_t host_ret_rows = 0;        // row capacity of host_ret
+        void* host_ret_free_ev = nullptr; // optional cudaEvent_t on main_device guarding host_ret reuse
     };
 
     struct Expert {
@@ -65,9 +68,10 @@ public:
              float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
-    /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.
+    /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent` (or, on non-P2P host-return,
+    /// stages the contiguous host buffer back to `dst_main` on `copy_stream` or `main_stream`).
     /// Returns false with `err` if any CUDA/cuBLAS call failed on the worker.
-    bool join(void* main_stream, std::string& err);
+    bool join(void* main_stream, std::string& err, void* copy_stream = nullptr);
 
 private:
     struct Impl;

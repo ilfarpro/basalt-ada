@@ -33,6 +33,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
+    if (stq_peer_ret_ev_) cudaEventDestroy(stq_peer_ret_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
     for (void* p : dev_) cudaFree(p);
@@ -68,16 +69,27 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
-    // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
-    const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
-    const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                              has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+    // For pure STQ/EXL3 packs size xq1_/xq2_/gu_ for kStqChunkRows FP16 and kSharedRows MMQ sub-chunks only.
+    size_t xq1_bytes = 0, xq2_bytes = 0, gu_bytes = 0;
+    if (all_stq_) {
+        const int64_t engram_cols = (int64_t) m_.pack().engram.hash.n_cols() * 256;
+        const int64_t nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
+        xq1_bytes = std::max<size_t>((size_t) kStqChunkRows * n * 2,
+                                     mmq::q8_bytes(kSharedRows, std::max<int64_t>(g_.n_embd, engram_cols)));
+        xq2_bytes = std::max<size_t>((size_t) kStqChunkRows * ff * 2, mmq::q8_bytes(kSharedRows, nf));
+        gu_bytes = std::max<size_t>((size_t) kStqChunkRows * 2 * ff * 4, (size_t) kSharedRows * 2 * (size_t) nf * 4);
+    } else {
+        xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                     has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+        xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                     has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+        gu_bytes = R * 2 * ff * 4;
+    }
+    xq1_bytes_ = xq1_bytes;
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
-    const size_t gu_bytes = R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
@@ -164,6 +176,31 @@ bool PrefillFfnImpl::init(std::string& err) {
             if (!layer_is_exl3(e)) continue;
             for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
         }
+        bool any_non_p2p = false;
+        for (size_t c = 0; c < tier_->peers().size(); ++c) {
+            const int pdev = tier_->peers()[c]->device();
+            int can_01 = 0, can_10 = 0;
+            if (cudaDeviceCanAccessPeer(&can_01, device_, pdev) != cudaSuccess || !can_01 ||
+                cudaDeviceCanAccessPeer(&can_10, pdev, device_) != cudaSuccess || !can_10) {
+                any_non_p2p = true;
+                cudaGetLastError();
+            }
+        }
+        if (any_non_p2p) {
+            void* v = nullptr;
+            const size_t ret_bytes = E * n * sizeof(float);
+            if (cudaHostAlloc(&v, ret_bytes, cudaHostAllocPortable) == cudaSuccess) {
+                pinned_.push_back(v);
+                stq_peer_ret_ = (float*) v;
+                if (cudaEventCreateWithFlags(&stq_peer_ret_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    stq_peer_ret_ = nullptr;
+                    stq_peer_ret_ev_ = nullptr;
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
         stq_peers_.resize(tier_->peers().size());
         for (size_t c = 0; c < tier_->peers().size(); ++c) {
             StqPeerPrefill::Dims dims;
@@ -175,6 +212,9 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            dims.host_ret = stq_peer_ret_;
+            dims.host_ret_rows = stq_peer_ret_ ? (int64_t) E : 0;
+            dims.host_ret_free_ev = stq_peer_ret_ev_;
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {
@@ -461,7 +501,7 @@ void PrefillFfnImpl::set_split_share(prefill::PeerShare* share, const prefill::S
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(type, rows) || mmq::q8_bytes(kSharedRows, cols) > mmq::q8_bytes(max_rows_, g_.n_embd)) return false;
+    if (!mmq::fits(type, rows) || mmq::q8_bytes(kSharedRows, cols) > xq1_bytes_) return false;
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
         const int32_t b[2] = {0, nc};

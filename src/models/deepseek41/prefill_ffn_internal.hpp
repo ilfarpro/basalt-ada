@@ -244,6 +244,7 @@ private:
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
+    size_t xq1_bytes_ = 0;
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
@@ -264,6 +265,8 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    float* stq_peer_ret_ = nullptr;
+    cudaEvent_t stq_peer_ret_ev_ = nullptr;
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

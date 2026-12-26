@@ -406,7 +406,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
-        if (!sp->join(st, err)) return false;
+        if (!sp->join(st, err, copy_)) return false;
         pj.disarm();
     }
     cudaEventRecord(h_done_[buf], st);

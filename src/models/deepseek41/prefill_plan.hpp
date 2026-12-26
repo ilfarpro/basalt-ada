@@ -16,6 +16,7 @@ constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps a
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+constexpr uint64_t kStqMargin = 512ull << 20;      // left free after a long STQ prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
@@ -77,11 +78,21 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
+    if (d.stq_dq_bytes > 0) {
+        // STQ/EXL3 packs run FP16 sub-chunks (kStqChunkRows = 2048) and 1024-token shared/engram MMQ sub-chunks,
+        // staging one expert per ring slot instead of MMQ's R-row buffers and kStageExperts = 32.
+        constexpr uint64_t kCr = 2048ull;
+        constexpr uint64_t kSh = 1024ull;
+        const uint64_t cols = (uint64_t) std::max<int64_t>(d.n_embd, d.engram_cols);
+        const uint64_t xq1 = std::max<uint64_t>(kCr * (uint64_t) d.n_embd * 2, kSh * cols * 36 / 32);
+        const uint64_t xq2 = std::max<uint64_t>(kCr * (uint64_t) d.n_ff_exp * 2,
+                                                kSh * (uint64_t) d.n_ff_exp * 36 / 32);
+        const uint64_t gu = kCr * (uint64_t) d.n_ff_exp * 8;
+        return xq1 + xq2 + gu + 2 * (d.expert_blob_bytes + R * 4) + d.attn_fixed_bytes + d.stq_dq_bytes;
+    }
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
-    const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * (uint64_t) kStageExperts + R * 4) +
+           d.attn_fixed_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
@@ -175,11 +186,11 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     const double out_row = 4.0 * (double) n_embd;
     const double inv_r0 = 1.0 / rows0, inv_r1 = 1.0 / rows1;
     const double p2p_raw = std::min(link0, link1);
-    const double inv_l0 = 1.0 / (0.70 * link0);
-    const double inv_l1_rx = 1.0 / (0.55 * link1);
-    const double inv_p2p_out = 1.0 / (0.35 * p2p_raw);
+    const double inv_l0 = 1.0 / (0.90 * link0);
+    const double inv_l1_rx = 1.0 / (0.90 * link1);
+    const double inv_p2p_out = 1.0 / (0.85 * p2p_raw);
     const double x_bytes = (double) n_tokens * (double) n_embd * (peer_f16_ok ? 2.0 : 4.0);
-    const double t_x_base = x_bytes / (0.70 * p2p_raw);
+    const double t_x_base = x_bytes / (0.90 * p2p_raw);
 
     double m_work0 = main_work, m_ram_b0 = main_bytes;
     for (const StqPeerItem& it : ram_items) {
