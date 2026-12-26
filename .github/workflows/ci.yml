@@ -238,11 +238,13 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
+      # uv.lock's packages into the interpreter the configure names for the tests (--inexact keeps pip itself); uv on
+      # PATH is also what the build's python_env target runs
       - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ env.pythonLocation }}
+        run: python -m pip install uv==0.12.19 && uv sync --locked --inexact
 
       - name: Configure
         run: >
@@ -287,11 +289,13 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
+      # uv.lock's packages into the interpreter the configure names for the tests (--inexact keeps pip itself); uv on
+      # PATH is also what the build's python_env target runs
       - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ env.pythonLocation }}
+        run: python -m pip install uv==0.12.19 && uv sync --locked --inexact
 
       - name: Configure
         run: >
