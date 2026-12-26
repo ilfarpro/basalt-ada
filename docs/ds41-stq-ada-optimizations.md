@@ -174,3 +174,35 @@ Companion benchmark log to [ds41-stq-ada-audit.md](ds41-stq-ada-audit.md) (§1�
 
 - *Sanity note:* Decode shifts track `mean_t` jitter (`conv` `3.028 → 2.862`, `struct` `6.559 → 6.632`, `prose` `2.462 → 2.489`); zero decode regression. `B1/B2` ran 2 chunks (`8192` + `7242`) with `3/3` peers open (`0` reduce at `cap = 8192` because `d_acc_` exceeds peer VRAM slack; `3/3` reduce active at `cap = 512`), `16` main pre-stage slots, `~669 ms` non-GPU overhead (`B2`: `2502 + 3534 ms` GPU vs `6705 ms` total).
 - **2-slot 262k `pp65536` (`5ee6a67453`, `--vram-reserve-mib 64 --peer-reserve-mib 64 --max-context 262144 --max-running 2`, `4833` total / `320` primary / `1515, 1508, 1490` peer / `99.6 GiB` RAM / `0` SSD, `0` warnings; `/tmp/ds41-stq-pp2/pp64k_2slot_final.json`):** **`2784.98 tok/s` engine (`2777.02` wall, `22.14 s` for `61,665` tok)** — **`+47.6%`** vs Stage 1 (`1886.6`), **`+116.1%`** vs baseline (`1288.5`); steady 8192-tok chunks `ffn 1667–1693 ms`, `attn 736–790 ms`, `2493–2547 ms/pass`.
+
+## Opt 8: Defer `stq_pre_blobs_`, Overlap `stq_h_x_` D2H & Gate Non-P2P Reduce (`31e99fbc7`, 2026-12-26)
+- **Root causes (from live 2-slot `262k` serve `engine.log` showing `1583–1660 tok/s` vs `2785 tok/s` bench):**
+  1. `PrefillFfnImpl::init()` allocated 16 opportunistic `stq_pre_blobs_` (~`171 MiB`) before `PrefillImpl` / `open_batch` allocations and `make_prefill_fit()`'s margin check, silently forcing `chunk cap 8192 → 4096` once 2-slot KV grew past ~`90k` tokens.
+  2. Non-P2P `stq_h_x_` D2H (`168 MB` at `T = 8192`) waited until `routed_stq()` after `cast_f32_to_f16`, leaving the D2H link idle during `shared()` MXFP8 GEMMs.
+  3. On `cap = 4096`, `StqPeerPrefill::open()` dropped `d_out_[1]` to fit `can_reduce_` and serialized end-of-layer return even when raw overlapped streaming beat reduction.
+- **Fix (`31e99fbc7`, branch `perf/ds41-stq-prefill`):**
+  - Deferred `stq_pre_blobs_` allocation and the `peer STQ prefill:` log line to `finish_init(keep_free_bytes)` called after `make_prefill_fit()` accepts `cap` (keeping `after + 32 MiB` free).
+  - Passed `nx` into `prepare_routed(..., x)` to start non-P2P `stq_h_x_` D2H on `d2h_st_` right after `ids_ev_out_`, overlapping with `shared()`, with `x_h_f32_ready_ev_` waited on before `cd.sum` overwrites `cd.normed`.
+  - Kept `d_out_[1]` alongside `can_reduce_` when peer VRAM fits (dropping `d_out_[1]` only as fallback) and gated non-P2P `use_reduce` (and `plan_stq_multi_peer_split` pricing) on `total > ceil(T * (1 + link0 / link1))`.
+- **Verification:** `check_stderr_logging.sh` & `check_cu_includes.sh` PASS; `prefill_plan_test` (tightened above-crossover check `red_cnt != raw_cnt`) + `memory_plan_test` `2/2` PASS; `ds41_prefill_ffn_parity` PASS on `1`, `1,0`, `0,2` (P2P bitwise `0.00e+00`, `reduce+host_x rms_rel 3.32e-08`), and `1,0,2,3` (`rms_rel 2.94e-05..3.51e-05`); greedy `32/32` `--diag-tier-frozen` exact match vs `greedy_c3.out` (`511`-tok `ffn` `1020 → 1006 ms`). Live 2-slot `262k --vision` check (`/tmp/ds41-prefill-fix/bench_serve_cfg.json`, `4833/320`, `102,034 MiB` RAM): `pp4096` `1244.9` (`cap 4096`, `3 reduce`), `pp16384` `2481.5` (`cap 8192`), `pp65536` `2960.8 tok/s` (`cap 8192`, `0 reduce`, `ffn 1536–1597 ms`).
+- **4-arm ABBA — 1-slot (`A = 5ee6a67453`, `B = 31e99fbc75`, `DIRTY 0`, order `A1, B1, B2, A2`; main bench box, `4080S 320 W` `gpu_unlock` + `3× 5060 Ti 180 W`, `--gpu 1,0,2,3 --gpu-mode peer -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`, identical `4711/360` slots / `103,642 MiB` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-prefill-fix/abba/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp16384` (`tok/s` / `ms`) | `2305.4 / 6695` | **`2363.0 / 6532`** | **`2380.1 / 6485`** | `2313.1 / 6673` | `2309.2 / 6684` | **`2371.5 / 6508`** | **`+2.70% / -2.63%`** |
+| `pp16384` wall (`tok/s`) | `2289.8` | **`2346.1`** | **`2362.6`** | `2297.6` | `2293.7` | **`2354.4`** | **`+2.65%`** |
+| `ch0` / `ch1` `ffn` (`ms`) | `1834 / 2482` | **`1739 / 2425`** | **`1742 / 2388`** | `1816 / 2480` | `1825 / 2481` | **`1740 / 2406`** | **`-4.63% / -3.00%`** |
+| `tg conv` (`tok/s` / `ms/w` / `p/s`) | `60.46 / 38.66 / 25.87` | `58.10 / 37.43 / 26.71` | `59.31 / 39.02 / 25.63` | `61.39 / 39.22 / 25.50` | `60.92 / 38.94 / 25.68` | `58.71 / 38.23 / 26.17` | `-3.64%* / -1.82% / +1.90%` |
+| `tg struct` (`tok/s` / `ms/w` / `p/s`) | `127.98 / 50.18 / 19.93` | **`129.08 / 49.76 / 20.10`** | **`129.14 / 49.73 / 20.11`** | `127.25 / 50.47 / 19.81` | `127.62 / 50.33 / 19.87` | **`129.11 / 49.75 / 20.10`** | **`+1.17% / -1.16% / +1.17%`** |
+| `tg prose` (`tok/s` / `ms/w` / `p/s`) | `54.68 / 33.25 / 30.07` | `54.22 / 32.55 / 30.72` | `55.98 / 33.33 / 30.00` | `55.97 / 32.95 / 30.35` | `55.32 / 33.10 / 30.21` | `55.10 / 32.94 / 30.36` | `-0.41%* / -0.48% / +0.49%` |
+
+- **4-arm ABBA — 2-slot `262k` cold `pp65536` (`A = 5ee6a67453`, `B = 31e99fbc75`, `DIRTY 0`, order `A1, B1, B2, A2`; `--vram-reserve-mib 64 --peer-reserve-mib 64 --max-context 262144 --max-running 2`, identical `4833/320` slots / `102,034 MiB` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-prefill-fix/abba_pp64k/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp65536` (`tok/s` / `ms`) | `2792.9 / 22079` | **`2861.3 / 21551`** | **`2871.8 / 21473`** | `2804.6 / 21987` | `2798.8 / 22033` | **`2866.6 / 21512`** | **`+2.42% / -2.36%`** |
+| `pp65536` wall (`tok/s`) | `2784.2` | **`2853.3`** | **`2862.8`** | `2795.8` | `2790.0` | **`2858.0`** | **`+2.44%`** |
+| `ch1..6` `ffn` avg (`ms`) | `1672.8` | **`1586.8`** | **`1584.5`** | `1651.8` | `1662.3` | **`1585.7`** | **`-4.61%`** |
+| `ch1..6` `ms/pass` avg | `2518.2` | **`2433.3`** | **`2432.2`** | `2495.8` | `2507.0` | **`2432.8`** | **`-2.96%`** |
+
+- *Sanity note:* All arms ran `cap = 8192`, `0 reduce`, `16 main + 0 peer`. Decode `tok/s` shifts on `tg conv` / `tg prose` track `mean_t` jitter (`conv` `3.002 → 2.881`, `prose` `2.486 → 2.392`), while `ms/w` and `p/s` slightly improved on all three fixtures.
