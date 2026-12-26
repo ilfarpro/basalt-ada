@@ -99,7 +99,7 @@ public:
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
     void chunk_layers(const std::vector<int>& tokens) override;
-    void prepare_routed(int il, int T, const int32_t* ids, void* stream) override;
+    void prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights = nullptr) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -134,17 +134,19 @@ private:
         }
     };
 
-    // Orders the main stream behind the peer card's row copies when routed_stq leaves through an early return: the
-    // weighted sum must not read rows the second card has not delivered yet. Analogous to Share::~Share().
-    struct StqPeerGuard {
-        StqPeerPrefill* sp = nullptr;
+    // Orders the main stream behind peer row copies when routed_stq leaves through an early return.
+    struct MultiPeerGuard {
+        std::vector<StqPeerPrefill*> peers;
         void* stream = nullptr;
         bool armed = false;
-        ~StqPeerGuard() {
+        ~MultiPeerGuard() {
             if (!armed) return;
             armed = false;
-            std::string ignored;
-            (void) sp->join(stream, ignored);
+            for (StqPeerPrefill* sp : peers) {
+                if (!sp) continue;
+                std::string ignored;
+                (void) sp->join(stream, ignored);
+            }
         }
         void disarm() { armed = false; }
     };
@@ -213,9 +215,9 @@ private:
         cudaEvent_t copied = nullptr, done = nullptr;
     };
     Stage stage_[2];
-    cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
+    cudaStream_t copy_ = nullptr, ids_st_ = nullptr, d2h_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
-    int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
+    int ids_staged_layer_ = -1, ids_staged_tokens_ = 0, w_staged_layer_ = -1;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
@@ -265,8 +267,17 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
-    float* stq_peer_ret_ = nullptr;
-    cudaEvent_t stq_peer_ret_ev_ = nullptr;
+    float* stq_out_chunk_[2] = {nullptr, nullptr};
+    cudaEvent_t out_chunk_ready_[2] = {nullptr, nullptr}, out_chunk_free_[2] = {nullptr, nullptr};
+    float *w_exp_ = nullptr, *h_w_ids_ = nullptr, *h_w_exp_[2] = {nullptr, nullptr};
+    int32_t *d_u_tok_ = nullptr, *d_u_start_ = nullptr, *d_u_row_ = nullptr;
+    float* d_u_w_ = nullptr;
+    int32_t *h_u_tok_[2] = {nullptr, nullptr}, *h_u_start_[2] = {nullptr, nullptr}, *h_u_row_[2] = {nullptr, nullptr};
+    float* h_u_w_[2] = {nullptr, nullptr};
+    float* stq_h_x_ = nullptr;
+    uint16_t* stq_h_x_f16_ = nullptr;
+    cudaEvent_t x_cast_ev_ = nullptr, x_h_f16_ready_ev_ = nullptr, x_h_f32_ready_ev_ = nullptr;
+    std::vector<StqPeerPrefill*> prev_h_f16_peers_, prev_h_f32_peers_;
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

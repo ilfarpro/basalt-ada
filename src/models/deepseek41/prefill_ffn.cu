@@ -104,6 +104,86 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
     h[i] = __half_as_ushort(__float2half_rn(v));
 }
 
+__global__ void k_scatter_weighted_add_vec4(const float4* __restrict__ y, const int32_t* __restrict__ tok,
+                                            const float* __restrict__ w, int n4, float4* __restrict__ out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    const size_t r = blockIdx.y;
+    const float wr = w[r];
+    const size_t t = (size_t) tok[r];
+    const float4 yv = y[r * (size_t) n4 + (size_t) c];
+    float4 ov = out[t * (size_t) n4 + (size_t) c];
+    ov.x += wr * yv.x;
+    ov.y += wr * yv.y;
+    ov.z += wr * yv.z;
+    ov.w += wr * yv.w;
+    out[t * (size_t) n4 + (size_t) c] = ov;
+}
+
+__global__ void k_scatter_weighted_add(const float* __restrict__ y, const int32_t* __restrict__ tok,
+                                       const float* __restrict__ w, int n, float* __restrict__ out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    const size_t r = blockIdx.y;
+    out[(size_t) tok[r] * (size_t) n + (size_t) c] += w[r] * y[r * (size_t) n + (size_t) c];
+}
+
+__global__ void k_gather_weighted_add_grouped_vec4(const float4* __restrict__ y, const int32_t* __restrict__ utok,
+                                                   const int32_t* __restrict__ ustart,
+                                                   const int32_t* __restrict__ urow, const float* __restrict__ uw,
+                                                   int n4, float4* __restrict__ out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    const size_t b = blockIdx.y;
+    const int j0 = ustart[b], j1 = ustart[b + 1];
+    float sx = 0.f, sy = 0.f, sz = 0.f, sw = 0.f;
+    for (int j = j0; j < j1; ++j) {
+        const float wj = uw[j];
+        const float4 yv = y[(size_t) urow[j] * (size_t) n4 + (size_t) c];
+        sx += wj * yv.x;
+        sy += wj * yv.y;
+        sz += wj * yv.z;
+        sw += wj * yv.w;
+    }
+    const size_t t = (size_t) utok[b];
+    float4 ov = out[t * (size_t) n4 + (size_t) c];
+    ov.x += sx;
+    ov.y += sy;
+    ov.z += sz;
+    ov.w += sw;
+    out[t * (size_t) n4 + (size_t) c] = ov;
+}
+
+__global__ void k_gather_weighted_add_grouped(const float* __restrict__ y, const int32_t* __restrict__ utok,
+                                              const int32_t* __restrict__ ustart, const int32_t* __restrict__ urow,
+                                              const float* __restrict__ uw, int n, float* __restrict__ out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    const size_t b = blockIdx.y;
+    const int j0 = ustart[b], j1 = ustart[b + 1];
+    float s = 0.f;
+    for (int j = j0; j < j1; ++j) s += uw[j] * y[(size_t) urow[j] * (size_t) n + (size_t) c];
+    out[(size_t) utok[b] * (size_t) n + (size_t) c] += s;
+}
+
+__global__ void k_add_inplace_vec4(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 dv = dst[i];
+    const float4 sv = src[i];
+    dv.x += sv.x;
+    dv.y += sv.y;
+    dv.z += sv.z;
+    dv.w += sv.w;
+    dst[i] = dv;
+}
+
+__global__ void k_add_inplace(float* __restrict__ dst, const float* __restrict__ src, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    dst[i] += src[i];
+}
+
 }  // namespace
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
@@ -145,6 +225,44 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
     const int64_t n = rows * n_ff;
     if (n <= 0) return;
     k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
+}
+
+void scatter_weighted_add(const float* y, const int32_t* tok, const float* w, int64_t rows, int n, float* out,
+                          void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 3) == 0 && (((uintptr_t) y & 15) == 0) && (((uintptr_t) out & 15) == 0)) {
+        const int n4 = n >> 2;
+        k_scatter_weighted_add_vec4<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), 256, 0,
+                                      (cudaStream_t) stream>>>((const float4*) y, tok, w, n4, (float4*) out);
+    } else {
+        k_scatter_weighted_add<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0,
+                                 (cudaStream_t) stream>>>(y, tok, w, n, out);
+    }
+}
+
+void gather_weighted_add_grouped(const float* y, const int32_t* utok, const int32_t* ustart, const int32_t* urow,
+                                 const float* uw, int n_utok, int n, float* out, void* stream) {
+    if (n_utok <= 0 || n <= 0) return;
+    if ((n & 3) == 0 && (((uintptr_t) y & 15) == 0) && (((uintptr_t) out & 15) == 0)) {
+        const int n4 = n >> 2;
+        k_gather_weighted_add_grouped_vec4<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) n_utok), 256, 0,
+                                             (cudaStream_t) stream>>>((const float4*) y, utok, ustart, urow, uw, n4,
+                                                                      (float4*) out);
+    } else {
+        k_gather_weighted_add_grouped<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_utok), 256, 0,
+                                        (cudaStream_t) stream>>>(y, utok, ustart, urow, uw, n, out);
+    }
+}
+
+void add_inplace(float* dst, const float* src, int64_t total, void* stream) {
+    if (total <= 0) return;
+    if ((total & 3) == 0 && (((uintptr_t) dst & 15) == 0) && (((uintptr_t) src & 15) == 0)) {
+        const int64_t n4 = total >> 2;
+        k_add_inplace_vec4<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const float4*) src, n4);
+    } else {
+        k_add_inplace<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(dst, src, total);
+    }
 }
 
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,

@@ -5,17 +5,19 @@ namespace basalt::models::deepseek41 {
 
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
-    for (auto& p : stq_peers_)
-        if (p) p->close();
+    stq_peers_.clear();
     stop_prefetch();
     if (copy_) cudaStreamSynchronize(copy_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (d2h_st_) cudaStreamSynchronize(d2h_st_);
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
     for (int i = 0; i < 2; ++i) {
         if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
+        if (out_chunk_ready_[i]) cudaEventDestroy(out_chunk_ready_[i]);
+        if (out_chunk_free_[i]) cudaEventDestroy(out_chunk_free_[i]);
     }
     if (dq_st_) cudaStreamDestroy(dq_st_);
     if (blas_) cublasDestroy(blas_);
@@ -33,7 +35,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
-    if (stq_peer_ret_ev_) cudaEventDestroy(stq_peer_ret_ev_);
+    if (x_cast_ev_) cudaEventDestroy(x_cast_ev_);
+    if (x_h_f16_ready_ev_) cudaEventDestroy(x_h_f16_ready_ev_);
+    if (x_h_f32_ready_ev_) cudaEventDestroy(x_h_f32_ready_ev_);
+    if (d2h_st_) cudaStreamDestroy(d2h_st_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
     for (void* p : dev_) cudaFree(p);
@@ -91,24 +96,43 @@ bool PrefillFfnImpl::init(std::string& err) {
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
     ok = ok && dev(gu_, gu_bytes);
-    ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+    ok = ok && dev(ident_, E * 4) && (all_stq_ || (dev(rows_, E * n * 4) && dev(map_, E * 4))) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
     if (has_stq_) {
         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
-        // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
-        int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
+        // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM)
+        // and whose output fits in `stq_out_chunk_[0]`.
+        int64_t lo = 0, hi = std::min<int64_t>({(int64_t) E, (int64_t) kStqChunkRows, 65535});
         while (lo < hi) {
             const int64_t mid = (lo + hi + 1) / 2;
             if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
             else hi = mid - 1;
         }
         stq_v8_max_rows_ = lo;
+        const size_t u_start_cap = E + (size_t) g_.n_expert + 1;
         ok = ok && dev(tok_all_, E * 4) &&
+             dev(w_exp_, E * sizeof(float)) &&
+             pin(h_w_ids_, E * sizeof(float)) &&
+             pin(h_w_exp_[0], E * sizeof(float)) &&
+             pin(h_w_exp_[1], E * sizeof(float)) &&
+             dev(d_u_tok_, E * 4) &&
+             dev(d_u_start_, u_start_cap * 4) &&
+             dev(d_u_row_, E * 4) &&
+             dev(d_u_w_, E * sizeof(float)) &&
              dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
              dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
              pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
+        for (int i = 0; i < 2; ++i) {
+            ok = ok && dev(stq_out_chunk_[i], (size_t) kStqChunkRows * n * sizeof(float)) &&
+                 pin(h_u_tok_[i], E * 4) &&
+                 pin(h_u_start_[i], u_start_cap * 4) &&
+                 pin(h_u_row_[i], E * 4) &&
+                 pin(h_u_w_[i], E * sizeof(float)) &&
+                 cudaEventCreateWithFlags(&out_chunk_ready_[i], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&out_chunk_free_[i], cudaEventDisableTiming) == cudaSuccess;
+        }
         for (int i = 0; i < 2; ++i) {
             ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
                  dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
@@ -120,7 +144,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {
-        ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
+        ok = ok && pin(h_tok_[i], E * 4) && (all_stq_ || pin(h_map_[i], E * 4)) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
     const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
@@ -187,18 +211,29 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
         }
         if (any_non_p2p) {
-            void* v = nullptr;
-            const size_t ret_bytes = E * n * sizeof(float);
-            if (cudaHostAlloc(&v, ret_bytes, cudaHostAllocPortable) == cudaSuccess) {
-                pinned_.push_back(v);
-                stq_peer_ret_ = (float*) v;
-                if (cudaEventCreateWithFlags(&stq_peer_ret_ev_, cudaEventDisableTiming) != cudaSuccess) {
-                    cudaGetLastError();
-                    stq_peer_ret_ = nullptr;
-                    stq_peer_ret_ev_ = nullptr;
-                }
+            // Portable pinned activation broadcast buffers (written once D2H on GPU 0, read in parallel by all
+            // non-P2P peers over their own H2D links). Each non-P2P peer owns its own disjoint return buffer.
+            void* hx = nullptr;
+            void* hxf = nullptr;
+            if (cudaHostAlloc(&hx, (size_t) cap_ * n * sizeof(float), cudaHostAllocPortable) == cudaSuccess) {
+                pinned_.push_back(hx);
+                stq_h_x_ = (float*) hx;
             } else {
                 cudaGetLastError();
+            }
+            if (cudaHostAlloc(&hxf, (size_t) cap_ * n * sizeof(uint16_t), cudaHostAllocPortable) == cudaSuccess) {
+                pinned_.push_back(hxf);
+                stq_h_x_f16_ = (uint16_t*) hxf;
+            } else {
+                cudaGetLastError();
+            }
+            if (cudaStreamCreateWithFlags(&d2h_st_, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&x_cast_ev_, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&x_h_f16_ready_ev_, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&x_h_f32_ready_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                stq_h_x_ = nullptr;
+                stq_h_x_f16_ = nullptr;
             }
         }
         stq_peers_.resize(tier_->peers().size());
@@ -212,9 +247,6 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
-            dims.host_ret = stq_peer_ret_;
-            dims.host_ret_rows = stq_peer_ret_ ? (int64_t) E : 0;
-            dims.host_ret_free_ev = stq_peer_ret_ev_;
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {
@@ -225,6 +257,16 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
             stq_peers_[c] = std::move(sp);
         }
+        int n_open = 0, n_red = 0, n_p2p = 0;
+        for (const auto& sp : stq_peers_) {
+            if (!sp || !sp->is_open()) continue;
+            ++n_open;
+            if (sp->can_reduce()) ++n_red;
+            if (sp->can_p2p()) ++n_p2p;
+        }
+        basalt::log::info("basalt deepseek41",
+                          "peer STQ prefill: %d/%zu cards open (%d reduce, %d p2p), chunk cap %d",
+                          n_open, stq_peers_.size(), n_red, n_p2p, cap_);
     }
     return true;
 }
@@ -239,13 +281,20 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     layer_tokens_ = tokens;
 }
 
-void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream) {
+void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
     cudaEventRecord(ids_ev_in_, st);
     cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0);
     cudaMemcpyAsync(h_ids_, ids, (size_t) T * (size_t) g_.n_used * 4, cudaMemcpyDeviceToHost, ids_st_);
+    if (has_stq_ && weights != nullptr) {
+        cudaMemcpyAsync(h_w_ids_, weights, (size_t) T * (size_t) g_.n_used * sizeof(float), cudaMemcpyDeviceToHost,
+                        ids_st_);
+        w_staged_layer_ = il;
+    } else {
+        w_staged_layer_ = -1;
+    }
     cudaEventRecord(ids_ev_out_, ids_st_);
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;

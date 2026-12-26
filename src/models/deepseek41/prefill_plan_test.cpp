@@ -212,6 +212,63 @@ int main() {
         mmq_d.stq_dq_bytes = 0;
         CHECK(fixed_bytes(stq_d, 4096) < fixed_bytes(mmq_d, 4096));
         CHECK(chunk_bytes(stq_d, 4096, kLong) + kStqMargin <= (3200ull << 20));
+        // Eliminating rows_ (640 MiB @ 4096, 1280 MiB @ 8192) unlocks cap=8192 inside 3600 MiB (with kStqMargin).
+        CHECK(chunk_bytes(stq_d, 8192, kLong) + kStqMargin <= (3600ull << 20));
+    }
+
+    // Multi-peer STQ load balancing: activates all 3 idle/owner 5060 Ti peers on long chunks with non-P2P host-staged x
+    // broadcast and peer-side FP32 reduction.
+    {
+        const uint64_t blob = 10500000ull;
+        const std::vector<StqPeerCard> cards = {
+            {14.1e9, 1.5e6, false, true, true},   // owner peer (non-P2P)
+            {14.1e9, 1.5e6, false, true, true},   // helper peer 1 (non-P2P)
+            {14.2e9, 1.5e6, false, true, true},   // helper peer 2 (non-P2P)
+        };
+        std::vector<StqPeerItem> owner_homes(110, {160, blob});
+        std::vector<StqPeerItem> ram_items(270, {160, blob});
+        const StqMultiPeerSplit ms = plan_stq_multi_peer_split(26.3e9, 2.1e6, 8192, 5120, 24, 0.0, 0.0, cards, 0,
+                                                               owner_homes, ram_items);
+        CHECK(ms.pull_from_owner == 0);   // never pull across non-P2P owner
+        int cnt[3] = {0, 0, 0}, on_main = 0;
+        for (int o : ms.ram_owner) {
+            if (o < 0) ++on_main;
+            else ++cnt[o];
+        }
+        // All 3 peers receive RAM work (at high rows_rate they balance on H2D bytes; owner >= 0, helpers > 50).
+        CHECK(on_main > 40);
+        CHECK(cnt[0] > 40 && cnt[1] > 50 && cnt[2] > 50);
+
+        // Helper peers with f16_ok skip fused (<= 24 row) RAM experts.
+        std::vector<StqPeerItem> mixed_ram = {{4, blob}, {16, blob}, {120, blob}, {160, blob}, {200, blob}};
+        const StqMultiPeerSplit ms_f16 = plan_stq_multi_peer_split(26.3e9, 2.1e6, 4096, 5120, 24, 0.0, 0.0, cards, -1,
+                                                                   {}, mixed_ram);
+        CHECK(ms_f16.ram_owner[0] == -1 && ms_f16.ram_owner[1] == -1);
+
+        // P2P owner-heavy pulls largest-row home experts back to main.
+        std::vector<StqPeerCard> p2p_cards = {{26.0e9, 1.5e6, true, true, true}};
+        std::vector<StqPeerItem> heavy_homes(200, {300, blob});
+        for (size_t i = 0; i < 40; ++i) heavy_homes[i].rows = 800;
+        const StqMultiPeerSplit ms_p2p = plan_stq_multi_peer_split(26.0e9, 2.1e6, 8192, 5120, 24, 0.0, 0.0, p2p_cards,
+                                                                   0, heavy_homes, {});
+        CHECK(ms_p2p.pull_from_owner > 0);
+
+        // Non-P2P heavy owner (real 4080S + 3x 5060 Ti MMQ-scaled rates): fixed owner home-only time > main time
+        // must NEVER block distributing RAM experts onto idle helper peers 1 and 2.
+        const std::vector<StqPeerCard> real_cards = {
+            {14.1e9, 0.334e6, false, false, true},
+            {14.1e9, 0.334e6, false, false, true},
+            {14.2e9, 0.334e6, false, false, true},
+        };
+        std::vector<StqPeerItem> heavy_nonp2p(87, {250, blob});
+        std::vector<StqPeerItem> ram_267(267, {150, blob});
+        const StqMultiPeerSplit ms_real = plan_stq_multi_peer_split(26.3e9, 0.794e6, 8192, 5120, 24, 0.0, 0.0,
+                                                                    real_cards, 0, heavy_nonp2p, ram_267);
+        CHECK(ms_real.pull_from_owner == 0);
+        int rcnt[3] = {0, 0, 0};
+        for (int o : ms_real.ram_owner)
+            if (o >= 0) ++rcnt[o];
+        CHECK(rcnt[1] > 50 && rcnt[2] > 50);
     }
 
     if (g_fail) return 1;

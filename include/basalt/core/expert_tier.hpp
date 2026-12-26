@@ -342,6 +342,10 @@ public:
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
     }
+    /// Measured PCIe/SM rates for peer card `card` (index into `peers()`), or null if out of range.
+    const prefill::ShareRates* share_rates_for_card(size_t card) const {
+        return card < card_rates_.size() ? &card_rates_[card] : nullptr;
+    }
     /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
     uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
     /// Number of peer homes per layer (minimum across layers when layers differ; 0 without peers) and whether v8 compact
@@ -371,6 +375,10 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    const kernels::cpu::NativeFmt& fmt(int layer, int expert) const {
+        return fmt_at_.empty() ? fmt_[(size_t) layer] : fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    }
+    size_t act_stride() const { return act_stride_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -657,6 +665,7 @@ private:
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    std::vector<prefill::ShareRates> card_rates_;   ///< [card] index into peers_
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
