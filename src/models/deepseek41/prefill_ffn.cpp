@@ -46,6 +46,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (d2h_st_) cudaStreamDestroy(d2h_st_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
+    if (stq_ret_free_ev_) cudaEventDestroy(stq_ret_free_ev_);
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     if (stq_cpu_act_) platform::free_aligned(stq_cpu_act_);
@@ -217,21 +218,14 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
         }
         if (any_non_p2p) {
-            // Portable pinned activation broadcast buffers (written once D2H on GPU 0, read in parallel by all
-            // non-P2P peers over their own H2D links). Each non-P2P peer owns its own disjoint return buffer.
-            void* hx = nullptr;
-            void* hxf = nullptr;
-            if (cudaHostAlloc(&hx, (size_t) cap_ * n * sizeof(float), cudaHostAllocPortable) == cudaSuccess) {
-                pinned_.push_back(hx);
-                stq_h_x_ = (float*) hx;
-            } else {
+            // Reuse PromptHost's persistent portable pinned activation broadcast and shared return buffers so
+            // prompt open/close never pays multi-GB cudaHostAlloc/cudaFreeHost cost.
+            host.ensure_stq_peer_host(cap_, (int64_t) E, g_.n_embd);
+            stq_h_x_ = host.stq_h_x;
+            stq_h_x_f16_ = host.stq_h_x_f16;
+            if (cudaEventCreateWithFlags(&stq_ret_free_ev_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
-            }
-            if (cudaHostAlloc(&hxf, (size_t) cap_ * n * sizeof(uint16_t), cudaHostAllocPortable) == cudaSuccess) {
-                pinned_.push_back(hxf);
-                stq_h_x_f16_ = (uint16_t*) hxf;
-            } else {
-                cudaGetLastError();
+                stq_ret_free_ev_ = nullptr;
             }
             if (cudaStreamCreateWithFlags(&d2h_st_, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreateWithFlags(&x_cast_ev_, cudaEventDisableTiming) != cudaSuccess ||
@@ -253,6 +247,11 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            if (host.stq_peer_ret != nullptr && host.stq_ret_rows >= (int64_t) E && stq_ret_free_ev_ != nullptr) {
+                dims.host_ret = host.stq_peer_ret;
+                dims.host_ret_rows = host.stq_ret_rows;
+                dims.host_ret_free_ev = stq_ret_free_ev_;
+            }
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {

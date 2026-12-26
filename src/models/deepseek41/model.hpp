@@ -147,6 +147,8 @@ public:
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
+    /// The GPU cards the load received.
+    const model::GpuCards& gpus() const { return gpus_; }
     /// The CUDA device the dense tensors live on.
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.

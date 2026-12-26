@@ -33,7 +33,8 @@ uint64_t staged_stride(const ExpertLayer& e) {
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows,
+                    (void*) stq_h_x, (void*) stq_h_x_f16, (void*) stq_peer_ret})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -92,7 +93,71 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
     if (vision) images_.resize((size_t) slots);
+    if (all_stq && m.cards() == 1 && m.gpus().cards.size() > 1) {
+        bool any_non_p2p = false;
+        const int main_dev = m.device();
+        for (size_t i = 1; i < m.gpus().cards.size(); ++i) {
+            const int pdev = m.gpus().cards[i].device;
+            int can_01 = 0, can_10 = 0;
+            if (cudaDeviceCanAccessPeer(&can_01, main_dev, pdev) != cudaSuccess || !can_01 ||
+                cudaDeviceCanAccessPeer(&can_10, pdev, main_dev) != cudaSuccess || !can_10) {
+                any_non_p2p = true;
+                cudaGetLastError();
+            }
+        }
+        if (any_non_p2p) {
+            const int pre_cap = std::min(prefillp::kMaxChunk, 8192);
+            const int64_t pre_ret = (int64_t) pre_cap * (int64_t) g.n_used;
+            const uint64_t need = (uint64_t) pre_cap * n * 6ull + (uint64_t) pre_ret * n * 4ull;
+            const uint64_t budget = platform::ram_budget(nullptr, /*pinned=*/true);
+            if (budget == 0 || budget >= need + (4ull << 30)) {
+                ensure_stq_peer_host(pre_cap, pre_ret, g.n_embd);
+            }
+        }
+    }
     return true;
+}
+
+void PromptHost::ensure_stq_peer_host(int tokens, int64_t ret_rows, int n_embd) {
+    if (tokens <= 0 || n_embd <= 0) return;
+    const size_t n = (size_t) n_embd;
+    if (tokens > stq_x_cap) {
+        const size_t new_f32 = (size_t) tokens * n * sizeof(float);
+        const size_t new_f16 = (size_t) tokens * n * sizeof(uint16_t);
+        void* hx = nullptr;
+        void* hxf = nullptr;
+        const bool ok_f32 = cudaHostAlloc(&hx, new_f32, cudaHostAllocPortable) == cudaSuccess;
+        const bool ok_f16 = ok_f32 && cudaHostAlloc(&hxf, new_f16, cudaHostAllocPortable) == cudaSuccess;
+        if (ok_f32 && ok_f16) {
+            const uint64_t old_bytes = (uint64_t) stq_x_cap * n * (sizeof(float) + sizeof(uint16_t));
+            const uint64_t new_bytes = (uint64_t) new_f32 + (uint64_t) new_f16;
+            if (stq_h_x) cudaFreeHost(stq_h_x);
+            if (stq_h_x_f16) cudaFreeHost(stq_h_x_f16);
+            pinned_ = pinned_ - old_bytes + new_bytes;
+            bytes_ = bytes_ - old_bytes + new_bytes;
+            stq_h_x = (float*) hx;
+            stq_h_x_f16 = (uint16_t*) hxf;
+            stq_x_cap = tokens;
+        } else {
+            if (hx) cudaFreeHost(hx);
+            if (hxf) cudaFreeHost(hxf);
+            cudaGetLastError();
+        }
+    }
+    if (ret_rows > stq_ret_rows) {
+        const size_t new_bytes = (size_t) ret_rows * n * sizeof(float);
+        void* hret = nullptr;
+        if (cudaHostAlloc(&hret, new_bytes, cudaHostAllocPortable) == cudaSuccess) {
+            const uint64_t old_bytes = (uint64_t) stq_ret_rows * n * sizeof(float);
+            if (stq_peer_ret) cudaFreeHost(stq_peer_ret);
+            pinned_ = pinned_ - old_bytes + (uint64_t) new_bytes;
+            bytes_ = bytes_ - old_bytes + (uint64_t) new_bytes;
+            stq_peer_ret = (float*) hret;
+            stq_ret_rows = ret_rows;
+        } else {
+            cudaGetLastError();
+        }
+    }
 }
 
 bool PromptHost::set_ring(int pieces, std::string& err) {

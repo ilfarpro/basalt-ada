@@ -277,6 +277,7 @@ private:
     float* h_u_w_[2] = {nullptr, nullptr};
     float* stq_h_x_ = nullptr;
     uint16_t* stq_h_x_f16_ = nullptr;
+    cudaEvent_t stq_ret_free_ev_ = nullptr;
     cudaEvent_t x_cast_ev_ = nullptr, x_h_f16_ready_ev_ = nullptr, x_h_f32_ready_ev_ = nullptr;
     std::vector<StqPeerPrefill*> prev_h_f16_peers_, prev_h_f32_peers_;
     std::vector<uint8_t*> stq_pre_blobs_;

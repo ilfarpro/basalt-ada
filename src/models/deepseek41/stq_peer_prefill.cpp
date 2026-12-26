@@ -137,6 +137,7 @@ struct StqPeerPrefill::Impl {
         bool use_host_x = false;
         bool use_host_ret = false;
         bool use_reduce = false;
+        int64_t host_ret_off = 0;
         float* dst_main = nullptr;
         void* main_stream = nullptr;
         int n_tokens = 0;
@@ -559,8 +560,8 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
         if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
         if (job.use_host_ret) {
-            if (!ck(cudaMemcpyAsync(h_ret_ + (size_t) dst_row_off * n, d_out_[ob], bytes, cudaMemcpyDeviceToHost,
-                                    out_st_),
+            if (!ck(cudaMemcpyAsync(h_ret_ + (size_t) (job.host_ret_off + dst_row_off) * n, d_out_[ob], bytes,
+                                    cudaMemcpyDeviceToHost, out_st_),
                     "copy rows to host"))
                 return false;
         } else if (job.dst_main != nullptr) {
@@ -1010,7 +1011,8 @@ struct StqPeerPrefill::Impl {
             if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[0], 0), "out wait acc_ready")) return;
             const size_t bytes = (size_t) job.n_tokens * (size_t) n * sizeof(float);
             if (job.use_host_ret) {
-                if (!ck(cudaMemcpyAsync(h_ret_, d_acc_, bytes, cudaMemcpyDeviceToHost, out_st_),
+                if (!ck(cudaMemcpyAsync(h_ret_ + (size_t) job.host_ret_off * (size_t) n, d_acc_, bytes,
+                                        cudaMemcpyDeviceToHost, out_st_),
                         "copy reduced acc to host"))
                     return;
             } else if (job.dst_main != nullptr) {
@@ -1057,7 +1059,9 @@ void* StqPeerPrefill::ret_free_event() const { return m_ ? (void*) m_->ret_free_
 
 void* StqPeerPrefill::acc_free_event() const { return m_ ? (void*) m_->acc_free_ev_ : nullptr; }
 
-const float* StqPeerPrefill::host_ret_ptr() const { return m_ ? m_->h_ret_ : nullptr; }
+const float* StqPeerPrefill::host_ret_ptr() const {
+    return (m_ && m_->h_ret_) ? (m_->h_ret_ + (size_t) m_->job_.host_ret_off * (size_t) m_->d.n_embd) : nullptr;
+}
 
 const float* StqPeerPrefill::dev_acc_ptr() const { return m_ ? m_->d_acc_ : nullptr; }
 
@@ -1166,8 +1170,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
                          (!m->can_p2p_ && ((opts.h_x_src != nullptr && opts.h_x_is_f16) || x_f16_main != nullptr)));
     const bool use_host_x = (!m->can_p2p_ && opts.h_x_src != nullptr && opts.h_x_ready_ev != nullptr &&
                              opts.h_x_is_f16 == use_f16_x);
-    const bool use_reduce = (m->can_reduce_ && opts.w_rows != nullptr &&
-                             (total > n_tokens || opts.force_reduce || dst_main == nullptr));
+    const bool use_reduce = (m->can_reduce_ && opts.w_rows != nullptr && (total > n_tokens || opts.force_reduce));
     if (!use_host_x) {
         OnDevice od(m->main_device);
         if (cudaEventRecord(m->x_ready_ev_, (cudaStream_t) main_stream) != cudaSuccess) {
@@ -1204,8 +1207,9 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     m->job_.use_f16_x = use_f16_x;
     m->job_.use_host_x = use_host_x;
     m->job_.use_reduce = use_reduce;
-    m->job_.use_host_ret = (!m->can_p2p_ && m->h_ret_ != nullptr && ret_rows <= m->h_ret_rows_ &&
-                            (use_reduce || contiguous));
+    m->job_.host_ret_off = opts.host_ret_off;
+    m->job_.use_host_ret = (!m->can_p2p_ && m->h_ret_ != nullptr && opts.host_ret_off >= 0 &&
+                            opts.host_ret_off + ret_rows <= m->h_ret_rows_ && (use_reduce || contiguous));
     m->job_.dst_main = dst_main;
     m->job_.main_stream = main_stream;
     m->job_.n_tokens = n_tokens;
@@ -1249,7 +1253,8 @@ bool StqPeerPrefill::join(void* main_stream, std::string& err, void* copy_stream
         }
         const int64_t rr = m->job_.use_reduce ? (int64_t) m->job_.n_tokens : m->job_.tok_rows;
         const size_t bytes = (size_t) rr * (size_t) m->d.n_embd * sizeof(float);
-        e = cudaMemcpyAsync(m->job_.dst_main, m->h_ret_, bytes, cudaMemcpyHostToDevice, st_h2d);
+        e = cudaMemcpyAsync(m->job_.dst_main, m->h_ret_ + (size_t) m->job_.host_ret_off * (size_t) m->d.n_embd,
+                            bytes, cudaMemcpyHostToDevice, st_h2d);
         if (e != cudaSuccess) {
             err = std::string("deepseek41: stq peer prefill: host-return H2D copy failed: ") + cudaGetErrorString(e);
             return false;

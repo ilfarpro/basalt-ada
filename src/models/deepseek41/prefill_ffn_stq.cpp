@@ -417,6 +417,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     MultiPeerGuard pj;
     pj.stream = st;
     std::vector<size_t> launched;
+    int64_t host_ret_cursor = 0;
     for (size_t p = 0; p < np; ++p) {
         if (peer_lists[p].empty()) continue;
         StqPeerPrefill* sp = stq_peers_[active_cards[p]].get();
@@ -442,6 +443,15 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         StqPeerPrefill::RunOptions opts;
         opts.w_rows = w_h + peer_pos[p];
         opts.force_reduce = sp->can_p2p();
+        if (!sp->can_p2p() && stq_ret_free_ev_ != nullptr &&
+            m_.prompt_host().stq_peer_ret != nullptr &&
+            m_.prompt_host().stq_ret_rows >= (int64_t) cap_ * (int64_t) K) {
+            int64_t p_rows = 0;
+            for (const ActiveExp& ae : peer_lists[p]) p_rows += ae.ne;
+            const bool will_reduce = sp->can_reduce() && (p_rows > (int64_t) T);
+            opts.host_ret_off = host_ret_cursor;
+            host_ret_cursor += will_reduce ? (int64_t) T : p_rows;
+        }
         const bool use_f16 = (peer_f16_ok[p] != 0);
         if (!sp->can_p2p() && d2h_st_ != nullptr) {
             if (use_f16 && stq_h_x_f16_ != nullptr) {
@@ -783,6 +793,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     if (!launched.empty()) {
         cudaEventRecord(out_chunk_free_[0], st);
         uint64_t ret_seq = 0;
+        bool any_non_p2p_ret = false;
         for (size_t p : launched) {
             StqPeerPrefill* sp = stq_peers_[active_cards[p]].get();
             if (!sp->wait_queued(err)) return false;
@@ -808,10 +819,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 }
                 cudaEventRecord(out_chunk_ready_[s], copy_);
                 if (r0 + nc >= total_ret) {
-                    if (!sp->can_p2p() && sp->ret_free_event())
-                        cudaEventRecord((cudaEvent_t) sp->ret_free_event(), copy_);
-                    else if (sp->can_p2p() && sp->acc_free_event())
+                    if (!sp->can_p2p()) {
+                        if (stq_ret_free_ev_ != nullptr) any_non_p2p_ret = true;
+                        else if (sp->ret_free_event()) cudaEventRecord((cudaEvent_t) sp->ret_free_event(), copy_);
+                    } else if (sp->acc_free_event()) {
                         cudaEventRecord((cudaEvent_t) sp->acc_free_event(), copy_);
+                    }
                 }
                 cudaStreamWaitEvent(st, out_chunk_ready_[s], 0);
                 if (reduced) {
@@ -823,6 +836,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 cudaEventRecord(out_chunk_free_[s], st);
             }
         }
+        if (any_non_p2p_ret && stq_ret_free_ev_) cudaEventRecord(stq_ret_free_ev_, copy_);
         pj.disarm();
     }
 
