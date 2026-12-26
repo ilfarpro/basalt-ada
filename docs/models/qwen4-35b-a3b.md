@@ -187,6 +187,8 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 | --- | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |
 
+If a decode is far slower than these numbers, the [diagnostics](../configuration/diagnostics.md) dumps name what is slow: low drafter acceptance, experts falling to the CPU, or a cold cache read.
+
 ### KV cache formats
 
 `--kv nvfp4` (E2M1 codes, an E4M3 scale per 16 values, Hadamard-rotated) runs on the tensor-core attention for verify and batch windows, so it takes batch windows and all 64 slots (`tools/batch_identity.py` holds at 2, 16 and 64 slots). It is opt-in: about +0.004 to +0.008 KLD against int8 on quality suite v2 ([precision](../precision/qwen4-35b-a3b.md#kv-cache)). RTX 5090, Qwen4-35B-A3B NVFP4 pack, tok/s as int8 then NVFP4:
