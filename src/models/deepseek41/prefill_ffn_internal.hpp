@@ -98,8 +98,10 @@ public:
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
+    void finish_init(uint64_t keep_free_bytes) override;
     void chunk_layers(const std::vector<int>& tokens) override;
-    void prepare_routed(int il, int T, const int32_t* ids, void* stream) override;
+    void prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights = nullptr,
+                        const float* x = nullptr) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -109,6 +111,7 @@ private:
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
                     std::string& err);
+    void prefetch_stq_layer(int next_tl);
 
     struct Share {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
@@ -134,17 +137,19 @@ private:
         }
     };
 
-    // Orders the main stream behind the peer card's row copies when routed_stq leaves through an early return: the
-    // weighted sum must not read rows the second card has not delivered yet. Analogous to Share::~Share().
-    struct StqPeerGuard {
-        StqPeerPrefill* sp = nullptr;
+    // Orders the main stream behind peer row copies when routed_stq leaves through an early return.
+    struct MultiPeerGuard {
+        std::vector<StqPeerPrefill*> peers;
         void* stream = nullptr;
         bool armed = false;
-        ~StqPeerGuard() {
+        ~MultiPeerGuard() {
             if (!armed) return;
             armed = false;
-            std::string ignored;
-            (void) sp->join(stream, ignored);
+            for (StqPeerPrefill* sp : peers) {
+                if (!sp) continue;
+                std::string ignored;
+                (void) sp->join(stream, ignored);
+            }
         }
         void disarm() { armed = false; }
     };
@@ -213,9 +218,10 @@ private:
         cudaEvent_t copied = nullptr, done = nullptr;
     };
     Stage stage_[2];
-    cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
+    cudaStream_t copy_ = nullptr, ids_st_ = nullptr, d2h_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
-    int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
+    int ids_staged_layer_ = -1, ids_staged_tokens_ = 0, w_staged_layer_ = -1;
+    int x_staged_layer_ = -1, x_staged_tokens_ = 0;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
@@ -244,6 +250,7 @@ private:
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
+    size_t xq1_bytes_ = 0;
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
@@ -264,6 +271,24 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    float* stq_out_chunk_[2] = {nullptr, nullptr};
+    cudaEvent_t out_chunk_ready_[2] = {nullptr, nullptr}, out_chunk_free_[2] = {nullptr, nullptr};
+    float *w_exp_ = nullptr, *h_w_ids_ = nullptr, *h_w_exp_[2] = {nullptr, nullptr};
+    int32_t *d_u_tok_ = nullptr, *d_u_start_ = nullptr, *d_u_row_ = nullptr;
+    float* d_u_w_ = nullptr;
+    int32_t *h_u_tok_[2] = {nullptr, nullptr}, *h_u_start_[2] = {nullptr, nullptr}, *h_u_row_[2] = {nullptr, nullptr};
+    float* h_u_w_[2] = {nullptr, nullptr};
+    float* stq_h_x_ = nullptr;
+    uint16_t* stq_h_x_f16_ = nullptr;
+    cudaEvent_t stq_ret_free_ev_ = nullptr;
+    cudaEvent_t x_cast_ev_ = nullptr, x_h_f16_ready_ev_ = nullptr, x_h_f32_ready_ev_ = nullptr;
+    std::vector<StqPeerPrefill*> prev_h_f16_peers_, prev_h_f32_peers_;
+    std::vector<uint8_t*> stq_pre_blobs_;
+    std::vector<cudaEvent_t> stq_pre_ready_, stq_pre_free_;
+    int stq_pre_layer_ = -1;
+    std::vector<int> stq_pre_owner_, stq_pre_slot_;   // [n_expert]: owner {-2 none, -1 GPU0, >=0 peer card c}
+    uint8_t* stq_cpu_act_ = nullptr;
+    size_t stq_cpu_act_bytes_ = 0;
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

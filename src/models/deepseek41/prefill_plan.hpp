@@ -5,6 +5,7 @@
 #include "models/deepseek41/context_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@ constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps a
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+constexpr uint64_t kStqMargin = 512ull << 20;      // left free after a long STQ prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
@@ -61,10 +63,12 @@ struct Dims {
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
     // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
-    // STQ/EXL3 packs pre-convert x to FP16 (2*n) instead of MMQ's q8_1 buffer (n*36/32).
+    // STQ/EXL3 packs pre-convert x to FP16 (2*n) instead of MMQ's q8_1 buffer (n*36/32) and accumulate in-place into
+    // out[T][n_embd] instead of materializing rows_[T*K][n_embd], keeping only tok_all_ + w_exp_ (2 floats/pair).
     const uint64_t tok_act = d.stq_dq_bytes > 0 ? 2 * n : n * 36 / 32;
+    const uint64_t pair_words = d.stq_dq_bytes > 0 ? (uint64_t) d.n_used * 2 : (uint64_t) d.n_used * (n + 2);
     return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
-                (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
+                pair_words + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
@@ -77,11 +81,22 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
+    if (d.stq_dq_bytes > 0) {
+        // STQ/EXL3 packs run FP16 sub-chunks (kStqChunkRows = 2048) and 1024-token shared/engram MMQ sub-chunks,
+        // staging one expert per ring slot instead of MMQ's R-row buffers and kStageExperts = 32.
+        constexpr uint64_t kCr = 2048ull;
+        constexpr uint64_t kSh = 1024ull;
+        const uint64_t cols = (uint64_t) std::max<int64_t>(d.n_embd, d.engram_cols);
+        const uint64_t xq1 = std::max<uint64_t>(kCr * (uint64_t) d.n_embd * 2, kSh * cols * 36 / 32);
+        const uint64_t xq2 = std::max<uint64_t>(kCr * (uint64_t) d.n_ff_exp * 2,
+                                                kSh * (uint64_t) d.n_ff_exp * 36 / 32);
+        const uint64_t gu = kCr * (uint64_t) d.n_ff_exp * 8;
+        const uint64_t out_chunk = 2ull * kCr * (uint64_t) d.n_embd * 4ull;   // double-buffered stq_out_chunk_[2]
+        return xq1 + xq2 + gu + out_chunk + 2 * (d.expert_blob_bytes + R * 4) + d.attn_fixed_bytes + d.stq_dq_bytes;
+    }
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
-    const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * (uint64_t) kStageExperts + R * 4) +
+           d.attn_fixed_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
@@ -170,16 +185,16 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     // Large STQ experts pay a fixed FP16 dequant + weight-read cost (~320 MMQ-equiv rows) plus Tensor-Core
     // FP16 GEMM per row (~0.70 MMQ-equiv rows); small fused experts read only their compressed blob.
     auto exp_work = [&](int64_t ne) -> double {
-        return ne > fused_rows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
+        return ne > fused_rows ? (220.0 + 0.50 * (double) ne) : (35.0 + (double) ne);
     };
     const double out_row = 4.0 * (double) n_embd;
     const double inv_r0 = 1.0 / rows0, inv_r1 = 1.0 / rows1;
     const double p2p_raw = std::min(link0, link1);
-    const double inv_l0 = 1.0 / (0.70 * link0);
-    const double inv_l1_rx = 1.0 / (0.55 * link1);
-    const double inv_p2p_out = 1.0 / (0.35 * p2p_raw);
+    const double inv_l0 = 1.0 / (0.90 * link0);
+    const double inv_l1_rx = 1.0 / (0.90 * link1);
+    const double inv_p2p_out = 1.0 / (0.85 * p2p_raw);
     const double x_bytes = (double) n_tokens * (double) n_embd * (peer_f16_ok ? 2.0 : 4.0);
-    const double t_x_base = x_bytes / (0.70 * p2p_raw);
+    const double t_x_base = x_bytes / (0.90 * p2p_raw);
 
     double m_work0 = main_work, m_ram_b0 = main_bytes;
     for (const StqPeerItem& it : ram_items) {
@@ -250,6 +265,222 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
         }
     }
     return out;
+}
+
+/// One peer card participating in multi-peer STQ/EXL3 prefill.
+struct StqPeerCard {
+    double link = 0.0;       ///< sustained H2D/D2H PCIe link rate (bytes/s)
+    double rows_rate = 0.0;  ///< compute rate (MMQ-equiv rows/s)
+    bool can_p2p = false;    ///< true when bidirectional P2P with main is enabled
+    bool f16_ok = false;     ///< true when this card receives only large (> fused_rows) experts and takes FP16 x
+    bool can_reduce = false; ///< true when this card reduces into [n_tokens, n_embd] FP32 before returning
+};
+
+struct StqMultiPeerSplit {
+    size_t pull_from_owner = 0;   ///< largest-row owner home experts pulled to main (P2P only)
+    std::vector<int> ram_owner;   ///< [ram_items.size()]: -1 for main GPU 0, else peer card index 0..N-1
+};
+
+/// Prices the split of one STQ/EXL3 prefill layer across main GPU 0 and all open peer cards `cards`.
+/// `owner_homes` must be sorted descending by `rows` (only large experts when owner's `f16_ok` pulled fused out);
+/// `ram_items` must be sorted ascending by `rows`. Non-P2P peers stage `x`/`x_f16` once via GPU 0 D2H into portable
+/// pinned host RAM so all non-P2P peers read it concurrently over their own H2D links.
+inline StqMultiPeerSplit plan_stq_multi_peer_split(double link0, double rows0, int n_tokens, int n_embd,
+                                                   int fused_rows, double main_work, double main_bytes,
+                                                   const std::vector<StqPeerCard>& cards, int owner_idx,
+                                                   const std::vector<StqPeerItem>& owner_homes,
+                                                   const std::vector<StqPeerItem>& ram_items,
+                                                   const std::vector<double>& peer_init_work = {},
+                                                   const std::vector<int64_t>& peer_init_rows = {},
+                                                   const std::vector<size_t>& peer_init_cnt = {}) {
+    StqMultiPeerSplit res;
+    res.ram_owner.assign(ram_items.size(), -1);
+    const size_t np = cards.size();
+    if (link0 <= 0.0 || rows0 <= 0.0 || np == 0) return res;
+
+    auto exp_work = [&](int64_t ne) -> double {
+        return ne > fused_rows ? (220.0 + 0.50 * (double) ne) : (35.0 + (double) ne);
+    };
+    const double out_row = 4.0 * (double) n_embd;
+    const double inv_r0 = 1.0 / rows0;
+    const double inv_l0 = 1.0 / (0.90 * link0);
+
+    double m_work = main_work;
+    double m_bytes = main_bytes;
+    for (const StqPeerItem& it : ram_items) {
+        m_work += exp_work(it.rows);
+        m_bytes += (double) it.bytes;
+    }
+
+    std::vector<size_t> p_cnt(np, 0);
+    std::vector<double> p_work(np, 0.0), p_ram_b(np, 0.0);
+    std::vector<int64_t> p_rows(np, 0);
+    for (size_t p = 0; p < np; ++p) {
+        if (p < peer_init_cnt.size()) p_cnt[p] += peer_init_cnt[p];
+        if (p < peer_init_work.size()) p_work[p] += peer_init_work[p];
+        if (p < peer_init_rows.size()) p_rows[p] += peer_init_rows[p];
+    }
+    if (owner_idx >= 0 && (size_t) owner_idx < np) {
+        for (const StqPeerItem& it : owner_homes) {
+            p_cnt[(size_t) owner_idx] += 1;
+            p_work[(size_t) owner_idx] += exp_work(it.rows);
+            p_rows[(size_t) owner_idx] += it.rows;
+        }
+    }
+
+    auto eval_times = [&](double mw, double mb, const std::vector<size_t>& cnt, const std::vector<double>& pw,
+                          const std::vector<double>& prb, const std::vector<int64_t>& pr, double& tm,
+                          std::vector<double>& tp) -> double {
+        tp.assign(np, 0.0);
+        bool need_d2h_f16 = false, need_d2h_f32 = false;
+        for (size_t p = 0; p < np; ++p) {
+            if (cnt[p] == 0 || cards[p].can_p2p) continue;
+            if (cards[p].f16_ok) need_d2h_f16 = true;
+            else need_d2h_f32 = true;
+        }
+        const double x_f16_b = (double) n_tokens * (double) n_embd * 2.0;
+        const double x_f32_b = (double) n_tokens * (double) n_embd * 4.0;
+        const double t_d2h_f16 = need_d2h_f16 ? x_f16_b * inv_l0 : 0.0;
+        const double t_d2h_f32 = need_d2h_f32 ? x_f32_b * inv_l0 : 0.0;
+
+        double sum_ret_b = 0.0;
+        double max_tp = 0.0;
+        for (size_t p = 0; p < np; ++p) {
+            if (cnt[p] == 0 || cards[p].link <= 0.0 || cards[p].rows_rate <= 0.0) continue;
+            const bool use_red = cards[p].can_reduce &&
+                                 (cards[p].can_p2p ||
+                                  (double) pr[p] > (double) n_tokens * (1.0 + link0 / cards[p].link));
+            const int64_t ret_r = use_red ? (int64_t) n_tokens : pr[p];
+            const double ret_b = (double) ret_r * out_row;
+            sum_ret_b += ret_b;
+            const double x_b = cards[p].f16_ok ? x_f16_b : x_f32_b;
+            const double p2p_raw = std::min(link0, cards[p].link);
+            const double t_x = cards[p].can_p2p
+                                   ? x_b / (0.90 * p2p_raw)
+                                   : ((cards[p].f16_ok ? t_d2h_f16 : (t_d2h_f16 + t_d2h_f32)) +
+                                      x_b / (0.90 * cards[p].link));
+            const double inv_lp_rx = 1.0 / (0.90 * cards[p].link);
+            const double inv_lp_tx = 1.0 / (0.85 * (cards[p].can_p2p ? p2p_raw : cards[p].link));
+            const double t_comp_rx = std::max(t_x + pw[p] / cards[p].rows_rate, (x_b + prb[p]) * inv_lp_rx);
+            const double t = use_red ? (t_comp_rx + ret_b * inv_lp_tx)
+                                     : std::max(t_comp_rx, t_x + ret_b * inv_lp_tx);
+            tp[p] = t;
+            max_tp = std::max(max_tp, t);
+        }
+        tm = std::max(mw * inv_r0, (mb + sum_ret_b) * inv_l0);
+        return std::max(tm, max_tp);
+    };
+
+    double tm0 = 0.0;
+    std::vector<double> tp0;
+    double best_ms = eval_times(m_work, m_bytes, p_cnt, p_work, p_ram_b, p_rows, tm0, tp0);
+
+    // 1) If the owner peer is P2P and heavier than main, pull largest-row home experts to main.
+    if (owner_idx >= 0 && (size_t) owner_idx < np && cards[(size_t) owner_idx].can_p2p &&
+        tp0[(size_t) owner_idx] > tm0 && !owner_homes.empty()) {
+        const size_t oi = (size_t) owner_idx;
+        double mw = m_work, mb = m_bytes;
+        auto cnt = p_cnt;
+        auto pw = p_work;
+        auto pr = p_rows;
+        for (size_t s = 1; s <= owner_homes.size(); ++s) {
+            const StqPeerItem& it = owner_homes[s - 1];
+            const double w = exp_work(it.rows);
+            mw += w;
+            mb += (double) it.bytes;
+            cnt[oi] -= 1;
+            pw[oi] -= w;
+            pr[oi] -= it.rows;
+            double tm = 0.0;
+            std::vector<double> tp;
+            const double ms = eval_times(mw, mb, cnt, pw, p_ram_b, pr, tm, tp);
+            if (ms < best_ms) {
+                best_ms = ms;
+                res.pull_from_owner = s;
+                m_work = mw;
+                m_bytes = mb;
+                p_cnt = cnt;
+                p_work = pw;
+                p_rows = pr;
+                tm0 = tm;
+                tp0 = tp;
+            }
+            if (tm >= tp[oi]) break;
+        }
+    }
+
+    // 2) Greedily assign ascending-row RAM experts off main onto whichever eligible peer finishes earliest.
+    // Optimize makespan over movable cards (main + peers receiving RAM) so a fixed non-P2P owner's home-only
+    // time never blocks distributing RAM experts across main and idle helper peers.
+    if (!ram_items.empty()) {
+        std::vector<int> cur_owner(ram_items.size(), -1);
+        std::vector<size_t> ram_cnt(np, 0);
+        double cur_mw = m_work, cur_mb = m_bytes;
+        auto cur_cnt = p_cnt;
+        auto cur_pw = p_work;
+        auto cur_prb = p_ram_b;
+        auto cur_pr = p_rows;
+        double cur_tm = tm0;
+        std::vector<double> cur_tp = tp0;
+        double best_ram_ms = tm0;
+        std::vector<int> best_owner = cur_owner;
+
+        for (size_t i = 0; i < ram_items.size(); ++i) {
+            const StqPeerItem& it = ram_items[i];
+            const double w = exp_work(it.rows);
+            const double b = (double) it.bytes;
+            int pick = -1;
+            double pick_tp = cur_tm;
+            double pick_tm = 0.0;
+            std::vector<double> pick_tps;
+            for (size_t p = 0; p < np; ++p) {
+                if (cards[p].link <= 0.0 || cards[p].rows_rate <= 0.0) continue;
+                if (cards[p].f16_ok && it.rows <= fused_rows) continue;
+                cur_cnt[p] += 1;
+                cur_pw[p] += w;
+                cur_prb[p] += b;
+                cur_pr[p] += it.rows;
+                double cand_tm = 0.0;
+                std::vector<double> cand_tp;
+                (void) eval_times(cur_mw - w, cur_mb - b, cur_cnt, cur_pw, cur_prb, cur_pr, cand_tm, cand_tp);
+                cur_cnt[p] -= 1;
+                cur_pw[p] -= w;
+                cur_prb[p] -= b;
+                cur_pr[p] -= it.rows;
+
+                const double p_t = cand_tp[p];
+                if (p_t < cur_tm &&
+                    (pick < 0 || p_t < pick_tp - 1e-9 ||
+                     (std::abs(p_t - pick_tp) <= 1e-9 && cur_prb[p] < cur_prb[(size_t) pick]))) {
+                    pick = (int) p;
+                    pick_tp = p_t;
+                    pick_tm = cand_tm;
+                    pick_tps = std::move(cand_tp);
+                }
+            }
+            if (pick < 0) continue;
+            const size_t p = (size_t) pick;
+            cur_owner[i] = pick;
+            ram_cnt[p] += 1;
+            cur_mw -= w;
+            cur_mb -= b;
+            cur_cnt[p] += 1;
+            cur_pw[p] += w;
+            cur_prb[p] += b;
+            cur_pr[p] += it.rows;
+            cur_tm = pick_tm;
+            cur_tp = std::move(pick_tps);
+            double mov_ms = cur_tm;
+            for (size_t q = 0; q < np; ++q)
+                if (ram_cnt[q] > 0) mov_ms = std::max(mov_ms, cur_tp[q]);
+            if (mov_ms < best_ram_ms) {
+                best_ram_ms = mov_ms;
+                best_owner = cur_owner;
+            }
+        }
+        res.ram_owner = std::move(best_owner);
+    }
+    return res;
 }
 
 constexpr int kStqPeerFusedRows = 24;

@@ -214,19 +214,21 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         std::printf("stq peer prefill: skipped, no second card\n");
         return;
     }
-    constexpr int T2 = 96;
+    constexpr int T2 = 160;   // > max single-expert rows (128), matching the router's unique-token-per-expert invariant
     constexpr float kLimit2 = 10.0f;
-    // six experts mixing PAIR1 rates 24/28/36: small fused rows (8, 24, 16) and large GEMM rows (64, 128, 32),
-    // blobs on the peer card and in pinned RAM
+    // Nine experts mixing PAIR1 rates 24/28/36: three contiguous on_peer small experts (batched v8),
+    // two non-contiguous !on_peer small experts (multi-slot FusedPlan), and large GEMM experts on both sides.
     const auto p1 = [](int n) { return kc::kStqPairTypeBase + (n - 24) / 2; };
     struct PExp {
         int gu_t, d_t, rows;
         bool on_peer;
     };
-    const PExp pex[6] = {
-        {p1(24), p1(24), 8, true},    {p1(28), p1(28), 24, false}, {p1(36), p1(24), 64, true},
-        {p1(24), p1(36), 128, false}, {p1(36), p1(36), 16, false}, {p1(28), p1(28), 32, true},
+    const PExp pex[] = {
+        {p1(24), p1(24), 8, true},    {p1(28), p1(28), 24, true},  {p1(36), p1(24), 12, true},
+        {p1(28), p1(28), 20, false},  {p1(36), p1(24), 64, true},  {p1(24), p1(36), 128, false},
+        {p1(36), p1(36), 16, false},  {p1(28), p1(28), 32, true},  {p1(24), p1(28), 48, false},
     };
+    constexpr int kPeerExp = (int) (sizeof(pex) / sizeof(pex[0]));
     std::mt19937 rng2(4321);
     std::uniform_int_distribution<int> byte_d(0, 255);
     std::uniform_real_distribution<float> scale_d(0.25f, 4.0f);
@@ -238,10 +240,10 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         std::vector<int32_t> tok;
         int64_t row_off = 0;
     };
-    std::vector<PE> pes(6);
+    std::vector<PE> pes(kPeerExp);
     int64_t total_rows = 0;
     uint64_t max_blob = 0;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kPeerExp; ++i) {
         PE& pe = pes[(size_t) i];
         pe.L = kg::exl3_expert_layout(pex[i].gu_t, pex[i].d_t, H, FF);
         pe.blob.resize(pe.L.bytes);
@@ -292,7 +294,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     void* fused_scr2 = nullptr;
     check(cudaMalloc(&fused_scr2, kg::exl3_expert_scratch_bytes(24, H, FF)), "peer test fused scratch");
     const float one = 1.0f, zero = 0.0f;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kPeerExp; ++i) {
         const PE& pe = pes[(size_t) i];
         const int rows = pex[i].rows;
         uint8_t* blob0 = nullptr;
@@ -355,7 +357,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         check(cudaGetDeviceProperties(&p1, 1), "dev 1 props");
         const bool same_cc = (p0.major == p1.major && p0.minor == p1.minor);
         std::vector<StqPeerPrefill::Expert> pex_meta;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < kPeerExp; ++i) {
             const PE& pe = pes[(size_t) i];
             StqPeerPrefill::Expert xe;
             xe.blob = pex[i].on_peer ? pe.peer_blob : pe.pin_blob;
@@ -431,6 +433,140 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 std::printf("stq peer prefill all-large FP16 x: max abs %.2e rms_rel %.2e\n", max_abs, rms_rel);
                 v.expect(same_cc ? (max_abs < 1e-4) : (rms_rel < 1e-4), "all-large FP16 x matches single-card reference");
             }
+        }
+        // (3) Peer-side FP32 weighted reduction (force_reduce=true) + host-staged x broadcast vs CPU weighted sum.
+        {
+            std::vector<float> w_rows((size_t) total_rows);
+            std::uniform_real_distribution<float> wd(0.05f, 0.5f);
+            for (float& wf : w_rows) wf = wd(rng2);
+            const std::vector<float> ref_rows = ref_out.down();
+            std::vector<double> ref_acc((size_t) T2 * (size_t) H, 0.0);
+            for (const PE& pe : pes) {
+                for (int r = 0; r < (int) pe.tok.size(); ++r) {
+                    const size_t t = (size_t) pe.tok[(size_t) r];
+                    const size_t rr = (size_t) (pe.row_off + r);
+                    const double wr = (double) w_rows[rr];
+                    for (int c = 0; c < H; ++c)
+                        ref_acc[t * (size_t) H + (size_t) c] += wr * (double) ref_rows[rr * (size_t) H + (size_t) c];
+                }
+            }
+            float* hx_stage = nullptr;
+            check(cudaHostAlloc(&hx_stage, (size_t) T2 * (size_t) H * sizeof(float), cudaHostAllocPortable),
+                  "host x stage alloc");
+            std::memcpy(hx_stage, x2.data(), (size_t) T2 * (size_t) H * sizeof(float));
+            cudaEvent_t hx_ev = nullptr;
+            check(cudaEventCreateWithFlags(&hx_ev, cudaEventDisableTiming), "hx_ev create");
+            check(cudaEventRecord(hx_ev, st2), "hx_ev record");
+            StqPeerPrefill::RunOptions ropts;
+            ropts.w_rows = w_rows.data();
+            ropts.h_x_src = hx_stage;
+            ropts.h_x_is_f16 = false;
+            ropts.h_x_ready_ev = hx_ev;
+            ropts.force_reduce = true;
+            Dev<float> got_acc((size_t) T2 * (size_t) H);
+            if (!sp.can_reduce()) {
+                std::printf("stq peer prefill reduce: skipped (no room for d_acc_)\n");
+            } else if (!sp.run(dx2.p, T2, kLimit2, pex_meta, got_acc.p, st2, perr, nullptr, ropts) ||
+                       !sp.join(st2, perr, st2)) {
+                v.expect(false, "StqPeerPrefill peer-side FP32 reduction");
+            } else {
+                check(cudaStreamSynchronize(st2), "peer reduce sync");
+                const std::vector<float> g = got_acc.down();
+                const dstest::Err er = dstest::compare(g, ref_acc);
+                std::printf("stq peer prefill reduce+host_x: max abs %.2e max rel %.2e rms_rel %.2e\n",
+                            er.max_abs, er.max_rel, er.rms_rel);
+                v.expect(er.rms_rel < 1e-4, "peer-side FP32 reduction matches weighted single-card reference");
+                v.expect(std::all_of(g.begin(), g.end(), [](float f) { return std::isfinite(f); }),
+                         "peer-side reduced outputs finite");
+            }
+            // Also test multi-peer concurrent broadcast + reduction across all visible GPUs (>= 3).
+            if (n_dev >= 3 && sp.can_reduce()) {
+                std::vector<std::unique_ptr<StqPeerPrefill>> peers;
+                peers.reserve((size_t) (n_dev - 1));
+                bool all_open = true;
+                for (int d_i = 1; d_i < n_dev; ++d_i) {
+                    auto p_i = std::make_unique<StqPeerPrefill>();
+                    StqPeerPrefill::Dims pd = dims;
+                    pd.peer_device = d_i;
+                    std::string pe_i;
+                    if (!p_i->open(pd, pe_i) || !p_i->can_reduce()) {
+                        all_open = false;
+                        break;
+                    }
+                    peers.push_back(std::move(p_i));
+                }
+                if (all_open) {
+                    // Split pinned (non-on_peer) experts across all peer GPUs concurrently.
+                    std::vector<std::vector<StqPeerPrefill::Expert>> plists(peers.size());
+                    std::vector<std::vector<float>> pw(peers.size());
+                    size_t rr_cur = 0;
+                    for (size_t ei = 0; ei < pex_meta.size(); ++ei) {
+                        if (pex_meta[ei].on_peer) continue;
+                        const size_t pi = rr_cur++ % peers.size();
+                        StqPeerPrefill::Expert xe = pex_meta[ei];
+                        xe.out_off = (int64_t) pw[pi].size();
+                        plists[pi].push_back(xe);
+                        const size_t src_off = (size_t) pex_meta[ei].out_off;
+                        pw[pi].insert(pw[pi].end(), w_rows.begin() + (ptrdiff_t) src_off,
+                                      w_rows.begin() + (ptrdiff_t) (src_off + (size_t) xe.n));
+                    }
+                    std::vector<double> mp_ref((size_t) T2 * (size_t) H, 0.0);
+                    for (const PE& pe : pes) {
+                        if (pe.peer_blob != nullptr) continue;
+                        for (int r = 0; r < (int) pe.tok.size(); ++r) {
+                            const size_t t = (size_t) pe.tok[(size_t) r];
+                            const size_t rr = (size_t) (pe.row_off + r);
+                            const double wr = (double) w_rows[rr];
+                            for (int c = 0; c < H; ++c)
+                                mp_ref[t * (size_t) H + (size_t) c] +=
+                                    wr * (double) ref_rows[rr * (size_t) H + (size_t) c];
+                        }
+                    }
+                    Dev<float> mp_acc((size_t) T2 * (size_t) H), mp_tmp((size_t) T2 * (size_t) H);
+                    check(cudaMemsetAsync(mp_acc.p, 0, (size_t) T2 * (size_t) H * sizeof(float), st2), "zero mp_acc");
+                    check(cudaEventRecord(hx_ev, st2), "hx_ev mp record");
+                    bool mp_ok = true;
+                    for (size_t pi = 0; pi < peers.size(); ++pi) {
+                        if (plists[pi].empty()) continue;
+                        StqPeerPrefill::RunOptions o_i;
+                        o_i.w_rows = pw[pi].data();
+                        o_i.h_x_src = hx_stage;
+                        o_i.h_x_is_f16 = false;
+                        o_i.h_x_ready_ev = hx_ev;
+                        o_i.force_reduce = true;
+                        mp_ok = mp_ok && peers[pi]->run(dx2.p, T2, kLimit2, plists[pi], nullptr, st2, perr, nullptr,
+                                                        o_i);
+                    }
+                    for (size_t pi = 0; pi < peers.size() && mp_ok; ++pi) {
+                        if (plists[pi].empty()) continue;
+                        mp_ok = mp_ok && peers[pi]->wait_queued(perr);
+                        if (!mp_ok) break;
+                        check(cudaStreamWaitEvent(st2, (cudaEvent_t) peers[pi]->layer_done_event(), 0), "wait mp");
+                        const size_t bytes = (size_t) T2 * (size_t) H * sizeof(float);
+                        if (!peers[pi]->can_p2p()) {
+                            check(cudaMemcpyAsync(mp_tmp.p, peers[pi]->host_ret_ptr(), bytes, cudaMemcpyHostToDevice,
+                                                  st2),
+                                  "mp host->dev");
+                            if (peers[pi]->ret_free_event())
+                                check(cudaEventRecord((cudaEvent_t) peers[pi]->ret_free_event(), st2), "mp ret_free");
+                        } else {
+                            check(cudaMemcpyPeerAsync(mp_tmp.p, 0, peers[pi]->dev_acc_ptr(), peers[pi]->peer_device(),
+                                                      bytes, st2),
+                                  "mp p2p");
+                            if (peers[pi]->acc_free_event())
+                                check(cudaEventRecord((cudaEvent_t) peers[pi]->acc_free_event(), st2), "mp acc_free");
+                        }
+                        add_inplace(mp_acc.p, mp_tmp.p, (int64_t) T2 * (int64_t) H, st2);
+                    }
+                    check(cudaStreamSynchronize(st2), "mp sync");
+                    const dstest::Err er_mp = dstest::compare(mp_acc.down(), mp_ref);
+                    std::printf("stq multi-peer (%d peers) reduce+broadcast: max abs %.2e rms_rel %.2e\n",
+                                (int) peers.size(), er_mp.max_abs, er_mp.rms_rel);
+                    v.expect(mp_ok && er_mp.rms_rel < 1e-4, "multi-peer concurrent reduce+broadcast matches ref");
+                }
+            }
+            check(cudaEventDestroy(hx_ev), "hx_ev destroy");
+            cudaFreeHost(hx_stage);
         }
         sp.close();
     }
@@ -869,6 +1005,67 @@ int main() {
                 dstest::bench_line("gather_f32_to_f16 (512x5120)", us_old, (double) R_g * n_dim * 6.0);
                 dstest::bench_line("gather_f16        (512x5120)", us_new, (double) R_g * n_dim * 4.0);
             }
+        }
+    }
+    // Weighted accumulation kernels: scatter_weighted_add, gather_weighted_add_grouped, add_inplace (aligned + unaligned)
+    {
+        for (int n_dim : {5120, 5123}) {
+            const int T_a = 16, R_a = 24;
+            const std::vector<float> yh = dstest::randn((size_t) R_a * (size_t) n_dim, 101 + n_dim, 1.f);
+            const std::vector<float> base_h = dstest::randn((size_t) T_a * (size_t) n_dim, 201 + n_dim, 1.f);
+            const std::vector<float> add_h = dstest::randn((size_t) T_a * (size_t) n_dim, 301 + n_dim, 1.f);
+            std::vector<float> wh((size_t) R_a);
+            for (int r = 0; r < R_a; ++r) wh[(size_t) r] = 0.05f * (float) (r + 1);
+            // Unique tokens for scatter_weighted_add (R_u = T_a).
+            std::vector<int32_t> utok_scat((size_t) T_a);
+            for (int r = 0; r < T_a; ++r) utok_scat[(size_t) r] = (r * 7 + 3) % T_a;
+            Dev<float> dy(yh), dw(wh), dout_s(base_h), dout_g(base_h), dout_a(base_h), dadd(add_h);
+            Dev<int32_t> dtok_s(utok_scat);
+            scatter_weighted_add(dy.p, dtok_s.p, dw.p, T_a, n_dim, dout_s.p, st);
+            // Overlapping tokens for gather_weighted_add_grouped.
+            std::vector<std::pair<int32_t, int32_t>> pairs((size_t) R_a);
+            for (int r = 0; r < R_a; ++r) pairs[(size_t) r] = {(r * 5 + 1) % T_a, r};
+            std::sort(pairs.begin(), pairs.end());
+            std::vector<int32_t> utok, ustart, urow;
+            std::vector<float> uw;
+            for (size_t k = 0; k < pairs.size();) {
+                const int32_t t = pairs[k].first;
+                ustart.push_back((int32_t) k);
+                utok.push_back(t);
+                while (k < pairs.size() && pairs[k].first == t) {
+                    urow.push_back(pairs[k].second);
+                    uw.push_back(wh[(size_t) pairs[k].second]);
+                    ++k;
+                }
+            }
+            ustart.push_back((int32_t) pairs.size());
+            Dev<int32_t> dutok(utok), dustart(ustart), durow(urow);
+            Dev<float> duw(uw);
+            gather_weighted_add_grouped(dy.p, dutok.p, dustart.p, durow.p, duw.p, (int) utok.size(), n_dim, dout_g.p,
+                                        st);
+            add_inplace(dout_a.p, dadd.p, (int64_t) T_a * (int64_t) n_dim, st);
+            check(cudaStreamSynchronize(st), "accum kernels sync");
+            std::vector<double> ref_s(base_h.begin(), base_h.end()), ref_g(base_h.begin(), base_h.end()),
+                ref_a(base_h.begin(), base_h.end());
+            for (int r = 0; r < T_a; ++r)
+                for (int c = 0; c < n_dim; ++c)
+                    ref_s[(size_t) utok_scat[(size_t) r] * (size_t) n_dim + (size_t) c] +=
+                        (double) wh[(size_t) r] * (double) yh[(size_t) r * (size_t) n_dim + (size_t) c];
+            for (size_t b = 0; b < utok.size(); ++b) {
+                const size_t t = (size_t) utok[b];
+                for (int j = ustart[b]; j < ustart[b + 1]; ++j)
+                    for (int c = 0; c < n_dim; ++c)
+                        ref_g[t * (size_t) n_dim + (size_t) c] +=
+                            (double) uw[(size_t) j] * (double) yh[(size_t) urow[(size_t) j] * (size_t) n_dim + (size_t) c];
+            }
+            for (size_t i = 0; i < ref_a.size(); ++i) ref_a[i] += (double) add_h[i];
+            const dstest::Err es = dstest::compare(dout_s.down(), ref_s);
+            const dstest::Err eg = dstest::compare(dout_g.down(), ref_g);
+            const dstest::Err ea = dstest::compare(dout_a.down(), ref_a);
+            std::printf("accum kernels (n=%d): scatter max_abs %.2e, gather_grp max_abs %.2e, add max_abs %.2e\n",
+                        n_dim, es.max_abs, eg.max_abs, ea.max_abs);
+            v.expect(es.max_abs < 1e-6 && eg.max_abs < 1e-6 && ea.max_abs < 1e-6,
+                     "weighted accumulation kernels match fp64 reference");
         }
     }
     cudaStreamDestroy(st);

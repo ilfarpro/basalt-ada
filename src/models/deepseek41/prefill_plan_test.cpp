@@ -153,6 +153,13 @@ int main() {
         const StqPeerSplit s4 =
             plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
         CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+        // 5) Asymmetric 4080S (26.3 GB/s) + 5060 Ti (14.1 GB/s) at T=4096 hands peer a balanced RAM share
+        std::vector<StqPeerItem> peer_100(100, {100, blob});
+        std::vector<StqPeerItem> ram_220(220, {100, blob});
+        const StqPeerSplit s5 = plan_stq_peer_split(26.3e9, 14.1e9, 2.1e6, 1.5e6, 4096, 5120, 24, false, 0.0, 0.0,
+                                                    peer_100, ram_220);
+        CHECK(s5.pull_from_peer == 0);
+        CHECK(s5.give_from_ram >= 65 && s5.give_from_ram <= 110);
     }
 
     // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
@@ -186,6 +193,110 @@ int main() {
         bad.max_tokens = 0;
         CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
         CHECK(stq_peer_reserve_bytes(bad) == 0);
+    }
+
+    // STQ workspace sizing avoids MMQ R-row over-allocation and keeps a 4096-token chunk inside 3200 MiB (with kStqMargin)
+    // at DeepSeek V4.1 STQ geometry so 2-slot 262k context stays at 4096 instead of falling back to 2048.
+    {
+        Dims stq_d;
+        stq_d.n_embd = 5120;
+        stq_d.n_used = 8;
+        stq_d.n_expert = 384;
+        stq_d.n_ff_exp = 2304;
+        stq_d.engram_cols = 8 * 256;
+        stq_d.expert_blob_bytes = 11ull << 20;
+        stq_d.stq_dq_bytes = 167ull << 20;
+        stq_d.attn_fixed_bytes = 524ull << 20;
+
+        Dims mmq_d = stq_d;
+        mmq_d.stq_dq_bytes = 0;
+        CHECK(fixed_bytes(stq_d, 4096) < fixed_bytes(mmq_d, 4096));
+        CHECK(chunk_bytes(stq_d, 4096, kLong) + kStqMargin <= (3200ull << 20));
+        // Eliminating rows_ (640 MiB @ 4096, 1280 MiB @ 8192) unlocks cap=8192 inside 3600 MiB (with kStqMargin).
+        CHECK(chunk_bytes(stq_d, 8192, kLong) + kStqMargin <= (3600ull << 20));
+    }
+
+    // Multi-peer STQ load balancing: activates all 3 idle/owner 5060 Ti peers on long chunks with non-P2P host-staged x
+    // broadcast and peer-side FP32 reduction.
+    {
+        const uint64_t blob = 10500000ull;
+        const std::vector<StqPeerCard> cards = {
+            {14.1e9, 1.5e6, false, true, true},   // owner peer (non-P2P)
+            {14.1e9, 1.5e6, false, true, true},   // helper peer 1 (non-P2P)
+            {14.2e9, 1.5e6, false, true, true},   // helper peer 2 (non-P2P)
+        };
+        std::vector<StqPeerItem> owner_homes(110, {160, blob});
+        std::vector<StqPeerItem> ram_items(270, {160, blob});
+        const StqMultiPeerSplit ms = plan_stq_multi_peer_split(26.3e9, 2.1e6, 8192, 5120, 24, 0.0, 0.0, cards, 0,
+                                                               owner_homes, ram_items);
+        CHECK(ms.pull_from_owner == 0);   // never pull across non-P2P owner
+        int cnt[3] = {0, 0, 0}, on_main = 0;
+        for (int o : ms.ram_owner) {
+            if (o < 0) ++on_main;
+            else ++cnt[o];
+        }
+        // All 3 peers receive RAM work (at high rows_rate they balance on H2D bytes; owner >= 0, helpers > 50).
+        CHECK(on_main > 40);
+        CHECK(cnt[0] > 40 && cnt[1] > 50 && cnt[2] > 50);
+
+        // Helper peers with f16_ok skip fused (<= 24 row) RAM experts.
+        std::vector<StqPeerItem> mixed_ram = {{4, blob}, {16, blob}, {120, blob}, {160, blob}, {200, blob}};
+        const StqMultiPeerSplit ms_f16 = plan_stq_multi_peer_split(26.3e9, 2.1e6, 4096, 5120, 24, 0.0, 0.0, cards, -1,
+                                                                   {}, mixed_ram);
+        CHECK(ms_f16.ram_owner[0] == -1 && ms_f16.ram_owner[1] == -1);
+
+        // P2P owner-heavy pulls largest-row home experts back to main.
+        std::vector<StqPeerCard> p2p_cards = {{26.0e9, 1.5e6, true, true, true}};
+        std::vector<StqPeerItem> heavy_homes(200, {300, blob});
+        for (size_t i = 0; i < 40; ++i) heavy_homes[i].rows = 800;
+        const StqMultiPeerSplit ms_p2p = plan_stq_multi_peer_split(26.0e9, 2.1e6, 8192, 5120, 24, 0.0, 0.0, p2p_cards,
+                                                                   0, heavy_homes, {});
+        CHECK(ms_p2p.pull_from_owner > 0);
+
+        // Non-P2P heavy owner (real 4080S + 3x 5060 Ti MMQ-scaled rates): fixed owner home-only time > main time
+        // must NEVER block distributing RAM experts onto idle helper peers 1 and 2.
+        const std::vector<StqPeerCard> real_cards = {
+            {14.1e9, 0.334e6, false, false, true},
+            {14.1e9, 0.334e6, false, false, true},
+            {14.2e9, 0.334e6, false, false, true},
+        };
+        std::vector<StqPeerItem> heavy_nonp2p(87, {250, blob});
+        std::vector<StqPeerItem> ram_267(267, {150, blob});
+        const StqMultiPeerSplit ms_real = plan_stq_multi_peer_split(26.3e9, 0.794e6, 8192, 5120, 24, 0.0, 0.0,
+                                                                    real_cards, 0, heavy_nonp2p, ram_267);
+        CHECK(ms_real.pull_from_owner == 0);
+        int rcnt[3] = {0, 0, 0};
+        for (int o : ms_real.ram_owner)
+            if (o >= 0) ++rcnt[o];
+        CHECK(rcnt[1] > 50 && rcnt[2] > 50);
+
+        // Non-P2P reduction crossover: raw streaming beats serialized reduction below T * (1 + link0 / link_p).
+        const std::vector<StqPeerCard> red_card = {{14.1e9, 0.334e6, false, true, true}};
+        const std::vector<StqPeerCard> raw_card = {{14.1e9, 0.334e6, false, true, false}};
+        std::vector<StqPeerItem> owner_below(10, {1000, blob});   // 10000 <= 4096 * (1 + 26.3/14.1) = 11736
+        std::vector<StqPeerItem> ram_below(10, {100, blob});
+        const StqMultiPeerSplit ms_red_below = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         red_card, 0, owner_below, ram_below);
+        const StqMultiPeerSplit ms_raw_below = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         raw_card, 0, owner_below, ram_below);
+        CHECK(ms_red_below.ram_owner == ms_raw_below.ram_owner);
+
+        // Above crossover (15000 > 11736), reduction activates and changes peer return cost vs raw streaming.
+        const std::vector<StqPeerCard> red_fast = {{14.1e9, 0.794e6, false, true, true}};
+        const std::vector<StqPeerCard> raw_fast = {{14.1e9, 0.794e6, false, true, false}};
+        std::vector<StqPeerItem> owner_above(15, {1000, blob});
+        std::vector<StqPeerItem> ram_above(150, {150, blob});
+        const StqMultiPeerSplit ms_red_above = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         red_fast, 0, owner_above, ram_above);
+        const StqMultiPeerSplit ms_raw_above = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         raw_fast, 0, owner_above, ram_above);
+        int red_cnt = 0, raw_cnt = 0;
+        for (int o : ms_red_above.ram_owner)
+            if (o == 0) ++red_cnt;
+        for (int o : ms_raw_above.ram_owner)
+            if (o == 0) ++raw_cnt;
+        CHECK(red_cnt > 0 && raw_cnt > 0);
+        CHECK(red_cnt != raw_cnt);
     }
 
     if (g_fail) return 1;

@@ -24,10 +24,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int prev_plan = reopen_plan_;
         const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
         reopen_plan_ = 0;
-        // a final short tail after a yield boundary runs decode windows on the whole tier
-        // instead of reopening a prompt workspace just for a handful of tokens
-        const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-        if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+        // a final short tail after a yield boundary (or on STQ packs even while prefill_ is open) runs decode
+        // windows on the whole tier instead of reading a handful of tokens through the chunked prompt path
+        const bool is_stq = m_.prompt_dims().stq_dq_bytes > 0;
+        const int step_tail = is_stq ? kStqStepTailTokens : kStepTailTokens;
+        if (!r.more && r.n_tokens < step_tail &&
+            ((is_stq && prefill_) || (!prefill_ && std::max(prev_plan, plan_tokens) >= kLendTierTokens))) {
+            if (prefill_) {
+                if (short_prompt_) prefill_->cancel_ahead();
+                else close_prompt_path(/*reset_prompt=*/true);
+            }
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
@@ -276,7 +282,8 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
-    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+    const uint64_t long_margin = d.stq_dq_bytes > 0 ? prefillp::kStqMargin : prefillp::kMargin;
+    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : long_margin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
@@ -304,6 +311,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
+            prefill_->finish_init(after);
             if (short_prompt_) holder = this;
             return true;
         }
@@ -318,7 +326,8 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    const uint64_t margin = d.stq_dq_bytes > 0 ? prefillp::kStqMargin : prefillp::kMargin;
+    return prefillp::chunk_bytes(d, c, tokens) + margin + (256ull << 20);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.

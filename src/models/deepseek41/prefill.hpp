@@ -44,6 +44,8 @@ public:
     virtual void open_split_shares(int total_tokens) { (void) total_tokens; }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Allocates optional opportunistic pre-stage VRAM slots after all prefill buffers are resident.
+    virtual void finish_init(uint64_t keep_free_bytes) { (void) keep_free_bytes; }
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.

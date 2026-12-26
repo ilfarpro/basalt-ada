@@ -126,3 +126,83 @@ Companion benchmark log to [ds41-stq-ada-audit.md](ds41-stq-ada-audit.md) (§1�
   - 4-arm ABBA (`A1, B1, B2, A2`, `-p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`): `conv` `35.62 → 35.52 ms/w` (`-0.09`, `-0.26%`), `struct` `46.53 → 46.40 ms/w` (`-0.13`, `-0.28%`), `prose` `29.94 → 31.14 ms/w` (`+1.19`, `+3.99%`, draft-length jitter), `pp16384` `1074.5 → 1077.5 t/s` (`+0.3%`). 9-slot `nsys` (`conv+struct`): `Down` (`gx=160`, `NWARP=3`) improved **`-3.6%`** (`9.88 → 9.52 us/gy`; `5060 Ti` `-3.4%..-3.7%`, `4080S` `-4.1%`), while `Gate/Up` (`gx=144`, `NWARP=4`) stayed flat at **`-0.2%`** (`18.13 → 18.09 us/gy`; `4080S` `+1.1%`).
   - *Why rejected / hardware limit:* Per-rate probing (`n = 30..42`) and SASS inspection on `RTX 5060 Ti` (`36 SMs`, `425.9 GB/s` peak) showed `n = 42` already hits **`403.6 GB/s` (`94.8%` of DRAM peak)**, while `n = 30..36` (`531–564 us`) hits the INT/ALU issue ceiling of PAIR1 codebook decode (`193 LOP3 + 129 SHF + 128 PRMT + 86 IMAD` per `b`-iteration for 16 `HMMA`). Reverted rather than adding 3-way kernel specialization and `max_group_entries` plumbing for `-0.13 ms/w` within ABBA noise.
 - **Hardware-limit summary after Opt 1–5 (4-GPU main bench box):** CPU RAM copy (`PeerMove`, Opt 5) `99.5 GB/s` (`91.4%` DDR4 peak, steady `land()` `0.04 ms/w`); GPU 0 `lm_head` (`mx_bf16_mmvq_kernel`, `1.90 ms/w`) `~696 GB/s` (`99.5%` `4080S` peak); GPU 0 dense/attn (Opt 4) + routed experts overlapped behind `wait_word_kernel`; Peer `3× 5060 Ti` `exl3_pair_bands_v8_kernel` at `94.8%` DRAM peak (`n = 42`) / PAIR1 ALU decode ceiling (`n = 30..36`).
+
+## Opt 6: STQ Peer Prefill Pipeline, Non-P2P Host-Return & 2-Slot Sizing (`ad2d3a1f8`, 2026-12-26)
+- **Root causes (explaining ~`628 tok/s` live 2-slot 262k serve vs `1080–1288 tok/s` bench):**
+  1. **2048-token chunk collapse:** 430 of 452 long chunks in live `2SLOT 262k` serve fell back from `4096` to `2048` tokens because pure-STQ packs wasted `~353.5 MiB` on unused MMQ buffers (`xq1_`, `xq2_`, `gu_`) plus `1 GiB` `kMargin`.
+  2. **Per-expert host syncs:** `StqPeerPrefill::queue_fused()` called `cudaEventSynchronize(plan_safe_ev_[b])` on every fused expert (`ne <= 24`; `117` syncs / `115.5 ms` in baseline Layer 5 `nsys`).
+  3. **`52 ms/layer` non-P2P bounce deadlock:** On mixed-CC `4080S (sm_89) + 5060 Ti (sm_120)` without P2P, `cudaMemcpyPeerAsync` on peer `out_st_` blocked on `dev 0`'s H2D copy engine while `dev 0` `copy_` saturated it for `65 ms`, filling `d_out_[0..1]` and stalling `dev 1/2` for `52 ms` (`36.9..88.6 ms` in Stage 1 `nsys`).
+  4. **Tail routing & split model:** Tiny final STQ tails (`< kStqStepTailTokens`) ran through `routed_stq` when `prefill_` was open, and `plan_stq_peer_split` underestimated link efficiency (`0.70 * link0`, `0.55 * link1`, `0.35 * p2p_raw`).
+- **Fix (`ad2d3a1f8`, branch `perf/ds41-stq-prefill`):**
+  - Replaced 2-slot `FusedPlan` with per-layer double-buffered `kFusedPlanCap = 512` + `kV8PlanWords` (`96 KiB` total), batched contiguous `on_peer` small runs (`ne <= 24`, len `>= 2`) via `exl3_expert_grouped_v8` using `d_gu_` as scratch, and interleaved `!on_peer`/peer experts 1:1.
+  - Added a shared portable pinned host-return buffer (`host_ret`) when bidirectional P2P is unavailable (`out_st_` D2H → `main` `copy_` H2D), eliminating the `52 ms` bounce deadlock.
+  - Sized pure-STQ `xq1_`/`xq2_`/`gu_` and `fixed_bytes()`/`kStqMargin` (`512 MiB`) accurately (`-353.5 MiB` VRAM), routed final short STQ tails through `step_prompt_tokens`, and updated `plan_stq_peer_split` link factors (`0.90/0.90/0.85`).
+- **Verification & `nsys`:** `check_stderr_logging.sh`, `check_cu_includes.sh`, `prefill_plan_test` + `memory_plan_test` (`2/2`), and `ds41_prefill_ffn_parity` PASS across `1,0` non-P2P (`rms_rel 3.13e-05 / 3.52e-05`), `0,2` P2P (`0.00e+00`), and `1` single-GPU. Greedy `32/32` `--diag-tier-frozen` exact match vs `0dfb74cb83` (`511`-tok `ffn` `2988 → 1767 ms`, `-40.9%`). In `nsys` (`/tmp/pp-nsys-cand1b/ds41_pp16k.sqlite`), Layer 5 dropped `150.6 → 91.74 ms` (`-39.1%`), Layer 15 `140.86 → 96.85 ms` (`-31.2%` vs Stage 1), `h_ret_` H2D ran at `25.4–25.9 GB/s` (`96.6–98.5%` of `26.3 GB/s`), and 16/19 Chunk 2 layers finished GPU 0 and peer within `2.3–4.6 ms` (L1/L15/L19 gaps `26.2/14.9/7.8 ms`).
+- **4-arm ABBA (`A = 0dfb74cb83`, `B = ad2d3a1f88`, `DIRTY 0`, order `A1, B1, B2, A2`; main bench box, `4080S 320 W` `gpu_unlock` + `3× 5060 Ti 180 W`, `--gpu 1,0,2,3 --gpu-mode peer -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`, identical `4711` slots / `360` primary / `103,642 MiB` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-stq-pp1b/abba/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp16384` (`tok/s` / `ms`) | `1081.3 / 14274` | **`1601.3 / 9639`** | **`1612.7 / 9571`** | `1056.1 / 14615` | `1068.7` | **`1607.0`** | **`+50.37%`** |
+| `4096 (all→L20)` steady `ffn` (`ms`) | `2390–2423` | **`1415–1421`** | **`1385–1412`** | `2460–2496` | `~2442` | **`~1408`** | **`-42.4%`** |
+| `3146 (40L)` `ffn` (`ms`) | `4534` | **`2540`** | **`2507`** | `4660` | `4597` | **`2524`** | **`-45.1%`** |
+| `tg conv` (`tok/s` / `ms/w` / `p/s`) | `61.92 / 39.29 / 25.45` | `58.20 / 39.76 / 25.15` | `59.13 / 39.37 / 25.40` | `61.71 / 40.38 / 24.76` | `61.81 / 39.84 / 25.11` | `58.67 / 39.56 / 25.28` | `-5.10%* / -0.68% / +0.67%` |
+| `tg struct` (`tok/s` / `ms/w` / `p/s`) | `127.85 / 50.23 / 19.91` | `130.40 / 50.73 / 19.71` | `126.31 / 50.80 / 19.69` | `127.00 / 50.47 / 19.81` | `127.43 / 50.35 / 19.86` | `128.36 / 50.76 / 19.70` | `+0.73% / +0.81% / -0.81%` |
+| `tg prose` (`tok/s` / `ms/w` / `p/s`) | `56.40 / 33.72 / 29.66` | `56.29 / 34.38 / 29.08` | `53.07 / 34.52 / 28.97` | `53.24 / 34.57 / 28.92` | `54.82 / 34.15 / 29.29` | `54.68 / 34.45 / 29.03` | `-0.24% / +0.89% / -0.90%` |
+
+- *Sanity note:* Decode shifts track `mean_t` jitter (`conv` `3.127 → 3.010`, `A2` `942` tok `dlen 2.21`; `struct` `6.647 → 6.725`, `B1` `6661` vs `6461` tok; `prose` `2.489 → 2.537`).
+- **2-slot 262k `pp65536` (`ad2d3a1f88`, `--vram-reserve-mib 64 --peer-reserve-mib 64 --max-context 262144 --max-running 2`, `4833` slots / `320` primary / `102,034 MiB` RAM / `0` SSD, `0` warnings; `/tmp/ds41-stq-pp1b/pp64k_2slot.json`):** **`1886.59 tok/s` engine (`1882.77` wall, `32.69 s` for `61,665` tok)** — all 15 full chunks stayed at `4096` tokens (`ch0 1673 ms`, steady `1417–1486 ms`, `ch14` 40L `2659 ms`, `224`-tok tail `1121 ms`; zero `2048` fallback).
+
+## Opt 7: Stage 2 Multi-Peer STQ Prefill, 8192-Tok Chunks & Persistent Host Staging (`6956caa81..5ee6a6745`, 2026-12-26)
+- **Root causes after Stage 1 (`ad2d3a1f8`):**
+  1. Only 1 peer (`owner`) ran per layer while the other two `5060 Ti` cards sat idle.
+  2. `rows_` (`640 MiB` @ 4096, `1280 MiB` @ 8192) kept pure-STQ chunk cap at `4096`.
+  3. Per-prompt `cudaHostAlloc` + `cudaFreeHost` on `3 × 1.28 GiB` per-peer `h_ret_` + `240 MiB` `stq_h_x_`/`stq_h_x_f16_` cost **`2975.0 ms`** (`2236.4 ms` alloc + `738.6 ms` free) in Commit 1 `nsys` (`/tmp/pp-nsys-c1b/ds41_pp16k.sqlite`), wiping out `+2.07 s` of GPU speedup on `pp16384`.
+- **Changes (branch `perf/ds41-stq-prefill`):**
+  - `6956caa81` — Activated all 3 peer `5060 Ti` GPUs simultaneously via `plan_stq_multi_peer_split` + 1× GPU 0 D2H host-staged portable pinned activation broadcast + optional peer-side FP32 reduction (`d_acc_`); dropped `rows_` on `all_stq_` packs via float4-vectorized deterministic `scatter_weighted_add` / `gather_weighted_add_grouped` / `add_inplace` → unlocks **`cap = 8192`** with zero decode slot loss (`4833` in 2-slot 262k, `4711` in 1-slot 61k). *(Rejected: scaling `sm_120` `rows_rate` 2× regressed `pp65536` `2478.8 → 2297.3 tok/s`, reverted.)*
+  - `cdb4dfd52` — Added opportunistic cross-layer H2D prefetch (16 pre-stage blob slots on GPU 0, up to 16 on peers where VRAM headroom allows) and short-chunk (`T = 64..512`) AVX2 CPU `ExpertPool` offload (`ne <= 8` RAM experts in parallel with all 4 GPUs: `T=223` `ffn 1015 → 808 ms` `-20.4%`, `T=511` `ffn 1219 → 1045 ms` `-14.3%`).
+  - `5ee6a6745` — Replaced per-peer `h_ret_` (`3 × 1.28 GiB`) with ONE shared portable pinned `stq_peer_ret` (`E` rows, `1.28 GiB` @ 8192) indexed by disjoint `RunOptions::host_ret_off` slices, and persisted `stq_h_x`, `stq_h_x_f16`, and `stq_peer_ret` in `PromptHost` (soft pre-alloc under `ram_budget(true)` headroom, reused across prompts at `0 ms`).
+- **Verification & `nsys` (`/tmp/pp-nsys-stage2/ds41_pp16k.sqlite`):** `check_stderr_logging.sh`, `check_cu_includes.sh`, `prefill_plan_test`, `memory_plan_test`, and `ds41_prefill_ffn_parity` (`1`, `1,0`, `0,2`, `1,0,2,3`) PASS; greedy `32/32` `--diag-tier-frozen` exact match vs `ad2d3a1f8` (`511`-tok `ffn 1020 ms`, `-42.3%` vs Stage 1 `1767 ms`, `-65.9%` vs baseline `2988 ms`). In `nsys`, `cudaHostAlloc` during prompt dropped `2236.4 → 0.00 ms` (`n = 0`) and `cudaFreeHost` during prompt dropped `738.6 → 3.48 ms` (`318.0 ms` runs only at process exit); all 4 GPUs ran concurrently (`GPU 0` `5835.8 ms`, `GPU 1/2/3` `1329.2 / 1018.4 / 912.0 ms`, peer links `13.9–14.0 GB/s`).
+- **4-arm ABBA (`A = ad2d3a1f88`, `B = 5ee6a67453`, `DIRTY 0`, order `A1, B1, B2, A2`; main bench box, `4080S 320 W` `gpu_unlock` + `3× 5060 Ti 180 W`, `--gpu 1,0,2,3 --gpu-mode peer -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`, identical `4711` slots / `360` primary / `101.2 GiB` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-stq-pp2/abba2/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp16384` (`tok/s` / `ms`) | `1599.8 / 9648` | **`2298.9 / 6714`** | **`2302.0 / 6705`** | `1602.3 / 9633` | `1601.1 / 9640` | **`2300.5 / 6710`** | **`+43.68% / -30.40%`** |
+| `pp16384` wall (`tok/s`) | `1592.0` | **`2283.4`** | **`2286.2`** | `1594.0` | `1593.0` | **`2284.8`** | **`+43.43%`** |
+| `tg conv` (`tok/s` / `ms/w` / `p/s`) | `59.39 / 38.93 / 25.69` | `60.25 / 38.62 / 25.89` | `56.00 / 38.54 / 25.94` | `56.71 / 39.99 / 25.01` | `58.05 / 39.46 / 25.35` | `58.13 / 38.58 / 25.92` | `+0.13% / -2.22% / +2.25%` |
+| `tg struct` (`tok/s` / `ms/w` / `p/s`) | `129.12 / 49.79 / 20.08` | `128.35 / 50.04 / 19.98` | `126.12 / 50.92 / 19.64` | `127.45 / 50.34 / 19.86` | `128.28 / 50.07 / 19.97` | `127.23 / 50.48 / 19.81` | `-0.82% / +0.83% / -0.82%` |
+| `tg prose` (`tok/s` / `ms/w` / `p/s`) | `52.58 / 32.05 / 31.20` | `55.50 / 33.21 / 30.11` | `55.08 / 33.83 / 29.56` | `52.60 / 35.37 / 28.28` | `52.59 / 33.71 / 29.74` | `55.29 / 33.52 / 29.84` | `+5.13% / -0.56% / +0.33%` |
+
+- *Sanity note:* Decode shifts track `mean_t` jitter (`conv` `3.028 → 2.862`, `struct` `6.559 → 6.632`, `prose` `2.462 → 2.489`); zero decode regression. `B1/B2` ran 2 chunks (`8192` + `7242`) with `3/3` peers open (`0` reduce at `cap = 8192` because `d_acc_` exceeds peer VRAM slack; `3/3` reduce active at `cap = 512`), `16` main pre-stage slots, `~669 ms` non-GPU overhead (`B2`: `2502 + 3534 ms` GPU vs `6705 ms` total).
+- **2-slot 262k `pp65536` (`5ee6a67453`, `--vram-reserve-mib 64 --peer-reserve-mib 64 --max-context 262144 --max-running 2`, `4833` total / `320` primary / `1515, 1508, 1490` peer / `99.6 GiB` RAM / `0` SSD, `0` warnings; `/tmp/ds41-stq-pp2/pp64k_2slot_final.json`):** **`2784.98 tok/s` engine (`2777.02` wall, `22.14 s` for `61,665` tok)** — **`+47.6%`** vs Stage 1 (`1886.6`), **`+116.1%`** vs baseline (`1288.5`); steady 8192-tok chunks `ffn 1667–1693 ms`, `attn 736–790 ms`, `2493–2547 ms/pass`.
+
+## Opt 8: Defer `stq_pre_blobs_`, Overlap `stq_h_x_` D2H & Gate Non-P2P Reduce (`31e99fbc7`, 2026-12-26)
+- **Root causes (from live 2-slot `262k` serve `engine.log` showing `1583–1660 tok/s` vs `2785 tok/s` bench):**
+  1. `PrefillFfnImpl::init()` allocated 16 opportunistic `stq_pre_blobs_` (~`171 MiB`) before `PrefillImpl` / `open_batch` allocations and `make_prefill_fit()`'s margin check, silently forcing `chunk cap 8192 → 4096` once 2-slot KV grew past ~`90k` tokens.
+  2. Non-P2P `stq_h_x_` D2H (`168 MB` at `T = 8192`) waited until `routed_stq()` after `cast_f32_to_f16`, leaving the D2H link idle during `shared()` MXFP8 GEMMs.
+  3. On `cap = 4096`, `StqPeerPrefill::open()` dropped `d_out_[1]` to fit `can_reduce_` and serialized end-of-layer return even when raw overlapped streaming beat reduction.
+- **Fix (`31e99fbc7`, branch `perf/ds41-stq-prefill`):**
+  - Deferred `stq_pre_blobs_` allocation and the `peer STQ prefill:` log line to `finish_init(keep_free_bytes)` called after `make_prefill_fit()` accepts `cap` (keeping `after + 32 MiB` free).
+  - Passed `nx` into `prepare_routed(..., x)` to start non-P2P `stq_h_x_` D2H on `d2h_st_` right after `ids_ev_out_`, overlapping with `shared()`, with `x_h_f32_ready_ev_` waited on before `cd.sum` overwrites `cd.normed`.
+  - Kept `d_out_[1]` alongside `can_reduce_` when peer VRAM fits (dropping `d_out_[1]` only as fallback) and gated non-P2P `use_reduce` (and `plan_stq_multi_peer_split` pricing) on `total > ceil(T * (1 + link0 / link1))`.
+- **Verification:** `check_stderr_logging.sh` & `check_cu_includes.sh` PASS; `prefill_plan_test` (tightened above-crossover check `red_cnt != raw_cnt`) + `memory_plan_test` `2/2` PASS; `ds41_prefill_ffn_parity` PASS on `1`, `1,0`, `0,2` (P2P bitwise `0.00e+00`, `reduce+host_x rms_rel 3.32e-08`), and `1,0,2,3` (`rms_rel 2.94e-05..3.51e-05`); greedy `32/32` `--diag-tier-frozen` exact match vs `greedy_c3.out` (`511`-tok `ffn` `1020 → 1006 ms`). Live 2-slot `262k --vision` check (`/tmp/ds41-prefill-fix/bench_serve_cfg.json`, `4833/320`, `102,034 MiB` RAM): `pp4096` `1244.9` (`cap 4096`, `3 reduce`), `pp16384` `2481.5` (`cap 8192`), `pp65536` `2960.8 tok/s` (`cap 8192`, `0 reduce`, `ffn 1536–1597 ms`).
+- **4-arm ABBA — 1-slot (`A = 5ee6a67453`, `B = 31e99fbc75`, `DIRTY 0`, order `A1, B1, B2, A2`; main bench box, `4080S 320 W` `gpu_unlock` + `3× 5060 Ti 180 W`, `--gpu 1,0,2,3 --gpu-mode peer -p 16384 -t conv,struct,prose --seed 1 -- --kv fp8 --ple-io direct`, identical `4711/360` slots / `103,642 MiB` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-prefill-fix/abba/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp16384` (`tok/s` / `ms`) | `2305.4 / 6695` | **`2363.0 / 6532`** | **`2380.1 / 6485`** | `2313.1 / 6673` | `2309.2 / 6684` | **`2371.5 / 6508`** | **`+2.70% / -2.63%`** |
+| `pp16384` wall (`tok/s`) | `2289.8` | **`2346.1`** | **`2362.6`** | `2297.6` | `2293.7` | **`2354.4`** | **`+2.65%`** |
+| `ch0` / `ch1` `ffn` (`ms`) | `1834 / 2482` | **`1739 / 2425`** | **`1742 / 2388`** | `1816 / 2480` | `1825 / 2481` | **`1740 / 2406`** | **`-4.63% / -3.00%`** |
+| `tg conv` (`tok/s` / `ms/w` / `p/s`) | `60.46 / 38.66 / 25.87` | `58.10 / 37.43 / 26.71` | `59.31 / 39.02 / 25.63` | `61.39 / 39.22 / 25.50` | `60.92 / 38.94 / 25.68` | `58.71 / 38.23 / 26.17` | `-3.64%* / -1.82% / +1.90%` |
+| `tg struct` (`tok/s` / `ms/w` / `p/s`) | `127.98 / 50.18 / 19.93` | **`129.08 / 49.76 / 20.10`** | **`129.14 / 49.73 / 20.11`** | `127.25 / 50.47 / 19.81` | `127.62 / 50.33 / 19.87` | **`129.11 / 49.75 / 20.10`** | **`+1.17% / -1.16% / +1.17%`** |
+| `tg prose` (`tok/s` / `ms/w` / `p/s`) | `54.68 / 33.25 / 30.07` | `54.22 / 32.55 / 30.72` | `55.98 / 33.33 / 30.00` | `55.97 / 32.95 / 30.35` | `55.32 / 33.10 / 30.21` | `55.10 / 32.94 / 30.36` | `-0.41%* / -0.48% / +0.49%` |
+
+- **4-arm ABBA — 2-slot `262k` cold `pp65536` (`A = 5ee6a67453`, `B = 31e99fbc75`, `DIRTY 0`, order `A1, B1, B2, A2`; `--vram-reserve-mib 64 --peer-reserve-mib 64 --max-context 262144 --max-running 2`, identical `4833/320` slots / `102,034 MiB` RAM / `0` SSD, `0` warnings; logs `/tmp/ds41-prefill-fix/abba_pp64k/{A1,B1,B2,A2}`):**
+
+| Metric | A1 | B1 | B2 | A2 | Avg A | Avg B | Delta (B vs A) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `pp65536` (`tok/s` / `ms`) | `2792.9 / 22079` | **`2861.3 / 21551`** | **`2871.8 / 21473`** | `2804.6 / 21987` | `2798.8 / 22033` | **`2866.6 / 21512`** | **`+2.42% / -2.36%`** |
+| `pp65536` wall (`tok/s`) | `2784.2` | **`2853.3`** | **`2862.8`** | `2795.8` | `2790.0` | **`2858.0`** | **`+2.44%`** |
+| `ch1..6` `ffn` avg (`ms`) | `1672.8` | **`1586.8`** | **`1584.5`** | `1651.8` | `1662.3` | **`1585.7`** | **`-4.61%`** |
+| `ch1..6` `ms/pass` avg | `2518.2` | **`2433.3`** | **`2432.2`** | `2495.8` | `2507.0` | **`2432.8`** | **`-2.96%`** |
+
+- *Sanity note:* All arms ran `cap = 8192`, `0 reduce`, `16 main + 0 peer`. Decode `tok/s` shifts on `tg conv` / `tg prose` track `mean_t` jitter (`conv` `3.002 → 2.881`, `prose` `2.486 → 2.392`), while `ms/w` and `p/s` slightly improved on all three fixtures.
