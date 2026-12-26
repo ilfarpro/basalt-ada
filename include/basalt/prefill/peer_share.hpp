@@ -33,6 +33,9 @@ public:
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
         int stage_bufs = 2;            ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+        /// The caller broadcasts the layer's activations (and routing weights) once for several second cards: this share
+        /// allocates no activation staging of its own and `run` takes a SharedInput.
+        bool shared_input = false;
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
     static uint64_t peer_bytes(const Dims& d);
@@ -83,16 +86,33 @@ public:
         int n = 0;
         bool group = false;
     };
-    /// Optional peer-side FP32 weighted-sum reduction: when `acc_dst` and `w_main` are set, the second card has headroom
-    /// for a temporary [n_tokens, n_embd] accumulator, and the layer sends more than `n_tokens` rows, `run` accumulates
-    /// each expert's weighted rows on the second card and transfers only the reduced [n_tokens, n_embd] sum into `acc_dst`,
-    /// setting `active = true`. Tokens within each Expert must be unique.
+    /// Optional peer-side FP32 weighted-sum reduction: when `acc_dst` (or `host_acc_dst`) and `w_main` are set, the second
+    /// card has headroom for a temporary [n_tokens, n_embd] accumulator, and the layer sends more than `n_tokens` rows,
+    /// `run` accumulates each expert's weighted rows on the second card and transfers only the reduced [n_tokens, n_embd]
+    /// sum into `acc_dst`, setting `active = true`. Tokens within each Expert must be unique.
+    /// With `host_acc_dst` (caller-owned portable pinned memory) the sum goes to the host in slices and the caller finishes
+    /// it (reduces several cards' sums, uploads it): `join` then does not make a main stream wait.
     struct Reduce {
         const float* w_main = nullptr;            ///< main card: routing weights indexed by Expert::pair
         int64_t w_count = 0;                      ///< floats in w_main (<= Dims::max_rows)
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
         bool active = false;                      ///< out: true when this run uses peer-side reduction
+        float* host_acc_dst = nullptr;            ///< portable pinned host [n_tokens, n_embd] D2H target (instead of acc_dst)
+        uint16_t* host_acc_bf16 = nullptr;        ///< portable pinned host [n_tokens, n_embd] BF16 D2H target (FP32 accum on peer)
+        int64_t host_slice_rows = 0;              ///< slice height of host_acc_* (0: Dims::launch_rows)
+        void* const* host_slice_events = nullptr; ///< optional second-card cudaEvent_t per slice, recorded after its copy
+        int host_slice_count = 0;                 ///< entries of host_slice_events
     };
+    /// What a caller that broadcasts the layer's inputs once for several second cards hands `run` (Dims::shared_input).
+    struct SharedInput {
+        const void* hxq = nullptr;                ///< portable pinned q8_1 activations [n_tokens, n_embd]
+        const float* hw = nullptr;                ///< portable pinned routing weights [w_count] (null without reduction)
+        void* ev_xq = nullptr;                    ///< cudaEvent_t recorded on the main card once hxq / hw are ready
+    };
+    /// The second card's event recorded once it has copied the layer's inputs in (the broadcast may then be rewritten).
+    void* input_done_event() const;
+    /// The second card's event recorded after the last slice of a host-staged reduction.
+    void* acc_out_event() const;
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
@@ -104,7 +124,7 @@ public:
     /// the consecutive rows of `dst` (main card, n_embd floats a row), or in `reduce->acc_dst` when peer reduction activates.
     /// False only on a bad argument.
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
-             std::string& err, Reduce* reduce = nullptr);
+             std::string& err, Reduce* reduce = nullptr, const SharedInput* shared_in = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);

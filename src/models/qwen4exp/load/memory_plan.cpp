@@ -126,8 +126,8 @@ uint64_t tensor_bytes(const core::Json* tensors, const std::string& name) {
 }
 
 // gpu-mode peer (TierPeers): the experts the main card's `slots` leave out, then copies of its coldest unless
-// --peer-exclusive, dealt over the peers by model::deal_peers; each peer keeps its tier's buffers and the first one its
-// prompt buffers before the deal
+// --peer-exclusive, dealt over the peers by model::deal_peers; each peer keeps its tier's buffers and its prompt buffers
+// before the deal
 std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g, int64_t slots,
                                           model::MemoryPlan& p) {
     const int64_t n_experts = g.n_layers * g.n_expert;
@@ -139,7 +139,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
     std::vector<uint64_t> keep(ask.cards.size(), 0);
     for (size_t i = 1; i < ask.cards.size(); ++i)
         keep[i] = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
-                  (i == 1 && o.prefill_chunk > 0 ? prefill::Prefill::peer_bytes(o.prefill_chunk, ask.cards[i].device) : 0);
+                  (o.prefill_chunk > 0 ? prefill::Prefill::peer_bytes(o.prefill_chunk, ask.cards[i].device) : 0);
     const size_t first = p.cards.size();
     model::plan_peers(o.gpus, ask.cards, s, keep, p);
     return {p.cards.begin() + (std::ptrdiff_t) first, p.cards.end()};

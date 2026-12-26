@@ -15,31 +15,81 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
-#include <memory>
 
 namespace basalt::prefill {
 using namespace detail;
 
-// multi-GPU: the peer GPU's share of a routed-only prompt chunk's experts, on the shared transport (prefill::PeerShare).
-// Per MoE layer the peer computes the rows routed to the experts it holds, with the products the primary would run on
-// them (MMQ from its own slots gathered into group buffers), and the rows land in the primary's Dm - the rows are laid
-// out local-first, so the peer's are one contiguous block at the end.
-struct PeerPrefill {
-    core::PeerExperts* peer = nullptr;
-    int dev = -1;
-    int64_t cap_rows = 0, T_max = 0;
-    // a group = up to MMQ_GROUP experts and at most G rows, one launch
-    int64_t G = 0;
-    std::unique_ptr<PeerShare> share;
+// A peer group buffer: gate/up of up to kPeerLaunchExperts experts and a zeroed tail, then from this offset their down
+// matrices, a zeroed tail and the NVFP4 scale tails (peer_scales).
+inline size_t peer_down_at(const MmqPlan& mp) { return al256((size_t) kPeerLaunchExperts * mp.gu_max + MMQ_TAIL); }
+inline float* peer_scales(uint8_t* grp_d) {
+    return (float*) (grp_d + (size_t) kPeerLaunchExperts * mmq_plan().d_max + MMQ_TAIL);
+}
+
+// Persistent lightweight thread pool that sums N-1 peer BF16 host_acc buffers into the first peer's slice in FP32.
+struct HostReducer {
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    bool quit = false;
+    uint64_t gen = 0;
+    int pending = 0;
+    uint16_t* dst = nullptr;
+    const uint16_t* const* srcs = nullptr;
+    int n_src = 0;
+    size_t n_elems = 0;
+
+    explicit HostReducer(int n_threads);
+    ~HostReducer();
+    HostReducer(const HostReducer&) = delete;
+    HostReducer& operator=(const HostReducer&) = delete;
+
+    void reduce_slice_bf16(uint16_t* dst_p, const uint16_t* const* srcs_p, int n_src_p, size_t n_elems_p);
 };
 
-// A peer group buffer: gate/up of up to MMQ_GROUP experts and a zeroed tail, then from this offset their down matrices,
-// a zeroed tail and the NVFP4 scale tails (grp_scales).
-inline size_t peer_down_at(const MmqPlan& mp) { return al256(MMQ_GROUP * mp.gu_max + MMQ_TAIL); }
+// multi-GPU: every peer GPU's share of a prompt chunk's MMQ experts, over prefill::PeerShare with a single shared
+// activation broadcast and pipelined host-side FP32 reduction when 2+ peers reduce.
+struct MultiPeerPrefill {
+    struct PeerCard {
+        core::PeerExperts* peer = nullptr;
+        int dev = -1;
+        double link_gbps = 0.0;
+        double sm_hz = 0.0;
+        std::unique_ptr<PeerShare> share;
+        uint16_t* host_acc_bf16 = nullptr;      // portable pinned [T_max, N] BF16 (allocated for every peer)
+        std::vector<cudaEvent_t> slice_ev;      // peer-side event per kPeerReduceSlice
+        std::vector<void*> slice_ev_ptrs;       // parallel void* array for PeerShare::Reduce::host_slice_events
+    };
+
+    std::vector<PeerCard> cards;
+    int main_dev = 0;
+    int64_t T_max = 0, routed_T_max = 0, cap_rows = 0;
+    int64_t n_embd = 0, n_ff = 0, k_used = 0;
+    double main_link_gbps = 0.0, main_sm_hz = 0.0;
+
+    // Shared main-GPU broadcast and reduced-sum upload resources.
+    cudaStream_t s_bcast = nullptr, s_upload = nullptr;
+    cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_upload_done = nullptr;
+    void* dxq = nullptr;       // main GPU: q8_bytes(2048, n_embd)
+    void* hxq = nullptr;       // portable pinned: q8_bytes(T_max, n_embd)
+    float* hw = nullptr;       // portable pinned: T_max * k_used * sizeof(float)
+
+    std::unique_ptr<HostReducer> reducer;   // created only when cards.size() >= 2
+
+    MultiPeerPrefill() = default;
+    ~MultiPeerPrefill();
+    MultiPeerPrefill(const MultiPeerPrefill&) = delete;
+    MultiPeerPrefill& operator=(const MultiPeerPrefill&) = delete;
+};
 
 // Copies a blob from the peer card's memory to the primary through pinned host buffers with only asynchronous calls:
 // the peer's device-to-host copies run ahead of the primary's host-to-device ones, and no host thread blocks in a

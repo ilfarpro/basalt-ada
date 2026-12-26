@@ -56,6 +56,8 @@ public:
     void set_open(const Open& in);
     /// Card `card`'s tier (1 = the first peer).
     basalt::core::PeerExperts& tier(size_t card) const { return card == 1 ? first_ : *more_[card - 2]; }
+    /// Measured host-to-device GB/s for `card` (0 if not probed).
+    double link_gbps(size_t card) const { return card < link_gbps_.size() ? link_gbps_[card] : 0.0; }
 
 protected:
     bool peer_card(size_t card, int device, std::string& err) override;

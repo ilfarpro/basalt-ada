@@ -138,8 +138,15 @@ struct Prefill::Run::Chunk {
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
     const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
-    // the peer takes the rows of a routed-only chunk up to its buffers' size
-    PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
+    // multi-GPU: every peer GPU takes its own experts and a planned share of pinned-RAM experts for MMQ chunks
+    MultiPeerPrefill* const mpp = (m.mp && m.peer_share && T <= m.mp->T_max && mmq_plan().any &&
+                                   !fused_layout((size_t) T, m.src != nullptr) && !fp4_every_layer() &&
+                                   !mmq_plan().mx8_any) ? m.mp.get() : nullptr;
+    std::vector<std::vector<int8_t>> peer_owner;                // [n_layers][n_expert]: -1 main, 0..P-1 peer
+    std::vector<std::vector<std::vector<int32_t>>> peer_order;  // [n_layers][P]: ordered expert ids for PeerShare
+    bool peer_bcast_started = false;
+    bool start_peer_bcast(int64_t l);
+    void prepare_peers(int64_t layer);
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;

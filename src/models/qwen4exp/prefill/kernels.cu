@@ -289,11 +289,11 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
         default: prefill_flash::gather_rows16(x16, src, dst16, n, width, stream);
     }
 }
-void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
+void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream, const uint16_t* peer_acc_bf16) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream); break;
-        case kA3bShape: prefill_a3b::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream); break;
-        default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
+        case kMoeShape: prefill_moe::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream, peer_acc_bf16); break;
+        case kA3bShape: prefill_a3b::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream, peer_acc_bf16); break;
+        default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream, peer_acc_bf16);
     }
 }
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {

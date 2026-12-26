@@ -110,6 +110,7 @@ struct Context {
     basalt::core::ExpertCache& xcache;
     basalt::core::PeerExperts& peer;
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& xpeers;
+    std::function<double(size_t)> peer_link_gbps;   ///< measured H2D GB/s for peer card index (1 = first peer)
     engine_local::Drive& drive;
     std::vector<int32_t>& host_res;
     std::function<cudaError_t(int32_t*)> res_put;

@@ -55,7 +55,7 @@ int cache_size(Context& context) {
         }
         basalt::core::ExpertCache no_cache;
         const int64_t no_tail = 0;
-        context.peer_prompt_bytes = []() -> uint64_t { return 0; };
+        context.peer_prompt_bytes = [](int) -> uint64_t { return 0; };
         context.xcache = &no_cache;
         context.kv_tail_slots = &no_tail;
         return cache_fill(context);
@@ -67,11 +67,11 @@ int cache_size(Context& context) {
         basalt::log::error("basalt generate", "%s", err.c_str());
         return 1;
     }
-    // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
-    // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows (kPeerNoFp4Rows for an NVFP4 pack on a
-    // card without FP4 tensor cores), no streamed chunk.
-    auto peer_prompt_bytes = [&]() -> uint64_t {
-        return o.serve && o.peer_device >= 1 ? basalt::prefill::Prefill::peer_bytes(o.prefill_chunk, o.peer_device) : 0;
+    // what a peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
+    // free.  Every peer takes its own experts and a planned share of pinned-RAM experts up to kPeerMaxTokens (kPeerNoFp4Rows
+    // for an NVFP4 pack on a card without FP4 tensor cores).
+    auto peer_prompt_bytes = [&](int dev) -> uint64_t {
+        return o.serve && dev >= 1 ? basalt::prefill::Prefill::peer_bytes(o.prefill_chunk, dev) : 0;
     };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
@@ -90,7 +90,7 @@ int cache_size(Context& context) {
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
-        const uint64_t peer_pf = peer_prompt_bytes();
+        const uint64_t peer_pf = peer_prompt_bytes(o.peer_device);
         const int64_t peer_room = (int64_t) f1 - (((int64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20) +
                                                   (int64_t) basalt::core::Verifier::dm_peer_bytes(g) +
                                                   (int64_t) basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + hs +
@@ -379,21 +379,21 @@ int cache_size(Context& context) {
             const uint64_t dm_b = o.serve ? basalt::core::Verifier::dm_peer_bytes(g) : 0;
             const uint64_t ovh_b = basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff);
             const uint64_t peer_res = (uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20;
-            const uint64_t pf_b = peer_prompt_bytes();
             const int64_t gs_b = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
             const int64_t hs_b = (gs_b > 0 && native_head.loaded())
                 ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
                                                         basalt::models::qwen4exp::window_rows(o), d0, o.peer_device)
                 : 0;
-            const uint64_t first_extra = (uint64_t) (gs_b + hs_b) + pf_b +
-                                         (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0);
+            const uint64_t first_extra = (uint64_t) (gs_b + hs_b);
             for (size_t pi = 0; pi < o.peer_devices.size(); ++pi) {
                 const int pdev = o.peer_devices[pi];
+                const uint64_t pf_b = peer_prompt_bytes(pdev);
+                const uint64_t pf_keep = pf_b + (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0);
                 uint64_t proom = 0;
                 if (pdev >= 0 && pdev < dev_count && cudaSetDevice(pdev) == cudaSuccess) {
                     size_t pf = 0, pt = 0;
                     if (basalt::core::gpu_mem_info(&pf, &pt) == cudaSuccess) {
-                        const uint64_t keep = peer_res + dm_b + ovh_b + pin_map +
+                        const uint64_t keep = peer_res + dm_b + ovh_b + pin_map + pf_keep +
                                               (pdev == o.peer_device ? first_extra : 0);
                         proom = (uint64_t) pf > keep ? (uint64_t) pf - keep : 0;
                     }

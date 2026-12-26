@@ -284,8 +284,13 @@ int Engine::init_prompt() {
         return 1;
     }
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
-    if (peer.valid()) {
-        if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
+    if (peer.valid() || !xpeers.empty()) {
+        std::vector<basalt::prefill::Prefill::PeerSpec> pspecs;
+        auto link_of = [&](size_t card) { return peer_link_gbps ? peer_link_gbps(card) : 0.0; };
+        if (peer.valid()) pspecs.push_back({&peer, link_of(1)});
+        for (size_t q = 0; q < xpeers.size(); ++q)
+            if (xpeers[q] && xpeers[q]->valid()) pspecs.push_back({xpeers[q].get(), link_of(q + 2)});
+        if (!pspecs.empty() && !sp.set_peers(pspecs, main_link_gbps, err)) {
             basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
         }

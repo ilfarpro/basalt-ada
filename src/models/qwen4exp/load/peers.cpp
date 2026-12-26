@@ -24,7 +24,7 @@ void TierPeers::set_open(const Open& in) {
 bool TierPeers::peer_card(size_t card, int device, std::string& err) {
     while (more_.size() + 2 <= card) more_.push_back(std::make_unique<basalt::core::PeerExperts>());
     if (!tier(card).prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err)) return false;
-    if (card == 1 && in_.peer_prompt) basalt::prefill::Prefill::prepare_peer_mmq(device);
+    if (in_.peer_prompt) basalt::prefill::Prefill::prepare_peer_mmq(device);
     if (link_gbps_.size() <= card) link_gbps_.resize(card + 1, 0.0);
     const basalt::core::OnDevice on(device);
     std::string bursts;

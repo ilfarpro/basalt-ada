@@ -75,7 +75,7 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
     const uint64_t gate = gd >= 18446744073709551616.0 ? ~0ull : (uint64_t) gd;
     for (int32_t e = 0; e < m.g->n_expert; ++e) {
         const int32_t c = m.cnt[(size_t) e];
-        if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
+        if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!owner_peer.empty() && owner_peer[(size_t) e] >= 0) ||
             (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
             continue;
         int fd = -1;

@@ -66,6 +66,13 @@ constexpr int64_t FP4_MIN_TOKENS = 1024;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;
+// Multi-peer MMQ prefill: every second card takes its own experts and a planned share of pinned-RAM experts for chunks
+// up to this size, with shared activation broadcast and sliced FP32 host reduction.
+constexpr int64_t kPeerMaxTokens = 20480;
+constexpr int kPeerLaunchExperts = 6;
+constexpr int kPeerStageBufs = 3;
+constexpr int64_t kPeerLaunchRows = 2048;
+constexpr int64_t kPeerReduceSlice = 2048;
 // An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
 // per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
 // x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
