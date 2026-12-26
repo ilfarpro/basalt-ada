@@ -28,12 +28,30 @@ class Limit(unittest.TestCase):
         return path
 
     def found(self, *files: str, licenses: str = LICENSES) -> list[str]:
-        return cfl.problems(self.root, list(files) + PRESENT, licenses)
+        return cfl.problems(self.root, list(files) + PRESENT, licenses, baseline={})
 
     def test_a_source_file_at_the_limit_passes_and_one_line_more_fails(self):
         ok = self.write("src/a.cpp", cfl.LIMIT)
         long = self.write("src/b.cpp", cfl.LIMIT + 1)
         self.assertEqual(self.found(ok, long), [f"src/b.cpp: {cfl.LIMIT + 1} lines (the limit is {cfl.LIMIT})"])
+
+    def test_a_ratcheted_file_passes_at_its_count_and_fails_above_it(self):
+        long = self.write("src/a.cpp", cfl.LIMIT + 100)
+        base = {long: cfl.LIMIT + 100}
+        self.assertEqual(cfl.problems(self.root, list(PRESENT) + [long], LICENSES, baseline=base), [])
+        self.write(long, cfl.LIMIT + 101)
+        self.assertEqual(cfl.problems(self.root, list(PRESENT) + [long], LICENSES, baseline=base),
+                         [f"{long}: {cfl.LIMIT + 101} lines grew past its {cfl.LIMIT + 100}-line ratchet"])
+
+    def test_a_ratcheted_file_that_got_shorter_must_be_lowered(self):
+        long = self.write("src/a.cpp", cfl.LIMIT + 99)
+        found = cfl.problems(self.root, list(PRESENT) + [long], LICENSES, baseline={long: cfl.LIMIT + 100})
+        self.assertEqual(found, [f"{long}: is down to {cfl.LIMIT + 99} lines (the ratchet says {cfl.LIMIT + 100}); "
+                                 "lower it in tools/file_lines.allow"])
+
+    def test_a_ratchet_entry_that_is_no_longer_tracked_must_be_removed(self):
+        found = cfl.problems(self.root, list(PRESENT), LICENSES, baseline={"src/gone.cpp": cfl.LIMIT + 10})
+        self.assertEqual(found, ["src/gone.cpp: no longer tracked; remove it from tools/file_lines.allow"])
 
     def test_lines_are_counted_as_wc_does(self):
         # no newline after the last line: wc -l says LIMIT, so it passes
@@ -62,7 +80,7 @@ class Limit(unittest.TestCase):
     def test_vendored_code_is_exempt(self):
         files = [self.write(p, cfl.LIMIT * 3) for p in ("src/prefill/mmq/mmq.cuh", "src/vision/stb_image.h",
                                                         "tools/ggufq.py", "include/basalt/ggml/deep/er.h")]
-        self.assertEqual(cfl.problems(self.root, files + PRESENT, LICENSES), [])
+        self.assertEqual(cfl.problems(self.root, files + PRESENT, LICENSES, baseline={}), [])
 
     def test_a_vendored_file_name_is_exempt_only_at_its_path(self):
         found = self.found(self.write("src/other/stb_image.h", cfl.LIMIT + 1), self.write("xtools/ggufq.py", cfl.LIMIT + 1))
@@ -80,7 +98,7 @@ class Limit(unittest.TestCase):
 
     def test_a_vendored_path_with_no_file_fails(self):
         gone = cfl.VENDORED[-1]
-        found = cfl.problems(self.root, [f for f in PRESENT if not cfl.under(f, gone)], LICENSES)
+        found = cfl.problems(self.root, [f for f in PRESENT if not cfl.under(f, gone)], LICENSES, baseline={})
         self.assertEqual(found, [f"{gone}: listed as vendored but no tracked file is there"])
 
 

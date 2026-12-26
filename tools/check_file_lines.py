@@ -9,6 +9,10 @@ classified here, so a new kind of file cannot pass unseen.
 
 The one exemption is vendored third-party code: the paths in VENDORED, each of which THIRD_PARTY_LICENSES must name.
 A directory there is exempt as a whole except Basalt's own files inside it (OWN).
+
+Source files that were already longer than LIMIT when the rule arrived are ratcheted in tools/file_lines.allow:
+one line "<count> <path>". A count may only go down: a longer file fails, a shorter one fails too until the line
+is lowered to match (the tools/check_platform_boundary.sh pattern). Split the file instead of raising a count.
 """
 import pathlib
 import subprocess
@@ -72,8 +76,23 @@ def line_count(path: pathlib.Path) -> int:
     return path.read_bytes().count(b"\n")
 
 
-def problems(root: pathlib.Path, files: list[str], licenses: str) -> list[str]:
+BASELINE = ROOT / "tools" / "file_lines.allow"
+
+
+def ratchet() -> dict[str, int]:
+    """tools/file_lines.allow as {path: the count it may not exceed}."""
+    allowed = {}
+    if BASELINE.is_file():
+        for line in BASELINE.read_text(encoding="utf-8").splitlines():
+            if line and not line.startswith("#"):
+                count, _, path = line.partition(" ")
+                allowed[path.strip()] = int(count)
+    return allowed
+
+
+def problems(root: pathlib.Path, files: list[str], licenses: str, baseline: dict[str, int] | None = None) -> list[str]:
     """What fails the check for the tracked `files` of the tree at `root`, one line each."""
+    allowed = ratchet() if baseline is None else baseline
     out = []
     for v in VENDORED:
         if v not in licenses:
@@ -90,9 +109,17 @@ def problems(root: pathlib.Path, files: list[str], licenses: str) -> list[str]:
             out.append(f"{f}: unclassified file type: add it to SOURCE or DATA in tools/check_file_lines.py")
         elif k == "source" and not vendored(f) and (root / f).is_file():
             n = line_count(root / f)
-            if n > LIMIT:
-                long.append((n, f))
-    out += [f"{f}: {n} lines (the limit is {LIMIT})" for n, f in sorted(long, key=lambda x: (-x[0], x[1]))]
+            have = allowed.get(f, LIMIT)
+            if n > have:
+                long.append((n, f, have))
+            elif f in allowed and n < have:
+                out.append(f"{f}: is down to {n} lines (the ratchet says {have}); lower it in tools/file_lines.allow")
+    for f in sorted(allowed):
+        if f not in files:
+            out.append(f"{f}: no longer tracked; remove it from tools/file_lines.allow")
+    out += [f"{f}: {n} lines (the limit is {have})" if have == LIMIT
+            else f"{f}: {n} lines grew past its {have}-line ratchet" for n, f, have in
+            sorted(long, key=lambda x: (-x[0], x[1]))]
     return out
 
 
