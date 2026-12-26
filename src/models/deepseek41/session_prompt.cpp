@@ -311,6 +311,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
+            prefill_->finish_init(after);
             if (short_prompt_) holder = this;
             return true;
         }

@@ -315,6 +315,11 @@ public:
         split_share_[1].reset();
     }
 
+    void finish_init(uint64_t keep_free_bytes) override {
+        for (int c = 0; c < nc_; ++c)
+            if (cd_[c].ffn) cd_[c].ffn->finish_init(keep_free_bytes);
+    }
+
     bool left_rows() const override { return left_rows_; }
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
@@ -790,7 +795,7 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    cd.ffn->prepare_routed(il, Tf, cd.ids, st, cd.rw);
+                    cd.ffn->prepare_routed(il, Tf, cd.ids, st, cd.rw, nx);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {

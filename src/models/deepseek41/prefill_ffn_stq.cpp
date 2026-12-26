@@ -70,6 +70,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
+    const bool x_pre_staged = (x_staged_layer_ == il && x_staged_tokens_ == T);
+    x_staged_layer_ = -1;
+    x_staged_tokens_ = 0;
 
     // Gather all open peer GPUs for chunks >= 64 tokens (below that, x-copy and return latency outweigh parallelism).
     std::vector<size_t> active_cards;
@@ -391,7 +394,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     // Host-staged activation broadcast for non-P2P peers: copy x_f16 / x ONCE D2H on d2h_st_ so all non-P2P peers
     // read concurrently from portable pinned RAM instead of serializing through CUDA's blocking bounce path.
-    if ((need_h_f16 || need_h_f32) && d2h_st_ != nullptr) {
+    const bool do_h_f32 = need_h_f32 && !x_pre_staged;
+    if ((need_h_f16 || do_h_f32) && d2h_st_ != nullptr) {
         cudaEventRecord(x_cast_ev_, st);
         cudaStreamWaitEvent(d2h_st_, x_cast_ev_, 0);
         if (need_h_f16) {
@@ -403,7 +407,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             cudaEventRecord(x_h_f16_ready_ev_, d2h_st_);
             prev_h_f16_peers_.clear();
         }
-        if (need_h_f32) {
+        if (do_h_f32) {
             for (StqPeerPrefill* prev : prev_h_f32_peers_) {
                 if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
             }
@@ -443,12 +447,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         StqPeerPrefill::RunOptions opts;
         opts.w_rows = w_h + peer_pos[p];
         opts.force_reduce = sp->can_p2p();
+        const prefill::ShareRates* sr = tier_->share_rates_for_card(active_cards[p]);
+        int64_t reduce_min = (int64_t) T;
+        if (!sp->can_p2p() && sr && sr->link0 > 0.0 && sr->link1 > 0.0) {
+            reduce_min = (int64_t) std::ceil((double) T * (1.0 + sr->link0 / sr->link1));
+        }
+        opts.reduce_min_rows = reduce_min;
         if (!sp->can_p2p() && stq_ret_free_ev_ != nullptr &&
             m_.prompt_host().stq_peer_ret != nullptr &&
             m_.prompt_host().stq_ret_rows >= (int64_t) cap_ * (int64_t) K) {
             int64_t p_rows = 0;
             for (const ActiveExp& ae : peer_lists[p]) p_rows += ae.ne;
-            const bool will_reduce = sp->can_reduce() && (p_rows > (int64_t) T);
+            const bool will_reduce = sp->can_reduce() && (p_rows > reduce_min || opts.force_reduce);
             opts.host_ret_off = host_ret_cursor;
             host_ret_cursor += will_reduce ? (int64_t) T : p_rows;
         }
@@ -878,6 +888,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                                     d_u_row_ + u_row_off, d_u_w_ + u_row_off, n_utok, n, out, st);
     }
 
+    if (x_pre_staged && x_h_f32_ready_ev_) cudaStreamWaitEvent(st, x_h_f32_ready_ev_, 0);
     cudaEventRecord(h_done_[buf], st);
     if (il == tier_lo_ + run_layers_ - 1) {
         if (m_.cards() > 1) {

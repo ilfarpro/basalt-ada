@@ -347,7 +347,10 @@ inline StqMultiPeerSplit plan_stq_multi_peer_split(double link0, double rows0, i
         double max_tp = 0.0;
         for (size_t p = 0; p < np; ++p) {
             if (cnt[p] == 0 || cards[p].link <= 0.0 || cards[p].rows_rate <= 0.0) continue;
-            const int64_t ret_r = (cards[p].can_reduce && pr[p] > n_tokens) ? (int64_t) n_tokens : pr[p];
+            const bool use_red = cards[p].can_reduce &&
+                                 (cards[p].can_p2p ||
+                                  (double) pr[p] > (double) n_tokens * (1.0 + link0 / cards[p].link));
+            const int64_t ret_r = use_red ? (int64_t) n_tokens : pr[p];
             const double ret_b = (double) ret_r * out_row;
             sum_ret_b += ret_b;
             const double x_b = cards[p].f16_ok ? x_f16_b : x_f32_b;
@@ -358,8 +361,9 @@ inline StqMultiPeerSplit plan_stq_multi_peer_split(double link0, double rows0, i
                                       x_b / (0.90 * cards[p].link));
             const double inv_lp_rx = 1.0 / (0.90 * cards[p].link);
             const double inv_lp_tx = 1.0 / (0.85 * (cards[p].can_p2p ? p2p_raw : cards[p].link));
-            const double t = std::max({t_x + pw[p] / cards[p].rows_rate, t_x + ret_b * inv_lp_tx,
-                                       (x_b + prb[p]) * inv_lp_rx});
+            const double t_comp_rx = std::max(t_x + pw[p] / cards[p].rows_rate, (x_b + prb[p]) * inv_lp_rx);
+            const double t = use_red ? (t_comp_rx + ret_b * inv_lp_tx)
+                                     : std::max(t_comp_rx, t_x + ret_b * inv_lp_tx);
             tp[p] = t;
             max_tp = std::max(max_tp, t);
         }

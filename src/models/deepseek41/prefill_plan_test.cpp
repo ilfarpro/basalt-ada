@@ -269,6 +269,34 @@ int main() {
         for (int o : ms_real.ram_owner)
             if (o >= 0) ++rcnt[o];
         CHECK(rcnt[1] > 50 && rcnt[2] > 50);
+
+        // Non-P2P reduction crossover: raw streaming beats serialized reduction below T * (1 + link0 / link_p).
+        const std::vector<StqPeerCard> red_card = {{14.1e9, 0.334e6, false, true, true}};
+        const std::vector<StqPeerCard> raw_card = {{14.1e9, 0.334e6, false, true, false}};
+        std::vector<StqPeerItem> owner_below(10, {1000, blob});   // 10000 <= 4096 * (1 + 26.3/14.1) = 11736
+        std::vector<StqPeerItem> ram_below(10, {100, blob});
+        const StqMultiPeerSplit ms_red_below = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         red_card, 0, owner_below, ram_below);
+        const StqMultiPeerSplit ms_raw_below = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         raw_card, 0, owner_below, ram_below);
+        CHECK(ms_red_below.ram_owner == ms_raw_below.ram_owner);
+
+        // Above crossover (15000 > 11736), reduction activates and changes peer return cost vs raw streaming.
+        const std::vector<StqPeerCard> red_fast = {{14.1e9, 0.794e6, false, true, true}};
+        const std::vector<StqPeerCard> raw_fast = {{14.1e9, 0.794e6, false, true, false}};
+        std::vector<StqPeerItem> owner_above(15, {1000, blob});
+        std::vector<StqPeerItem> ram_above(150, {150, blob});
+        const StqMultiPeerSplit ms_red_above = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         red_fast, 0, owner_above, ram_above);
+        const StqMultiPeerSplit ms_raw_above = plan_stq_multi_peer_split(26.3e9, 0.794e6, 4096, 5120, 24, 0.0, 0.0,
+                                                                         raw_fast, 0, owner_above, ram_above);
+        int red_cnt = 0, raw_cnt = 0;
+        for (int o : ms_red_above.ram_owner)
+            if (o == 0) ++red_cnt;
+        for (int o : ms_raw_above.ram_owner)
+            if (o == 0) ++raw_cnt;
+        CHECK(red_cnt > 0 && raw_cnt > 0);
+        CHECK(red_cnt != raw_cnt);
     }
 
     if (g_fail) return 1;

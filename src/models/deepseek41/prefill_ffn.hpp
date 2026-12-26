@@ -66,11 +66,11 @@ void add_inplace(float* dst, const float* src, int64_t total, void* stream);
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
-    /// Starts async D2H of router `ids` (and optionally `weights`) on a side stream right after the router kernel on
-    /// `stream`, and primes the ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids`
-    /// transfers.
+    /// Starts async D2H of router `ids` (and optionally `weights` / non-P2P activations `x`) on a side stream right
+    /// after the router kernel on `stream`, and primes the ahead-prefetch stream on layer 0 of a long chunk so
+    /// `shared()` executes while `ids` transfers.
     virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream,
-                                const float* weights = nullptr) = 0;
+                                const float* weights = nullptr, const float* x = nullptr) = 0;
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
     /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
@@ -78,6 +78,9 @@ public:
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
+    /// Allocates optional opportunistic pre-stage VRAM slots after all prefill buffers are resident,
+    /// preserving at least `keep_free_bytes` plus runtime cushion free on the device.
+    virtual void finish_init(uint64_t keep_free_bytes) { (void) keep_free_bytes; }
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split

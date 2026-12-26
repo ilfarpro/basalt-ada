@@ -262,45 +262,50 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
             stq_peers_[c] = std::move(sp);
         }
-        if (all_stq_ && slot_ > 0) {
-            size_t pf_free = 0, pf_tot = 0;
-            if (basalt::core::gpu_mem_info(&pf_free, &pf_tot) == cudaSuccess) {
-                const uint64_t pre_keep = prefillp::kStqMargin + (128ull << 20);
-                const size_t n_pre = pf_free > pre_keep ? std::min<size_t>(16, (pf_free - pre_keep) / slot_) : 0;
-                for (size_t k = 0; k < n_pre; ++k) {
-                    uint8_t* pb = nullptr;
-                    cudaEvent_t ev_r = nullptr, ev_f = nullptr;
-                    if (cudaMalloc((void**) &pb, slot_) != cudaSuccess ||
-                        cudaEventCreateWithFlags(&ev_r, cudaEventDisableTiming) != cudaSuccess ||
-                        cudaEventCreateWithFlags(&ev_f, cudaEventDisableTiming) != cudaSuccess) {
-                        cudaGetLastError();
-                        if (pb) cudaFree(pb);
-                        if (ev_r) cudaEventDestroy(ev_r);
-                        if (ev_f) cudaEventDestroy(ev_f);
-                        break;
-                    }
-                    dev_.push_back(pb);
-                    stq_pre_blobs_.push_back(pb);
-                    stq_pre_ready_.push_back(ev_r);
-                    stq_pre_free_.push_back(ev_f);
-                }
-            } else {
-                cudaGetLastError();
-            }
-        }
-        int n_open = 0, n_red = 0, n_p2p = 0, peer_pre = 0;
-        for (const auto& sp : stq_peers_) {
-            if (!sp || !sp->is_open()) continue;
-            ++n_open;
-            if (sp->can_reduce()) ++n_red;
-            if (sp->can_p2p()) ++n_p2p;
-            peer_pre += sp->pre_slots();
-        }
-        basalt::log::info("basalt deepseek41",
-                          "peer STQ prefill: %d/%zu cards open (%d reduce, %d p2p), chunk cap %d, pre-stage slots %zu main + %d peer",
-                          n_open, stq_peers_.size(), n_red, n_p2p, cap_, stq_pre_blobs_.size(), peer_pre);
     }
     return true;
+}
+
+void PrefillFfnImpl::finish_init(uint64_t keep_free_bytes) {
+    if (!has_stq_ || !tier_ || !tier_->peer()) return;
+    core::OnDevice here(device_);
+    if (all_stq_ && slot_ > 0 && stq_pre_blobs_.empty()) {
+        size_t pf_free = 0, pf_tot = 0;
+        if (basalt::core::gpu_mem_info(&pf_free, &pf_tot) == cudaSuccess) {
+            const uint64_t pre_keep = keep_free_bytes + (32ull << 20);
+            const size_t n_pre = pf_free > pre_keep ? std::min<size_t>(16, (pf_free - pre_keep) / slot_) : 0;
+            for (size_t k = 0; k < n_pre; ++k) {
+                uint8_t* pb = nullptr;
+                cudaEvent_t ev_r = nullptr, ev_f = nullptr;
+                if (cudaMalloc((void**) &pb, slot_) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev_r, cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev_f, cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (pb) cudaFree(pb);
+                    if (ev_r) cudaEventDestroy(ev_r);
+                    if (ev_f) cudaEventDestroy(ev_f);
+                    break;
+                }
+                dev_.push_back(pb);
+                stq_pre_blobs_.push_back(pb);
+                stq_pre_ready_.push_back(ev_r);
+                stq_pre_free_.push_back(ev_f);
+            }
+        } else {
+            cudaGetLastError();
+        }
+    }
+    int n_open = 0, n_red = 0, n_p2p = 0, peer_pre = 0;
+    for (const auto& sp : stq_peers_) {
+        if (!sp || !sp->is_open()) continue;
+        ++n_open;
+        if (sp->can_reduce()) ++n_red;
+        if (sp->can_p2p()) ++n_p2p;
+        peer_pre += sp->pre_slots();
+    }
+    basalt::log::info("basalt deepseek41",
+                      "peer STQ prefill: %d/%zu cards open (%d reduce, %d p2p), chunk cap %d, pre-stage slots %zu main + %d peer",
+                      n_open, stq_peers_.size(), n_red, n_p2p, cap_, stq_pre_blobs_.size(), peer_pre);
 }
 
 void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
@@ -309,13 +314,16 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
     }
+    x_staged_layer_ = -1;
+    x_staged_tokens_ = 0;
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
     stq_pre_layer_ = -1;
     if (all_stq_ && run_layers_ > 0) prefetch_stq_layer(0);
 }
 
-void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights) {
+void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights,
+                                    const float* x) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
@@ -332,6 +340,29 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     cudaEventRecord(ids_ev_out_, ids_st_);
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
+    x_staged_layer_ = -1;
+    x_staged_tokens_ = 0;
+    if (has_stq_ && x != nullptr && T >= 64 && d2h_st_ != nullptr && stq_h_x_ != nullptr && !stq_peers_.empty()) {
+        bool any_non_p2p = false;
+        for (const auto& sp : stq_peers_) {
+            if (sp && sp->is_open() && !sp->can_p2p()) {
+                any_non_p2p = true;
+                break;
+            }
+        }
+        if (any_non_p2p) {
+            cudaStreamWaitEvent(d2h_st_, ids_ev_out_, 0);
+            for (StqPeerPrefill* prev : prev_h_f32_peers_) {
+                if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
+            }
+            prev_h_f32_peers_.clear();
+            cudaMemcpyAsync(stq_h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost,
+                            d2h_st_);
+            cudaEventRecord(x_h_f32_ready_ev_, d2h_st_);
+            x_staged_layer_ = il;
+            x_staged_tokens_ = T;
+        }
+    }
     if (il == tier_lo_) {
         stop_prefetch();
         ahead_ = false;

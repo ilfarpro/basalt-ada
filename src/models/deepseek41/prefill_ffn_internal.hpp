@@ -98,8 +98,10 @@ public:
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
+    void finish_init(uint64_t keep_free_bytes) override;
     void chunk_layers(const std::vector<int>& tokens) override;
-    void prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights = nullptr) override;
+    void prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights = nullptr,
+                        const float* x = nullptr) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -219,6 +221,7 @@ private:
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr, d2h_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0, w_staged_layer_ = -1;
+    int x_staged_layer_ = -1, x_staged_tokens_ = 0;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;

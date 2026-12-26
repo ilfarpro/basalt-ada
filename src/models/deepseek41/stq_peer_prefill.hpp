@@ -54,6 +54,7 @@ public:
         bool h_x_is_f16 = false;
         void* h_x_ready_ev = nullptr;     // cudaEvent_t recorded on main_device after h_x_src is written
         bool force_reduce = false;        // reduce into [n_tokens, n_embd] even when total_rows <= n_tokens
+        int64_t reduce_min_rows = 0;      // non-forced reduction triggers only when total_rows > this (0 => n_tokens)
         int64_t host_ret_off = 0;         // row offset into shared host_ret buffer (non-P2P multi-peer)
     };
 

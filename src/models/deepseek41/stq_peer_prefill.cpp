@@ -206,8 +206,9 @@ struct StqPeerPrefill::Impl {
             }
         }
         // the largest chunk whose buffers fit in the peer's free VRAM beside its reserve; prefer enabling
-        // peer-side FP32 weighted reduction (d_acc_ + d_w_ + grouping scratch) by dropping the second raw output
-        // buffer d_out_[1], falling back cleanly without reduction so open() never shrinks decode slots.
+        // peer-side FP32 weighted reduction (d_acc_ + d_w_ + grouping scratch) while keeping double-buffered d_out_[1]
+        // for overlapped raw-row return, dropping d_out_[1] only if needed, and falling back without reduction so
+        // open() never shrinks decode slots.
         const uint64_t avail = free_b > d.peer_reserve_bytes ? free_b - d.peer_reserve_bytes : 0;
         const size_t n_u_start = (size_t) d.max_rows + kFusedPlanCap + 1;
         const uint64_t reduce_extra = (uint64_t) d.max_tokens * (uint64_t) d.n_embd * 4ull +
@@ -217,14 +218,27 @@ struct StqPeerPrefill::Impl {
         constexpr int64_t kReduceChunkCandidates[4] = {2048, 1024, prefillp::kStqPeerMinChunkRows, 256};
         int64_t picked = 0;
         bool want_reduce = false;
+        bool want_out1 = true;
         for (const int64_t c : kReduceChunkCandidates) {
-            const int64_t cr_cand = std::min<int64_t>(c, d.max_rows);
-            const uint64_t d_out1_saved = (uint64_t) cr_cand * (uint64_t) d.n_embd * 4ull;
-            const uint64_t need = footprint(d, c) - d_out1_saved + reduce_extra;
+            const uint64_t need = footprint(d, c) + reduce_extra;
             if (need + kSlackBytes <= avail) {
                 picked = c;
                 want_reduce = true;
+                want_out1 = true;
                 break;
+            }
+        }
+        if (picked == 0) {
+            for (const int64_t c : kReduceChunkCandidates) {
+                const int64_t cr_cand = std::min<int64_t>(c, d.max_rows);
+                const uint64_t d_out1_saved = (uint64_t) cr_cand * (uint64_t) d.n_embd * 4ull;
+                const uint64_t need = footprint(d, c) - d_out1_saved + reduce_extra;
+                if (need + kSlackBytes <= avail) {
+                    picked = c;
+                    want_reduce = true;
+                    want_out1 = false;
+                    break;
+                }
             }
         }
         if (picked == 0) {
@@ -232,6 +246,7 @@ struct StqPeerPrefill::Impl {
                 const uint64_t need = footprint(d, c);
                 if (need + kSlackBytes <= avail) {
                     picked = c;
+                    want_out1 = true;
                     break;
                 }
             }
@@ -293,7 +308,7 @@ struct StqPeerPrefill::Impl {
                   dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) &&
-                  (can_reduce_ || dv(d_out_[1], (size_t) cr * (size_t) n * 4)) &&
+                  (!want_out1 || dv(d_out_[1], (size_t) cr * (size_t) n * 4)) &&
                   dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
                   dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes) &&
                   pv(h_fused_plan_[0], kFusedPlanCap * sizeof(FusedPlan)) &&
@@ -1170,7 +1185,8 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
                          (!m->can_p2p_ && ((opts.h_x_src != nullptr && opts.h_x_is_f16) || x_f16_main != nullptr)));
     const bool use_host_x = (!m->can_p2p_ && opts.h_x_src != nullptr && opts.h_x_ready_ev != nullptr &&
                              opts.h_x_is_f16 == use_f16_x);
-    const bool use_reduce = (m->can_reduce_ && opts.w_rows != nullptr && (total > n_tokens || opts.force_reduce));
+    const int64_t min_red = opts.reduce_min_rows > 0 ? opts.reduce_min_rows : (int64_t) n_tokens;
+    const bool use_reduce = (m->can_reduce_ && opts.w_rows != nullptr && (total > min_red || opts.force_reduce));
     if (!use_host_x) {
         OnDevice od(m->main_device);
         if (cudaEventRecord(m->x_ready_ev_, (cudaStream_t) main_stream) != cudaSuccess) {
