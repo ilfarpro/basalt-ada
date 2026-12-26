@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -38,11 +39,16 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (x_cast_ev_) cudaEventDestroy(x_cast_ev_);
     if (x_h_f16_ready_ev_) cudaEventDestroy(x_h_f16_ready_ev_);
     if (x_h_f32_ready_ev_) cudaEventDestroy(x_h_f32_ready_ev_);
+    for (cudaEvent_t e : stq_pre_ready_)
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : stq_pre_free_)
+        if (e) cudaEventDestroy(e);
     if (d2h_st_) cudaStreamDestroy(d2h_st_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
+    if (stq_cpu_act_) platform::free_aligned(stq_cpu_act_);
 }
 
 bool PrefillFfnImpl::init(std::string& err) {
@@ -257,16 +263,43 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
             stq_peers_[c] = std::move(sp);
         }
-        int n_open = 0, n_red = 0, n_p2p = 0;
+        if (all_stq_ && slot_ > 0) {
+            size_t pf_free = 0, pf_tot = 0;
+            if (basalt::core::gpu_mem_info(&pf_free, &pf_tot) == cudaSuccess) {
+                const uint64_t pre_keep = prefillp::kStqMargin + (128ull << 20);
+                const size_t n_pre = pf_free > pre_keep ? std::min<size_t>(16, (pf_free - pre_keep) / slot_) : 0;
+                for (size_t k = 0; k < n_pre; ++k) {
+                    uint8_t* pb = nullptr;
+                    cudaEvent_t ev_r = nullptr, ev_f = nullptr;
+                    if (cudaMalloc((void**) &pb, slot_) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev_r, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev_f, cudaEventDisableTiming) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (pb) cudaFree(pb);
+                        if (ev_r) cudaEventDestroy(ev_r);
+                        if (ev_f) cudaEventDestroy(ev_f);
+                        break;
+                    }
+                    dev_.push_back(pb);
+                    stq_pre_blobs_.push_back(pb);
+                    stq_pre_ready_.push_back(ev_r);
+                    stq_pre_free_.push_back(ev_f);
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+        int n_open = 0, n_red = 0, n_p2p = 0, peer_pre = 0;
         for (const auto& sp : stq_peers_) {
             if (!sp || !sp->is_open()) continue;
             ++n_open;
             if (sp->can_reduce()) ++n_red;
             if (sp->can_p2p()) ++n_p2p;
+            peer_pre += sp->pre_slots();
         }
         basalt::log::info("basalt deepseek41",
-                          "peer STQ prefill: %d/%zu cards open (%d reduce, %d p2p), chunk cap %d",
-                          n_open, stq_peers_.size(), n_red, n_p2p, cap_);
+                          "peer STQ prefill: %d/%zu cards open (%d reduce, %d p2p), chunk cap %d, pre-stage slots %zu main + %d peer",
+                          n_open, stq_peers_.size(), n_red, n_p2p, cap_, stq_pre_blobs_.size(), peer_pre);
     }
     return true;
 }
@@ -279,6 +312,8 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    stq_pre_layer_ = -1;
+    if (all_stq_ && run_layers_ > 0) prefetch_stq_layer(0);
 }
 
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* weights) {

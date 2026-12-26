@@ -37,6 +37,13 @@ public:
         const int32_t* tok = nullptr;     // [n] token indices in [0, n_tokens)
         int n = 0;                        // row count (> 0)
         int64_t out_off = 0;              // row offset into dst_main (relative to dst_main)
+        int pre_slot = -1;                // >= 0 when blob resides in d_pre_blobs_[pre_slot] from prefetch()
+    };
+
+    struct PrefetchItem {
+        const uint8_t* host_blob = nullptr;
+        uint64_t bytes = 0;
+        int slot = 0;
     };
 
     /// Optional per-call controls for host-staged activation broadcast (non-P2P multi-peer) and peer-side FP32
@@ -79,6 +86,11 @@ public:
     bool last_reduced() const;
     int64_t last_rows() const;
     int last_tokens() const;
+    int pre_slots() const;
+    const uint8_t* pre_blob_ptr(int slot) const;
+    /// Queues opportunistic cross-layer H2D blob prefetches on `copy_st_` into `d_pre_blobs_[slot]`.
+    /// Must be called while no layer is actively queueing (after wait_queued() or between chunks).
+    bool prefetch(const std::vector<PrefetchItem>& items, std::string& err);
 
     /// Launches one layer asynchronously on an internal worker thread (one persistent worker thread created in open(),
     /// joined in close() — never spawn a fresh std::thread per layer!).

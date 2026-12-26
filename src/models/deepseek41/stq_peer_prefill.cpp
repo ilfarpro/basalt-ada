@@ -98,6 +98,8 @@ struct StqPeerPrefill::Impl {
     uint16_t *d_xq1_ = nullptr, *d_xq2_ = nullptr;
     float *d_gu_ = nullptr, *d_out_[2] = {nullptr, nullptr};
     uint8_t* d_blob_[2] = {nullptr, nullptr};
+    std::vector<uint8_t*> d_pre_blobs_;
+    std::vector<cudaEvent_t> pre_ready_ev_, pre_free_ev_;
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
     void* d_fused_scr_ = nullptr;
     FusedPlan* d_fused_plan_ = nullptr;
@@ -363,6 +365,35 @@ struct StqPeerPrefill::Impl {
             }
         }
         if (ok) ok = cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
+        if (ok && d.max_blob_bytes > 0) {
+            // Opportunistic cross-layer prefetch slots from leftover peer VRAM (never threatens core allocs or reserve).
+            size_t pf_free = 0, pf_tot = 0;
+            if (basalt::core::gpu_mem_info(&pf_free, &pf_tot) == cudaSuccess) {
+                const uint64_t pre_keep = d.peer_reserve_bytes + kSlackBytes + (32ull << 20);
+                const size_t n_pre = pf_free > pre_keep
+                                         ? std::min<size_t>(16, (pf_free - pre_keep) / d.max_blob_bytes)
+                                         : 0;
+                for (size_t k = 0; k < n_pre; ++k) {
+                    uint8_t* pb = nullptr;
+                    cudaEvent_t ev_r = nullptr, ev_f = nullptr;
+                    if (cudaMalloc((void**) &pb, d.max_blob_bytes) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev_r, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev_f, cudaEventDisableTiming) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (pb) cudaFree(pb);
+                        if (ev_r) cudaEventDestroy(ev_r);
+                        if (ev_f) cudaEventDestroy(ev_f);
+                        break;
+                    }
+                    dev_.push_back(pb);
+                    d_pre_blobs_.push_back(pb);
+                    pre_ready_ev_.push_back(ev_r);
+                    pre_free_ev_.push_back(ev_f);
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
         if (!ok) {
             destroy_all();
             err = "deepseek41: stq peer prefill: peer-card allocation failed";
@@ -433,6 +464,13 @@ struct StqPeerPrefill::Impl {
         for (cudaEvent_t& e : dq_ready_ev_) e = nullptr;
         for (cudaEvent_t& e : out_free_ev_) e = nullptr;
         for (cudaEvent_t& e : out_ready_ev_) e = nullptr;
+        for (cudaEvent_t e : pre_ready_ev_)
+            if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : pre_free_ev_)
+            if (e) cudaEventDestroy(e);
+        pre_ready_ev_.clear();
+        pre_free_ev_.clear();
+        d_pre_blobs_.clear();
         if (copy_st_) cudaStreamDestroy(copy_st_);
         if (dq_st_) cudaStreamDestroy(dq_st_);
         if (comp_st_) cudaStreamDestroy(comp_st_);
@@ -576,8 +614,14 @@ struct StqPeerPrefill::Impl {
         if (!job.use_reduce && !ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(comp_st_, blob_ready_ev_[blob_slot], 0), "comp wait blob"))
             return false;
+        if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_ready_ev_.size() &&
+            !ck(cudaStreamWaitEvent(comp_st_, pre_ready_ev_[(size_t) e.pre_slot], 0), "comp wait pre_ready"))
+            return false;
         basalt::kernels::exl3_expert_grouped(e.L, &dplan->ptr, dplan->start, &dplan->ng, d_ident_, d_tok_ + tok_off, 1,
                                              e.n, d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
+        if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_free_ev_.size() &&
+            !ck(cudaEventRecord(pre_free_ev_[(size_t) e.pre_slot], comp_st_), "record pre_free"))
+            return false;
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], comp_st_), "record blob_free"))
             return false;
         if (job.use_reduce) {
@@ -611,11 +655,17 @@ struct StqPeerPrefill::Impl {
         }
         const int dq = (int) (dq_seq_++ & 1);
         if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
+        if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_ready_ev_.size() &&
+            !ck(cudaStreamWaitEvent(dq_st_, pre_ready_ev_[(size_t) e.pre_slot], 0), "dq wait pre_ready"))
+            return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
             return false;
         basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
         basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
         if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
+        if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_free_ev_.size() &&
+            !ck(cudaEventRecord(pre_free_ev_[(size_t) e.pre_slot], dq_st_), "record pre_free"))
+            return false;
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], dq_st_), "record blob_free"))
             return false;
 
@@ -718,7 +768,7 @@ struct StqPeerPrefill::Impl {
             const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n, d.n_ff);
             for (size_t i = 0; i < n_ex;) {
                 const StqPeerPrefill::Expert& ei = job.experts[i];
-                if (!ei.on_peer || ei.n > kFusedRows) {
+                if (!ei.on_peer || ei.pre_slot >= 0 || ei.n > kFusedRows) {
                     ++i;
                     continue;
                 }
@@ -726,7 +776,9 @@ struct StqPeerPrefill::Impl {
                 while (run_end < n_ex) {
                     const StqPeerPrefill::Expert& prev = job.experts[run_end - 1];
                     const StqPeerPrefill::Expert& cur = job.experts[run_end];
-                    if (!cur.on_peer || cur.n > kFusedRows || cur.out_off != prev.out_off + prev.n) break;
+                    if (!cur.on_peer || cur.pre_slot >= 0 || cur.n > kFusedRows ||
+                        cur.out_off != prev.out_off + prev.n)
+                        break;
                     ++run_end;
                 }
                 for (size_t b0 = i; b0 < run_end;) {
@@ -1014,6 +1066,48 @@ bool StqPeerPrefill::last_reduced() const { return m_ && m_->job_.use_reduce; }
 int64_t StqPeerPrefill::last_rows() const { return m_ ? m_->job_.tok_rows : 0; }
 
 int StqPeerPrefill::last_tokens() const { return m_ ? m_->job_.n_tokens : 0; }
+
+int StqPeerPrefill::pre_slots() const { return m_ ? (int) m_->d_pre_blobs_.size() : 0; }
+
+const uint8_t* StqPeerPrefill::pre_blob_ptr(int slot) const {
+    if (!m_ || slot < 0 || (size_t) slot >= m_->d_pre_blobs_.size()) return nullptr;
+    return m_->d_pre_blobs_[(size_t) slot];
+}
+
+bool StqPeerPrefill::prefetch(const std::vector<PrefetchItem>& items, std::string& err) {
+    Impl* const m = m_;
+    if (!m->open_) {
+        err = "deepseek41: stq peer prefill: not open";
+        return false;
+    }
+    if (items.empty() || m->d_pre_blobs_.empty()) return true;
+    {
+        std::unique_lock<std::mutex> lk(m->mu);
+        m->cv.wait(lk, [&] { return !m->in_flight_ || m->stop_; });
+        if (m->stop_) return false;
+        if (!m->worker_err_.empty()) {
+            err = m->worker_err_;
+            return false;
+        }
+    }
+    OnDevice od(m->peer_device);
+    for (const PrefetchItem& it : items) {
+        if (it.slot < 0 || (size_t) it.slot >= m->d_pre_blobs_.size() || !it.host_blob ||
+            it.bytes == 0 || it.bytes > m->d.max_blob_bytes)
+            continue;
+        const size_t s = (size_t) it.slot;
+        cudaError_t e = cudaStreamWaitEvent(m->copy_st_, m->pre_free_ev_[s], 0);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(m->d_pre_blobs_[s], it.host_blob, (size_t) it.bytes, cudaMemcpyHostToDevice,
+                                m->copy_st_);
+        if (e == cudaSuccess) e = cudaEventRecord(m->pre_ready_ev_[s], m->copy_st_);
+        if (e != cudaSuccess) {
+            err = std::string("deepseek41: stq peer prefill: prefetch failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
 
 bool StqPeerPrefill::open(const Dims& d, std::string& err) { return m_->open(d, err); }
 

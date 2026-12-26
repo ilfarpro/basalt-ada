@@ -109,6 +109,7 @@ private:
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
                     std::string& err);
+    void prefetch_stq_layer(int next_tl);
 
     struct Share {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
@@ -278,6 +279,12 @@ private:
     uint16_t* stq_h_x_f16_ = nullptr;
     cudaEvent_t x_cast_ev_ = nullptr, x_h_f16_ready_ev_ = nullptr, x_h_f32_ready_ev_ = nullptr;
     std::vector<StqPeerPrefill*> prev_h_f16_peers_, prev_h_f32_peers_;
+    std::vector<uint8_t*> stq_pre_blobs_;
+    std::vector<cudaEvent_t> stq_pre_ready_, stq_pre_free_;
+    int stq_pre_layer_ = -1;
+    std::vector<int> stq_pre_owner_, stq_pre_slot_;   // [n_expert]: owner {-2 none, -1 GPU0, >=0 peer card c}
+    uint8_t* stq_cpu_act_ = nullptr;
+    size_t stq_cpu_act_bytes_ = 0;
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

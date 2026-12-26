@@ -289,7 +289,10 @@ inline StqMultiPeerSplit plan_stq_multi_peer_split(double link0, double rows0, i
                                                    int fused_rows, double main_work, double main_bytes,
                                                    const std::vector<StqPeerCard>& cards, int owner_idx,
                                                    const std::vector<StqPeerItem>& owner_homes,
-                                                   const std::vector<StqPeerItem>& ram_items) {
+                                                   const std::vector<StqPeerItem>& ram_items,
+                                                   const std::vector<double>& peer_init_work = {},
+                                                   const std::vector<int64_t>& peer_init_rows = {},
+                                                   const std::vector<size_t>& peer_init_cnt = {}) {
     StqMultiPeerSplit res;
     res.ram_owner.assign(ram_items.size(), -1);
     const size_t np = cards.size();
@@ -312,6 +315,11 @@ inline StqMultiPeerSplit plan_stq_multi_peer_split(double link0, double rows0, i
     std::vector<size_t> p_cnt(np, 0);
     std::vector<double> p_work(np, 0.0), p_ram_b(np, 0.0);
     std::vector<int64_t> p_rows(np, 0);
+    for (size_t p = 0; p < np; ++p) {
+        if (p < peer_init_cnt.size()) p_cnt[p] += peer_init_cnt[p];
+        if (p < peer_init_work.size()) p_work[p] += peer_init_work[p];
+        if (p < peer_init_rows.size()) p_rows[p] += peer_init_rows[p];
+    }
     if (owner_idx >= 0 && (size_t) owner_idx < np) {
         for (const StqPeerItem& it : owner_homes) {
             p_cnt[(size_t) owner_idx] += 1;
