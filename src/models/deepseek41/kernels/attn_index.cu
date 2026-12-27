@@ -357,7 +357,8 @@ void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, i
     if (a.ratio > 1) gemm_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
     const float* sc = a.ratio > 1 ? csc : nullptr;
     compress_batch_kernel<<<n_tokens, kLatent, 0, s>>>(ckv, sc, pos, a.ratio, a.rms_eps, a.norm_w, a.rope_freq, a.state_kv,
-                                                       a.state_score, a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
+                                                       a.state_score, a.comp_kv, pre, row_of, a.virt_kv, a.n_rows,
+                                                       a.tree_words, a.format == CacheFormat::Fp8);
     check_launch("compress_batch");
     compress_state_kernel<<<1, kLatent, 0, s>>>(ckv, sc, pos, n_tokens, a.ratio, a.state_kv, a.state_score);
     check_launch("compress_state");
