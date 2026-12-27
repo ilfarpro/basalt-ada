@@ -108,7 +108,7 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
             argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
         }
         if (tree_alt_)   // the fork window's alternative candidate: the runner-up of this row
-            dspark_runner_up_batch(col, (int) V, 1, dtok + i + 1, 1, 0, 1, d_alt + i, d_altp + 2 * i, am_ws_batch, st);
+            dspark_runner_up_batch(col, (int) V, 1, dtok + i + 1, 1, 0, 1, d_alt + i, d_altp + 2 * i, am_ws_alt, st);
     }
     if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);

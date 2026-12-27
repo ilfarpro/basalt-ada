@@ -340,7 +340,7 @@ bool Session::fork_window(const model::DecodeRequest& r) {
                 tree_forbid_.push_back(ratio);
         }
         if (tree_ratio_ > 0.f && !tree_forbid_.empty())
-            basalt::log::info("deepseek41: fork windows on (runner-up ratio >= {:.2f})", tree_ratio_);
+            basalt::log::info("deepseek41: fork windows on (runner-up ratio >= %.2f)", tree_ratio_);
     }
     if (tree_ratio_ <= 0.f || r.tree_accepted == nullptr || r.n_tokens < 3) return false;
     if (last_drawn_.pos != r.pos || last_drawn_.anchor != r.tokens[0]) return false;  // another window's draft
