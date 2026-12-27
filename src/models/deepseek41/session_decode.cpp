@@ -340,7 +340,7 @@ bool Session::fork_window(const model::DecodeRequest& r) {
                 tree_forbid_.push_back(ratio);
         }
         if (tree_ratio_ > 0.f && !tree_forbid_.empty())
-            basalt::log::info("deepseek41: fork windows on (runner-up ratio >= %.2f)", tree_ratio_);
+            basalt::log::info("deepseek41", "fork windows on (runner-up ratio >= %.2f)", tree_ratio_);
     }
     if (tree_ratio_ <= 0.f || r.tree_accepted == nullptr || r.n_tokens < 3) return false;
     if (last_drawn_.pos != r.pos || last_drawn_.anchor != r.tokens[0]) return false;  // another window's draft
@@ -382,7 +382,7 @@ void Session::settle_fork(const model::DecodeRequest& r) {
         if (ff > 0) op_[(size_t) c]->compact_rows(dfeat_on(c), ff, path, stream_on(c));
         std::string e;
         if (!op_[(size_t) c]->stage_committed_rows(r.pos, np, stream_on(c), e))
-            basalt::log::warn("deepseek41: fork settle restaging: %s", e.c_str());
+            basalt::log::warn("deepseek41", "fork settle restaging: %s", e.c_str());
     }
     if (alt_taken)
         for (int k = 1; k < np; ++k) hist_[(size_t) (r.pos + k)] = h_tree_.tokens[path.idx[k]];
