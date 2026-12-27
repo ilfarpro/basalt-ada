@@ -93,7 +93,7 @@ struct Prefill::Impl {
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
-    std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    std::vector<int32_t> ids_host, slot_host, src_host, pair_host, cnt, off;
     // The CPU share of a small chunk's experts: the layer's normalized activations and the pool's output rows (pinned),
     // the pool's per-token activations and jobs, the stream and events that bring the activations to the host, and the
     // running per-expert costs the share is balanced from.
@@ -165,7 +165,7 @@ struct Prefill::Impl {
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
-    std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
+    std::unique_ptr<MultiPeerPrefill> mp;    // multi-GPU: every peer GPU's expert share (set_peers)
     bool peer_share = true;                  // set_peer_share
     core::PeerExperts* ring_peer = nullptr;  // --peer-exclusive: experts held only there are copied from its memory
     // set_ring_remote: another card's cache, read for the experts without a pinned host copy

@@ -1,5 +1,8 @@
 #include "run.hpp"
+#include "peer_plan.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/on_device.hpp"
@@ -45,7 +48,7 @@ bool Prefill::Run::Chunk::start_stream() {
     // snapshot stays off until a cheaper host view of routing exists; elsewhere the flag is false
     // and the snapshot path runs unchanged.
     const bool readbacks_stall = basalt::platform::gpu_memory_pages();
-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
+    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !mpp && m.hist_on
         && !readbacks_stall) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
@@ -64,6 +67,95 @@ bool Prefill::Run::Chunk::start_stream() {
             else cudaFreeHost(counts);
         }
     }
+    if (stream_all && mpp != nullptr) {
+        // Plan every MMQ layer's expert ownership across CUDA0 and all peer GPUs before building CUDA0's streaming ring,
+        // so CUDA0 skips every expert assigned to a peer and peers can start pre-staging layer LB during attention.
+        const size_t P = mpp->cards.size();
+        const int64_t NE_l = m.g->n_expert;
+        const int64_t each = std::max<int64_t>(1, T * K / std::max<int64_t>(1, NE_l));
+        const double act_b = (double) mmq::q8_bytes(T, N);
+        std::vector<uint8_t> can_red(P, 0);
+        for (size_t p = 0; p < P; ++p) can_red[p] = mpp->cards[p].share->can_reduce((int) T) ? 1 : 0;
+        peer_owner.assign((size_t) g.n_layers, std::vector<int8_t>((size_t) NE_l, -1));
+        peer_order.assign((size_t) g.n_layers, std::vector<std::vector<int32_t>>(P));
+        const MmqPlan& mp_plan = mmq_plan();
+        for (int64_t l = LB; l < LE; ++l) {
+            const bool use_mmq_l = mp_plan.any && mp_plan.layer[(size_t) l];
+            const bool fp4_l = use_mmq_l && lay0.native && lay0.fmt[(size_t) l].gu_type == GGML_TYPE_NVFP4 &&
+                               lay0.fmt[(size_t) l].d_type == GGML_TYPE_NVFP4 && lay0.fmt[(size_t) l].tail != 0 &&
+                               T >= FP4_MIN_TOKENS;
+            const bool fused_nat_l = use_mmq_l && lay0.native &&
+                                     fused::native_supported(lay0.fmt[(size_t) l].gu_type,
+                                                             lay0.fmt[(size_t) l].d_type,
+                                                             lay0.fmt[(size_t) l].up_type);
+            const bool mx8_l = mp_plan.mx8_any && mp_plan.mx8[(size_t) l];
+            if (!use_mmq_l || fp4_l || fused_nat_l || mx8_l) continue;
+
+            std::vector<std::vector<int32_t>> home(P), ram(P);
+            std::vector<int32_t> ram_ids;
+            std::vector<int64_t> ram_rows;
+            MultiPeerPlanIn pin;
+            pin.n_peers = (int) P;
+            pin.T = T;
+            pin.K = K;
+            pin.n_expert = NE_l;
+            pin.n_embd = N;
+            pin.n_ff = FF;
+            pin.blob_bytes = (double) lay0.blob_bytes(l);
+            pin.act_bytes = act_b;
+            pin.link_bps.push_back(mpp->main_link_gbps * 1e9);
+            pin.sm_hz.push_back(mpp->main_sm_hz > 0.0 ? mpp->main_sm_hz : 200e9);
+            for (size_t p = 0; p < P; ++p) {
+                pin.link_bps.push_back(mpp->cards[p].link_gbps * 1e9);
+                pin.sm_hz.push_back(mpp->cards[p].sm_hz > 0.0 ? mpp->cards[p].sm_hz : 90e9);
+            }
+            const double pre_cycles = core::is_qsa_layer(g, l) ? 4.6e5 : 3.3e5;
+            pin.main_lead_s = mpp->main_sm_hz > 0.0 ? (double) T * pre_cycles / mpp->main_sm_hz : 0.0;
+            pin.peer_prestage_experts = kPeerLaunchExperts * kPeerStageBufs;
+            pin.peer_fixed_rows.assign(P, 0);
+            pin.can_reduce = can_red;
+            pin.host_reduce_multi = P >= 2;
+            pin.reduce_bf16 = true;
+
+            for (int32_t e = 0; e < NE_l; ++e) {
+                if (m.host_res && m.cache && m.host_res[(size_t) l * NE_l + e] >= 0) {
+                    pin.main_fixed_rows += each;
+                    continue;
+                }
+                int hp = -1;
+                for (size_t p = 0; p < P; ++p) {
+                    if (mpp->cards[p].peer && mpp->cards[p].peer->has(l, e)) { hp = (int) p; break; }
+                }
+                if (hp >= 0) {
+                    peer_owner[(size_t) l][(size_t) e] = (int8_t) hp;
+                    home[(size_t) hp].push_back(e);
+                    pin.peer_fixed_rows[(size_t) hp] += each;
+                    continue;
+                }
+                if (lay0.native && m.src && m.src->pinned(l, e)) {
+                    ram_ids.push_back(e);
+                    ram_rows.push_back(each);
+                } else {
+                    pin.main_fixed_rows += each;
+                    pin.main_fixed_bytes += (double) lay0.blob_size(l, e);
+                }
+            }
+            if (!ram_ids.empty()) {
+                pin.ram_rows = std::move(ram_rows);
+                const MultiPeerPlanOut out = plan_multi_peer_layer(pin);
+                for (size_t i = 0; i < ram_ids.size(); ++i) {
+                    const int own = out.ram_owner[i];
+                    if (own >= 0) {
+                        peer_owner[(size_t) l][(size_t) ram_ids[i]] = (int8_t) own;
+                        ram[(size_t) own].push_back(ram_ids[i]);
+                    }
+                }
+            }
+            for (size_t p = 0; p < P; ++p)
+                peer_order[(size_t) l][p] = order_peer_experts(home[p], ram[p], (size_t) kPeerLaunchExperts * kPeerStageBufs,
+                                                               (size_t) kPeerLaunchExperts);
+        }
+    }
     if (stream_all) {
         seq_start.assign((size_t) g.n_layers + 1, 0);
         std::vector<Stager::Job> js;
@@ -71,7 +163,7 @@ bool Prefill::Run::Chunk::start_stream() {
             seq_start[(size_t) l] = seq.size();
             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                if (!peer_owner.empty() && peer_owner[(size_t) l][(size_t) e] >= 0) continue;   // multi-GPU: computed on a peer
                 int job = -1;
                 const uint8_t* b = nullptr;
                 if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {   // no host copy: from the peer
@@ -149,6 +241,7 @@ bool Prefill::Run::Chunk::start_stream() {
             }
         });
     }
+    if (stream_all && mpp != nullptr && LB < LE) prepare_peers(LB);
     return true;
 }
 

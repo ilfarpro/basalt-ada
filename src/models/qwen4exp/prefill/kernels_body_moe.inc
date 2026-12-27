@@ -138,6 +138,38 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     for (int j = 0; j < k; ++j) s = fmaf(w[t * k + j], Dm[(int64_t) slot[t * k + j] * N + d], s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
+// moe_combine_kernel with the rows the second cards already weighted and summed (`peer_acc_bf16`, [T][N] BF16, started from in FP32)
+// and the picks they computed marked by a negative slot
+template <int KT>
+__global__ void moe_combine_acc_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                       const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                       const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T,
+                                       const uint16_t* __restrict__ peer_acc_bf16) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = bfv(peer_acc_bf16[i]);
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        const int32_t sl = slot[t * KT + k];
+        if (sl >= 0) s = fmaf(w[t * KT + k], Dm[(int64_t) sl * N + d], s);
+    }
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
+__global__ void moe_combine_acc_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                           const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                           const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T, int k,
+                                           const uint16_t* __restrict__ peer_acc_bf16) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = bfv(peer_acc_bf16[i]);
+    for (int j = 0; j < k; ++j) {
+        const int32_t sl = slot[t * k + j];
+        if (sl >= 0) s = fmaf(w[t * k + j], Dm[(int64_t) sl * N + d], s);
+    }
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
 
 // moe_combine_kernel over BF16 slot rows
 template <int KT>

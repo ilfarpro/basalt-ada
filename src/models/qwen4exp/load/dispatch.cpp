@@ -151,6 +151,7 @@ int dispatch(Context& context) {
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
+        auto* const tier_peers = context.peers;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -205,6 +206,7 @@ int dispatch(Context& context) {
             .xcache = xcache,
             .peer = peer,
             .xpeers = xpeers,
+            .peer_link_gbps = [tier_peers](size_t card) { return tier_peers ? tier_peers->link_gbps(card) : 0.0; },
             .drive = drive,
             .host_res = host_res,
             .res_put = res_put,

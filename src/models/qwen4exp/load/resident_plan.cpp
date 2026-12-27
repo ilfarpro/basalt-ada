@@ -135,10 +135,15 @@ int resident_plan(Context& context) {
             pin_bytes += checkpoint_topup(0, cp_each, limit, o.prompt_cache, o.batch);
         }
         const uint64_t pin_map = basalt::core::pin_mapping_bytes(pin_bytes);
-        const uint64_t pf_b = peer_prompt_bytes();
         const uint64_t dm_b = o.serve ? basalt::core::Verifier::dm_peer_bytes(g) : 0;
-        const uint64_t first_keep = (uint64_t) peer_split_bytes(d0) + pf_b +
-                                    (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0);
+        const uint64_t first_keep = (uint64_t) peer_split_bytes(d0);
+        std::vector<uint64_t> card_pf(1 + o.peer_devices.size(), 0);
+        bool any_pf = false;
+        for (size_t pi = 0; pi < o.peer_devices.size(); ++pi) {
+            const uint64_t pf = peer_prompt_bytes(o.peer_devices[pi]);
+            card_pf[pi + 1] = pf + (pf > 0 ? serve::kPeerPromptRuntimeBytes : 0);
+            any_pf = any_pf || pf > 0;
+        }
         TierPeers::Open in;
         in.profile = &profile;
         in.main = &xcache;
@@ -150,10 +155,11 @@ int resident_plan(Context& context) {
         in.n_embd = g.n_embd;
         in.n_ff = g.n_ff;
         in.reserve = (uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20;
-        in.keep = [pin_map, first_keep, dm_b](size_t card) -> uint64_t {
-            return ((card == 1 ? first_keep : 0) + dm_b + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
+        in.keep = [pin_map, first_keep, dm_b, card_pf](size_t card) -> uint64_t {
+            const uint64_t pf = card < card_pf.size() ? card_pf[card] : 0;
+            return ((card == 1 ? first_keep : 0) + pf + dm_b + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
         };
-        in.peer_prompt = pf_b > 0;
+        in.peer_prompt = any_pf;
         // the prompt stages, when the split is still wanted with its stages laid out (prompt_split cuts their layers)
         in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
         in.gpus = &o.gpus;

@@ -1044,3 +1044,47 @@ Four commits targeting `CPU-late` and `peer-late` stalls on `UD-Q6_K_XL` and `UD
 - \* `Q6 conv` `tok/s` rose `+1.35%` while `p/s` rose `+6.70%` because sampled `meanT` shifted `2.992 → 2.918`.
 - † Minor single-rep variance in `final_q4ws_B` `prose` block 0 (`peer-late 0.494 → 0.570 ms/w`); in the 4-arm ABBA `Q4 prose` improved `ms/w −1.71%` (`+1.74% p/s`).
 - **Verification:** `tools/check_stderr_logging.sh`, `tools/check_cu_includes.sh`, `tools/check_model_layering.sh` PASS; `ctest -R "^(peer_reassign_test|qwen4exp_tier_rank_test|pool_native_test|qwen4exp_cpu_warm_test)$"` 4/4 PASS (`0.78 s`, `0.38 s`, `24.73 s`, `0.06 s`); 64-tok greedy check on `UD-Q6_K_XL` (`--max-context 8192 --expert-cache 1200 --greedy --reproducible --adapt-swaps 0 --peer-adapt-swaps 0`) matched identically on tokens, window sizes, drafts, and accepted/round (`pool multi 108.4 → 126.3 GB/s`, `decode 57.33 → 64.08 tok/s`).
+
+## Multi-peer MMQ prefill with BF16 host reduction (`perf/qwen4exp-multi-peer-prefill`, `5015d13b2`, 2026-12-27)
+
+On mixed-architecture rigs (`sm_89` main + `sm_120` peers), `prompt split` is off and `main` only ran peer GPU 1 on routed-only chunks (`T <= 2559`), leaving all 3 peer GPUs idle on large prompt chunks while CUDA0 re-streamed ~44 GiB of peer-resident experts from RAM over a single PCIe link (`pp16384` `~3435 tok/s`, constrained `--prefill 6656` `~1529 tok/s`).
+
+### Architecture & optimizations (`5015d13b2`)
+- **Shared `PeerShare` extensions (`peer_share.hpp`, `peer_share.cpp`):** Added `Dims::shared_input`, `SharedInput { hxq, hw, ev_xq }`, `input_done_event()`, `acc_out_event()`, and `Reduce::host_acc_bf16` (peer accumulates in full FP32 `d_acc`, converts each slice via `f32_to_bf16_bulk` into double-buffered `m.out[si & 1]` waiting on `ev_out[ob]` only for `si >= 2`, and DMAs 2 B/elem to caller-owned portable pinned memory with per-slice events).
+- **`qwen4exp` `MultiPeerPrefill` (`peer.hpp`, `peer.cpp`, `peer_plan.hpp`, `stream.cpp`, `routing.cpp`, `peer_experts.cpp`, `combine.cpp`):**
+  - Connects all peer GPUs (`kPeerMaxTokens = 20480`, `kPeerLaunchExperts = 6`, `kPeerStageBufs = 3`, `kPeerLaunchRows = 2048`, `kPeerReduceSlice = 2048`) across MMQ chunks (gated off on `fused_layout`, `fp4_every_layer`, `mx8_any`).
+  - Broadcasts layer activations and routing weights once (`start_peer_bcast`) right after `route()` to overlap with `shared_expert`.
+  - Pure testable `plan_multi_peer_layer` splits pinned-RAM experts across all 4 PCIe links using per-layer GDN/QSA pre-MoE lead times (`3.3e5 / 4.6e5` SM-cycles/tok calibrated from `nsys`), capping peer prestage by `main_lead_s`, serializing `t_act_h2d` ahead of `max(ram_h2d_t, rows / rate)`, and pricing `copy_from_mapped` upload at `0.55 * link0`.
+  - `order_peer_experts` interleaves contiguous `group_size = 6` blocks so pure-home groups batch via `mmq::gather_native_group` and pure-RAM groups do pure DMA H2D.
+  - Persistent `HostReducer` (`min(16, max(4, hw/2))` threads) performs pipelined per-slice FP32 accumulation with runtime-dispatched `__attribute__((target("avx2")))` (`add_range_bf16_avx2`, avoiding scalar fallback when `model_qwen4exp_prefill` compiles without `-mavx2`), uploading finished BF16 slices over `s_upload` to CUDA0's `Dm` tail; `moe_combine_acc_kernel` starts FP32 sum from `bfv(peer_acc_bf16[i])` and skips negative slots.
+  - Preloads peer MMQ kernels and reserves `peer_bytes(chunk, dev)` (~`361 MiB`/peer at `T=16384`) on every peer card consistently across `cache_size.cpp`, `resident_plan.cpp`, `memory_plan.cpp`, and `serve/prompt.cpp`.
+
+### `nsys` hardware-limit breakdown (`pp16384`, `16669` tokens, RTX 4080 SUPER + 3× RTX 5060 Ti)
+- Measured non-expert floor on `pp16384`: **`2238 ms`** (`1402 ms` `dev=0` pre-MoE compute `29.2 ms/L` + `400 ms` PLE NVMe read + `345 ms` borrowed-cache refill + `91 ms` `moe_combine`).
+- Switching peer accumulator transport from FP32 to BF16:
+  - Peer D2H (`st=92/96/100`): `12.4 → 6.1–6.4 ms/L` (**2.0×**)
+  - Main-card `st=89` H2D bandwidth: `20.8 → 24.2 GB/s` (`53.5 → 43.3 ms/L`)
+  - Main-card `st=103` `copy_from_mapped` GPU time: `12.34 → 4.95 ms/L` (**2.5×**)
+- Fixing the runtime AVX2 dispatch in `peer.cpp` eliminated the `~3.13 ms/slice × 8 = 25 ms/L` scalar CPU stall observed in the intermediate `v3` trace (`/tmp/qwen-mp-v3.sqlite`, `pp16384` `3717 → 4512 tok/s`, `pp65536` `4088 → 5105 tok/s`).
+
+### 4-arm ABBA (`Qwen3.8-FN-UD-Q6_K_XL.basalt`, 4-GPU peer, EPYC 7443)
+Baseline **A** = `7c65450ecb` (`main`), Candidate **B** = `5015d13b2d` (`perf/qwen4exp-multi-peer-prefill`), order `A1, B1, B2, A2`, `--gpu 1,0,2,3 --gpu-mode peer --kv int8 --max-context 204800 --seed 7`, `0.0 GiB` SSD spill and 0 runtime errors/warnings across all 8 arms (logs `/tmp/qwen-mp-abba/{A1,B1,B2,A2,6656_A1,6656_B1,6656_B2,6656_A2}`).
+
+| benchmark | A1 | B1 | B2 | A2 | Mean A | Mean B | Delta (B vs A) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`pp16384` (auto, chunk `16896`)** | `3442.0` (`4845 ms`) | `4484.4` (`3719 ms`) | `4549.7` (`3665 ms`) | `3427.8` (`4865 ms`) | `3434.9` (`4855 ms`) | **`4517.1`** (`3692 ms`) | **`+31.5%` (`−1163 ms`)** |
+| **`pp65536` (auto, chunk `13568`)** | `3195.7` (`20846 ms`) | `5094.2` (`13077 ms`) | `5094.2` (`13077 ms`) | `3200.2` (`20817 ms`) | `3198.0` (`20832 ms`) | **`5094.2`** (`13077 ms`) | **`+59.3%` (`−7755 ms`)** |
+| **`pp16384` (`--prefill 6656`, chunk `5632`)** | `1532.2` (`10884 ms`) | `3060.7` (`5449 ms`) | `3031.0` (`5502 ms`) | `1525.1` (`10935 ms`) | `1528.7` (`10910 ms`) | **`3045.9`** (`5476 ms`) | **`+99.2%` (`1.99×`)** |
+| `tg struct` (`7230` tok, `temp=0`) | `289.4` (`24980 ms`) | `288.0` (`25106 ms`) | `288.1` (`25092 ms`) | `287.3` (`25166 ms`) | `288.4` (`25073 ms`) | `288.1` (`25099 ms`) | **`−0.10%` (flat)** |
+| `tg conv` (sampled)\* | `136.4` (`1077` tok) | `130.7` (`898` tok) | `134.3` (`994` tok) | `136.6` (`1073` tok) | `136.5` | `132.5` | `−2.9%`\* |
+| `tg prose` (sampled)\* | `127.2` (`1200` tok) | `125.3` (`1107` tok) | `124.9` (`1200` tok) | `128.4` (`1116` tok) | `127.8` | `125.1` | `−2.1%`\* |
+
+\* Notes: A1 had a cold first-request `p=38` prompt (`2058 ms` vs `174–180 ms` in A2/B1/B2). Peer decode slots dropped ~1.0% on peers 2–3 (`3625–3627 → 3510–3515`) to hold the `~361 MiB` prefill buffers; deterministic `tg struct` remained flat (`−0.10%`), while open-ended sampled `conv`/`prose` varied in length (`conv`: `1077/1073 → 898/994`, `prose`: `1200/1116 → 1107/1200`).
+
+### Parity & tests
+- **2-GPU `peer_share_parity` (`CUDA_VISIBLE_DEVICES=1,0`):** PASS (`shared_input+host_acc: max abs 4.79e-07, max rel 3.11e-07`; `shared_input+host_acc_bf16: max abs 0.00781, max rel 0.00385`).
+- **Greedy 32-token parity (`A = 7c65450ec` vs `B = 5015d13b2`, `--adapt-swaps 0 --peer-adapt-swaps 0 --reproducible`):**
+  - `p512` (routed-only): **3/3 exact matches** (`[5793, 9830, 248046]`), prefill **`264.3 → 756.3 tok/s` (`2.86×`)**.
+  - `p16384` (full 32-token continuation, ending on `struct.ids`): **25/32 exact matches** (`first_diff=25` from BF16 `peer_acc` rounding and 4-GPU accumulation order), prefill **`3676.0 → 5104.5 tok/s`** (`+38.9%` on `16294` tok) and **`2934.0 → 4352.4 tok/s`** (`+48.3%` on `16383` tok).
+  - **No Qwen3.8 `.kld` reference file exists on disk** (`/mnt/2TB/Basalt`, `data/`), so KLD-100 is not claimed.
+- **Test suites:** Hygiene scripts (`check_stderr_logging.sh`, `check_cu_includes.sh`, `check_model_layering.sh`) PASS; **13/13** targeted CPU/unit tests PASS (`qwen4exp_peer_plan_test`, `qwen4exp_peer_deal_test`, `qwen4exp_tier_rank_test`, `qwen4exp_late_sizes_test`, `prefill_plan_test`, `prefill_pinned_copy_test`, `peer_take_test`, `share_rates_test`, `model_layering`, `layout_check_test`, `multi_gpu_test`, `memory_plan_test`, `chunk_plan_test`); **2/2** 2-GPU peer tests PASS (`peer_reassign_test`, `peer_share_parity`); **3/3** `sm_89` parity tests PASS (`hc_fused_parity`, `mid_chain_parity`, `mid_chain_hold`).

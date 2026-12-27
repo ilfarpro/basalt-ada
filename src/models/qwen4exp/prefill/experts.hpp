@@ -69,7 +69,7 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::gdn_index)& gdn_index = chunk.gdn_index;
     decltype(Chunk::lay0)& lay0 = chunk.lay0;
     decltype(Chunk::stream_all)& stream_all = chunk.stream_all;
-    decltype(Chunk::ppc)& ppc = chunk.ppc;
+    decltype(Chunk::mpp)& mpp = chunk.mpp;
     decltype(Chunk::seq)& seq = chunk.seq;
     decltype(Chunk::seq_start)& seq_start = chunk.seq_start;
     decltype(Chunk::consumed)& consumed = chunk.consumed;
@@ -104,13 +104,16 @@ struct Prefill::Run::Chunk::Experts {
     const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
-    const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
+    const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !mpp &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
     // MXFP8 experts: the FP8 block-scaled tensor cores at every chunk size, read in place from the blobs
     // (expert_mx8.cpp); the streamed walk's layers grouped on the GPU with no host sync, like the flat NVFP4 path
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
-    const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
-    bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+    const bool mx8_flat_l = mx8_l && stream_all && !mpp && fused::built();
+    std::vector<uint8_t> peer_active;     // multi-GPU: [P] 1 if PeerShare::run() was launched for layer l
+    std::vector<uint8_t> peer_reduced;    // multi-GPU: [P] 1 if peer p uses FP32 reduction for layer l
+    int n_reduced_peers = 0;
+    uint16_t* peer_acc_bf16 = nullptr;    // multi-GPU: non-null inside Dm tail when n_reduced_peers >= 1
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it
     std::vector<char> on_cpu;
@@ -180,7 +183,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::gdn_index)& gdn_index = experts.gdn_index;
     decltype(Experts::lay0)& lay0 = experts.lay0;
     decltype(Experts::stream_all)& stream_all = experts.stream_all;
-    decltype(Experts::ppc)& ppc = experts.ppc;
+    decltype(Experts::mpp)& mpp = experts.mpp;
     decltype(Experts::seq)& seq = experts.seq;
     decltype(Experts::seq_start)& seq_start = experts.seq_start;
     decltype(Experts::consumed)& consumed = experts.consumed;
@@ -207,7 +210,10 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
-    decltype(Experts::peer_now)& peer_now = experts.peer_now;
+    decltype(Experts::peer_active)& peer_active = experts.peer_active;
+    decltype(Experts::peer_reduced)& peer_reduced = experts.peer_reduced;
+    decltype(Experts::n_reduced_peers)& n_reduced_peers = experts.n_reduced_peers;
+    decltype(Experts::peer_acc_bf16)& peer_acc_bf16 = experts.peer_acc_bf16;
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
     decltype(Experts::cpu_ms)& cpu_ms = experts.cpu_ms;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
@@ -221,9 +227,11 @@ struct Prefill::Run::Chunk::Experts::Group {
     const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
-    std::vector<char> on_peer;
-    int64_t rows_local = T * K, rows_peer = 0;
-    std::vector<int32_t> order, order_peer;
+    std::vector<int8_t> owner_peer;
+    int64_t rows_local = T * K;
+    std::vector<int64_t> rows_peer, peer_off;
+    std::vector<int32_t> order;
+    std::vector<std::vector<int32_t>> order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
     const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
     const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;

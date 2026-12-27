@@ -6,6 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 
@@ -447,6 +448,144 @@ int main() {
             }
             cudaFree(dw);
             cudaFree(dacc);
+        }
+
+        // shared_input + host_acc_dst with slice events: the caller broadcasts q8_1 activations and weights once and
+        // reads the reduced FP32 sum out of portable pinned memory in slices.
+        {
+            std::vector<float> rw((size_t) T * K);
+            std::uniform_real_distribution<float> ud(0.05f, 0.35f);
+            for (float& v : rw) v = ud(rng);
+            float* dw = nullptr;
+            void* dxq = nullptr;
+            void* hxq = nullptr;
+            float* hw = nullptr;
+            float* hacc = nullptr;
+            ck(cudaMalloc(&dw, rw.size() * 4), "shared rw");
+            ck(cudaMalloc(&dxq, mmq::q8_bytes(T, N)), "shared dxq");
+            ck(cudaHostAlloc(&hxq, mmq::q8_bytes(T, N), cudaHostAllocPortable | cudaHostAllocMapped), "shared hxq");
+            ck(cudaHostAlloc((void**) &hw, rw.size() * 4, cudaHostAllocPortable | cudaHostAllocMapped), "shared hw");
+            ck(cudaHostAlloc((void**) &hacc, (size_t) T * N * 4, cudaHostAllocPortable | cudaHostAllocMapped), "shared hacc");
+            ck(cudaMemcpy(dw, rw.data(), rw.size() * 4, cudaMemcpyHostToDevice), "shared rw copy");
+            ck(cudaMemcpy(hw, rw.data(), rw.size() * 4, cudaMemcpyHostToDevice), "shared hw copy");
+            const size_t qbytes = mmq::q8_bytes(T, N) - mmq::q8_bytes(0, N);
+            mmq::quantize(dx, nullptr, dxq, kGu, N, N, T, st);
+            ck(cudaMemcpyAsync(hxq, dxq, qbytes, cudaMemcpyDeviceToHost, st), "shared hxq copy");
+            cudaEvent_t ev_xq = nullptr;
+            ck(cudaEventCreateWithFlags(&ev_xq, cudaEventDisableTiming), "ev_xq");
+            ck(cudaEventRecord(ev_xq, st), "ev_xq record");
+
+            constexpr int64_t kSlice = 512;
+            const int n_slices = (int) ((T + kSlice - 1) / kSlice);
+            std::vector<cudaEvent_t> sev((size_t) n_slices, nullptr);
+            std::vector<void*> sev_p((size_t) n_slices, nullptr);
+            {
+                const basalt::core::OnDevice od(1);
+                for (int s = 0; s < n_slices; ++s) {
+                    ck(cudaEventCreateWithFlags(&sev[(size_t) s], cudaEventDisableTiming), "slice ev");
+                    sev_p[(size_t) s] = sev[(size_t) s];
+                }
+            }
+
+            basalt::prefill::PeerShare::Dims d;
+            d.n_embd = N;
+            d.n_ff = FF;
+            d.group_bytes = g.stride * 6;
+            d.act_bytes = mmq::q8_bytes(T, N);
+            d.max_tokens = T;
+            d.max_rows = (int64_t) T * K;
+            d.n_expert = E;
+            d.launch_experts = 6;
+            d.launch_rows = 2048;
+            d.stage_bufs = 2;
+            d.bufs = 2;
+            d.shared_input = true;
+            basalt::prefill::PeerShare share;
+            std::string err;
+            if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            basalt::prefill::PeerShare::Layer Lz = L;
+            Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
+            basalt::prefill::PeerShare::SharedInput sin{hxq, hw, ev_xq};
+            basalt::prefill::PeerShare::Reduce red{};
+            red.w_main = dw;
+            red.w_count = (int64_t) T * K;
+            red.host_acc_dst = hacc;
+            red.host_slice_rows = kSlice;
+            red.host_slice_events = sev_p.data();
+            red.host_slice_count = n_slices;
+            if (!share.run(Lz, nullptr, T, ex, nullptr, st, err, &red, &sin)) throw std::runtime_error(err);
+            if (!share.join(st, err)) throw std::runtime_error(err);
+            for (int s = 0; s < n_slices; ++s) ck(cudaEventSynchronize(sev[(size_t) s]), "slice wait");
+            share.release_reduce();
+
+            double smax_abs = 0, smax_rel = 0;
+            for (int t = 0; t < T; ++t) {
+                double nrm = 0;
+                std::vector<double> ref_t(N, 0.0);
+                for (int j = 0; j < K; ++j) {
+                    const double wt = rw[(size_t) t * K + j];
+                    const float* row = first.data() + ((size_t) t * K + j) * N;
+                    for (int c = 0; c < N; ++c) ref_t[(size_t) c] += wt * (double) row[c];
+                }
+                for (int c = 0; c < N; ++c) nrm = std::max(nrm, std::fabs(ref_t[(size_t) c]));
+                for (int c = 0; c < N; ++c) {
+                    const double df = std::fabs((double) hacc[(size_t) t * N + c] - ref_t[(size_t) c]);
+                    smax_abs = std::max(smax_abs, df);
+                    smax_rel = std::max(smax_rel, df / std::max(nrm, 1e-30));
+                }
+            }
+            std::printf("peer share shared_input+host_acc (active=%d, slices=%d): max abs %.3g, max rel %.3g\n",
+                        (int) red.active, n_slices, smax_abs, smax_rel);
+            if (!red.active || smax_rel > 1e-5) ++fail;
+
+            // shared_input + host_acc_bf16: peer accumulates in FP32, converts each slice to BF16 before D2H.
+            uint16_t* hacc_bf16 = nullptr;
+            ck(cudaHostAlloc((void**) &hacc_bf16, (size_t) T * N * sizeof(uint16_t),
+                             cudaHostAllocPortable | cudaHostAllocMapped), "shared hacc_bf16");
+            basalt::prefill::PeerShare::Reduce red_bf16{};
+            red_bf16.w_main = dw;
+            red_bf16.w_count = (int64_t) T * K;
+            red_bf16.host_acc_bf16 = hacc_bf16;
+            red_bf16.host_slice_rows = kSlice;
+            red_bf16.host_slice_events = sev_p.data();
+            red_bf16.host_slice_count = n_slices;
+            if (!share.run(Lz, nullptr, T, ex, nullptr, st, err, &red_bf16, &sin)) throw std::runtime_error(err);
+            if (!share.join(st, err)) throw std::runtime_error(err);
+            for (int s = 0; s < n_slices; ++s) ck(cudaEventSynchronize(sev[(size_t) s]), "bf16 slice wait");
+            share.release_reduce();
+
+            double bmax_abs = 0, bmax_rel = 0;
+            for (int t = 0; t < T; ++t) {
+                double nrm = 0;
+                std::vector<double> ref_t(N, 0.0);
+                for (int j = 0; j < K; ++j) {
+                    const double wt = rw[(size_t) t * K + j];
+                    const float* row = first.data() + ((size_t) t * K + j) * N;
+                    for (int c = 0; c < N; ++c) ref_t[(size_t) c] += wt * (double) row[c];
+                }
+                for (int c = 0; c < N; ++c) nrm = std::max(nrm, std::fabs(ref_t[(size_t) c]));
+                for (int c = 0; c < N; ++c) {
+                    const float got_v = basalt::kernels::f32_from_bf16(hacc_bf16[(size_t) t * N + c]);
+                    const double df = std::fabs((double) got_v - ref_t[(size_t) c]);
+                    bmax_abs = std::max(bmax_abs, df);
+                    bmax_rel = std::max(bmax_rel, df / std::max(nrm, 1e-30));
+                }
+            }
+            std::printf("peer share shared_input+host_acc_bf16 (active=%d, slices=%d): max abs %.3g, max rel %.3g\n",
+                        (int) red_bf16.active, n_slices, bmax_abs, bmax_rel);
+            if (!red_bf16.active || bmax_rel > 5e-3) ++fail;
+            cudaFreeHost(hacc_bf16);
+
+            {
+                const basalt::core::OnDevice od(1);
+                for (cudaEvent_t ev : sev) cudaEventDestroy(ev);
+            }
+            cudaEventDestroy(ev_xq);
+            cudaFreeHost(hacc);
+            cudaFreeHost(hw);
+            cudaFreeHost(hxq);
+            cudaFree(dxq);
+            cudaFree(dw);
         }
 
         // a double-precision reference on a sample of rows (FP32 activations, ggml's dequantized weights)

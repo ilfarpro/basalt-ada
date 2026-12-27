@@ -137,10 +137,11 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
             const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
             mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, xp.xa, m.cs);
         } else if (!fp4_l) {
-            mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+            if (rows_local > 0)
+                mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, rows_local, m.cs);
             if (dbg6() && p0 == 0) {   // the layer's whole activation buffer (tag 6: q = -1)
                 mqh_init();
-                mqh_hash(m.Xq, mmq::q8_bytes(T * K, N), 6, l, -1, -1, m.cs);
+                mqh_hash(m.Xq, mmq::q8_bytes(rows_local, N), 6, l, -1, -1, m.cs);
             }
         }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
@@ -268,7 +269,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
-    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+    gu.total_rows = rows_local; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
     if (in_place) gu.w_ptrs = ptrs;
     // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
     if (mmq_ut != mmq_gt || (in_place && f.up_off != mmq_gb)) {

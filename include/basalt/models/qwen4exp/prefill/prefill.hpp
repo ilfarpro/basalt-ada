@@ -150,8 +150,17 @@ public:
     /// and the prompt tokens they cover into `tokens`, and stops counting.  False when counting was not started.
     bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
 
-    /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
-    /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
+    /// One second card for `set_peers`: its expert tier and its measured host-to-device link (0: default fallback).
+    struct PeerSpec {
+        core::PeerExperts* peer = nullptr;
+        double link_gbps = 0.0;
+    };
+    /// multi-GPU: every peer GPU computes its own experts and a planned share of pinned-RAM experts for MMQ prompt
+    /// chunks up to `kPeerMaxTokens`, with a single shared activation broadcast and pipelined FP32 host reduction.
+    bool set_peers(const std::vector<PeerSpec>& peers, double main_link_gbps, std::string& err);
+    /// Frees temporary peer-side FP32 reduction accumulators (e.g. before SLEEP).
+    void release_peer_reduce();
+    /// Single-peer convenience wrapper around `set_peers`.
     bool set_peer(core::PeerExperts* peer, std::string& err);
     /// The bytes `set_peer` takes on peer card `peer_dev` for chunks of up to `chunk` tokens (0: no peer share); the
     /// peer tier leaves them free when it sizes itself.

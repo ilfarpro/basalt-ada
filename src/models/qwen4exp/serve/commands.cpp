@@ -85,6 +85,7 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         src.repin_start(4);
         ready = [this](const void* p, uint64_t n) { return src.repin_wait(p, n); };
     }
+    if (down) sp.release_peer_reduce();
     std::vector<basalt::core::PeerExperts*> all_peers;
     if (peer.valid()) all_peers.push_back(&peer);
     for (auto& xpe : xpeers)

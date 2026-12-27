@@ -21,7 +21,7 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and ever
 - **4-GPU DeepSeek V4.1 Flash STQ-2.250bpw last measured numbers (`d74c42d56` + tests `c0595f434`, main bench box, `4080 SUPER` `320 W` `gpu_unlock` + `3× 5060 Ti` `180 W`, RAM `108.8 GB/s`, `--gpu 1,0,2,3 --gpu-mode peer --kv fp8 --ple-io direct`, `-p 16384 -t conv,struct,prose --seed 1`, `pp65536` from `fa926e913`):** full 4-arm ABBAs (Opt 1–5) in [docs/ds41-stq-ada-optimizations.md](docs/ds41-stq-ada-optimizations.md).
   - `STQ-2.250bpw` (`9` main + `102` peer = `4440` GPU slots, `282/layer` / `103.8 GiB` RAM, `0` SSD): `pp16384` `1079.0 tok/s`, `pp65536` `1288.5 tok/s`, `conv` `55.6 tok/s` (`39.24 ms/w`), `struct` `126.4 tok/s` (`50.77 ms/w`), `prose` `52.8 tok/s` (`34.13 ms/w`).
 - **Tests (`sm_89` + `5060 Ti` peer, last recorded run):** `-L gpu` green (`CUDA_VISIBLE_DEVICES=0`); peer suite 6/7 green (`window_gemm_two_gpu` skips on mixed CC); `-L cpu` green except `platform_cpu_test` (won't fix) and `pdl_order` (skips on `sm_89`).
-- **Post-baseline:** current `HEAD` (`0dfb74cb8`, 2026-12-25) replaces uniform peer homes with per-layer fill of each card's available VRAM. All benchmark numbers above predate it; no end-to-end or full-suite run is recorded for it yet.
+- **Post-baseline:** branch `perf/qwen4exp-multi-peer-prefill` (`5015d13b2`) lands multi-peer Qwen3.8 MMQ prefill with BF16 host reduction (`UD-Q6_K_XL` 4-GPU ABBA vs `7c65450ec`: `pp16384` `3434.9 → 4517.1 tok/s` `+31.5%`, `pp65536` `3198.0 → 5094.2 tok/s` `+59.3%`, `--prefill 6656` `1528.7 → 3045.9 tok/s` `+99.2%`, `tg struct` `−0.10%`; [docs/ada-optimizations.md](docs/ada-optimizations.md)). Earlier `0dfb74cb8` (per-layer peer fill) still lacks an isolated end-to-end number.
 
 ## Open work
 
