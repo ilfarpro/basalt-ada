@@ -473,7 +473,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     // the TMA path is built on sm_90+ only: this is host code, where `__CUDA_ARCH__` never exists, so the build's
     // own target (BASALT_CUDA_CC) decides; below it the refusal below is what a kind 1 gets, not a kernel whose
     // device function was never registered and whose occupancy then fails with the pair's formats in the message
-#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900) && (!defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90)
     if (kind == 1) {
         if (cap != kDmCap && cap > kDmTmaCap) {
             basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);

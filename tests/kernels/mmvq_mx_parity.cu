@@ -239,7 +239,7 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
 // --------------------------------------------------------------------------- prefill::mmq 46
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * cols + 15) & ~(size_t) 15; }
 
-void mmq_case(int rows, int cols, int T, bool bench) {
+[[maybe_unused]] void mmq_case(int rows, int cols, int T, bool bench) {
     const Matrix m = make_matrix(46, rows, cols, 11 + rows);
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.0f, 1.0f);
