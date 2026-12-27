@@ -62,30 +62,13 @@ cmake --build build -j
 - One model only: 
   `-DBASALT_MODELS=qwen4exp, deepseek41, qwen35, hy4flash, inkling2, ernie55 or gemma4` ([building](docs/building.md#building-only-some-models))
 
-
-### 4. Install web-server dependencies
-
-You might need to create venv first, if your linux distribution doesn't allow to install packages with pip. 
-```sh
-python3 -m venv .venv
-```
-
-Activate venv
-```sh
-source .venv/bin/activate
-```
-Then install dependecies
-```sh
-pip install -r requirements.txt
-```
-
-### 5. Download a model
+### 4. Download a model
 You also can [repack existing GGUF file](docs/model-file.md).
 ```sh
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-Q4_K_XL.basalt --local-dir models
 ```
 
-### 6. Configure
+### 5. Configure
 
 Put the settings in `basalt_config.json`:
 
@@ -111,7 +94,7 @@ Put the settings in `basalt_config.json`:
 Every setting: [configuration](docs/configuration/index.md). More examples:
 [example configurations](docs/configuration/examples.md).
 
-### 7. Launch
+### 6. Launch
 ```sh
 bin/basalt serve --config basalt_config.json
 ```
