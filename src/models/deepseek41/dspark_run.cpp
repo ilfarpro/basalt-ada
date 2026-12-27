@@ -107,10 +107,16 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
         } else {
             argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
         }
+        if (tree_alt_)   // the fork window's alternative candidate: the runner-up of this row
+            dspark_runner_up_batch(col, (int) V, 1, dtok + i + 1, 1, 0, 1, d_alt + i, d_altp + 2 * i, am_ws_batch, st);
     }
     if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+    if (tree_alt_) {
+        cudaMemcpyAsync(h_alt, d_alt, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_altp, d_altp, (size_t) n * 2 * sizeof(float), cudaMemcpyDeviceToHost, st);
+    }
     if (draw_stochastic) {
         cudaMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
@@ -256,10 +262,16 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
         } else {
             dspark_argmax_batch(col, (int) V, S, dtok_b, kT + 1, i + 1, am_ws_batch, st);
         }
+        if (tree_alt_)   // the fork window's alternative candidate per slot's row (row = s * n + i)
+            dspark_runner_up_batch(col, (int) V, S, dtok_b, kT + 1, i + 1, n, d_alt + i, d_altp + 2 * i, am_ws_batch, st);
     }
     if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), cudaMemcpyDeviceToHost, st);
+    if (tree_alt_) {
+        cudaMemcpyAsync(h_alt, d_alt, (size_t) total_n * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_altp, d_altp, (size_t) total_n * 2 * sizeof(float), cudaMemcpyDeviceToHost, st);
+    }
     if (draw_stochastic) {
         cudaMemcpyAsync(h_q_ids_b, d_q_ids, (size_t) total_n * kDsparkQMax * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, st);

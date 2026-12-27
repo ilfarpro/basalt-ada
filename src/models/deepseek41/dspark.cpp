@@ -1,6 +1,10 @@
 // src/models/deepseek41/dspark.cpp - the DsparkDrafter members (injection, staging, drafting) and the kept-experts helper.
 #include "models/deepseek41/dspark_internal.hpp"
 
+#include <cmath>
+
+#include "models/deepseek41/tree.hpp"
+
 namespace basalt::models::deepseek41 {
 
 
@@ -42,6 +46,7 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     i->ring_pos.resize((size_t) n_win);
     i->batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
     i->mws_rows = std::min(i->batch_cap * kT, 20);
+    i->tree_alt_ = ds41_tree_ratio() > 0.f;   // the head's runner-up launches are captured with the graphs
     try {
         if (!i->load(main.pack().dspark, ranking, keep, err)) return nullptr;
     } catch (const std::exception& e) {
@@ -281,6 +286,10 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
             std::memcpy(out.q_ids[i], d.h_q_ids + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(int32_t));
             std::memcpy(out.q_p[i], d.h_q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));
         }
+        if (d.tree_alt_) {
+            out.alt[i] = d.h_alt[i];
+            out.alt_r[i] = d.h_alt[i] >= 0 ? expf(d.h_altp[2 * i + 1] - d.h_altp[2 * i]) : 0.f;
+        }
     }
     return true;
 }
@@ -395,6 +404,13 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                         const size_t q_off = ((size_t) s * max_n + i) * kDsparkQMax;
                         std::memcpy(o.q_ids[i], d.h_q_ids_b + q_off, (size_t) kDsparkQMax * sizeof(int32_t));
                         std::memcpy(o.q_p[i], d.h_q_p_b + q_off, (size_t) kDsparkQMax * sizeof(float));
+                    }
+                    if (d.tree_alt_) {
+                        const int32_t a = d.h_alt[(size_t) s * max_n + i];
+                        o.alt[i] = a;
+                        o.alt_r[i] = a >= 0 ? expf(d.h_altp[2 * ((size_t) s * max_n + i) + 1] -
+                                                    d.h_altp[2 * ((size_t) s * max_n + i)])
+                                            : 0.f;
                     }
                 }
             }

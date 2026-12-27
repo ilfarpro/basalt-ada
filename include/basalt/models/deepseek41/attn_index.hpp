@@ -22,6 +22,10 @@ constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); 
 constexpr int kRopeDim = 64;
 constexpr int kWindow = 128;            ///< a query attends positions [max(0, p-127), p]
 constexpr int kWindowSlots = 136;       ///< ring capacity (window + kMaxT, rounded up); position p sits in slot p % kWindowSlots
+/// A layer's staged dpos row's tree words, following the four kMaxT-row regions: the row count of a fork window
+/// (0: a plain chain window) and the alternative node's row, whose ring slot follows the chain's and whose
+/// compressor group rows land in the compressor's virtual rows, out of every window's reach.
+constexpr int kTreeOff = 4 * kMaxT;
 constexpr int kIdxHeads = 32;
 constexpr int kIdxDim = 128;            ///< indexer key/query width; the last kRopeDim dims are rotated
 constexpr int kTopK = 512;              ///< selected compressed rows per query
@@ -67,7 +71,8 @@ void rope_freq_table(const RopeParams& p, float* out);
 /// ring[kWindowSlots][win_row_bytes(fmt)]; kv_out[T][512] (may be null) receives it in fp32 before the rounding.
 /// kv_raw is wkv . x, [T][512]. pos[T] int32.
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
-               const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream);
+               const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream,
+               bool tree_words = false);
 
 /// Per-segment ring buffers for ragged multi-segment kv_window_batch (1..kMaxRows rows).
 struct KvWindowBatch {
@@ -81,6 +86,14 @@ void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* po
                      const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream);
 
 // ---- compressor (kv-source layers) ----------------------------------------------------------------------------
+
+/// Rows of a settled fork window into the chain's rows: row `path[k]` moves to row k (k = 1 .. n_path-1, ascending).
+/// `path` / `src_slots` are device int32 arrays; `row_bytes` is a multiple of 16.
+void compact_window_rows(void* base, int64_t row_bytes, const int32_t* path, int n_path, void* stream);
+void compact_window_ring(uint8_t* ring, int64_t row_bytes, const int32_t* src_slots, int n_path, int64_t pos0,
+                         void* stream);
+void compact_window_state(float* state_kv, float* state_score, const float* ckv, const float* csc, int slot, int row,
+                          void* stream);
 
 /// Bytes of device workspace compress() needs.
 size_t compress_workspace_bytes();
@@ -100,6 +113,15 @@ struct CompressArgs {
     CacheFormat format = CacheFormat::Fp8;
     uint8_t* comp_kv = nullptr;         ///< [cap][comp_row_bytes]: compressed latents, row r = group r, rotated at r * ratio
     uint8_t* comp_ik = nullptr;         ///< [cap][idx_row_bytes]: index keys (normed, last 64 dims rotated); may be null
+    /// A fork window's alternative row closes its group into virtual rows instead: row `n_rows + t` of the scratch,
+    /// where no window can read it (`n_rows` = the cache's group rows; the buffers hold kMaxT rows beyond them).
+    uint8_t* virt_kv = nullptr;         ///< [kMaxT][comp_row_bytes], or null: no fork windows here
+    uint8_t* virt_ik = nullptr;         ///< [kMaxT][idx_row_bytes]
+    int n_rows = 0;                     ///< the cache's group rows (the virtual rows' threshold)
+    /// The staged `pos` rows are a session's dpos rows: `kTreeOff` holds a fork window's row count (0: none),
+    /// `kTreeOff + 1` the alternative's row and `kTreeOff + 2 + t` row t's closing-group member row. Test harnesses
+    /// pass bare position arrays and leave this false.
+    bool tree_words = false;
 };
 
 /// x[T][n_embd] is the attention-normed input, pos[T] the positions (consecutive within a sequence). For each token

@@ -374,6 +374,13 @@ mqa_tc_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part, f
                 const int cap = a.win_cap;
                 r = (int) (((int64_t) a.win_start[t] + j) % cap);
                 if (r < 0) r += cap;
+            } else if (a.tree_words && j == a.win_n[t] && a.pos[kTreeOff] && t == a.pos[kTreeOff + 1]) {
+                // the fork window's alternative row: its own slot, staged just past the chain's last one (the walk
+                // stopped one short of the chain slot it doubles); the chain's rows never get here
+                const int cap = a.win_cap;
+                int64_t s = ((int64_t) a.pos[0] + a.pos[kTreeOff] - 1) % cap;
+                if (s < 0) s += cap;
+                r = (int) s;
             }
         } else if (j < a.n_sel) {
             const int id = a.sel[(size_t) t * a.n_sel + j];
@@ -471,6 +478,13 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_kernel(MqaArgs a, i
                 const int cap = a.win_cap;
                 r = (int) (((int64_t) a.win_start[t] + j) % cap);
                 if (r < 0) r += cap;
+            } else if (a.tree_words && j == a.win_n[t] && a.pos[kTreeOff] && t == a.pos[kTreeOff + 1]) {
+                // the fork window's alternative row: its own slot, staged just past the chain's last one (the walk
+                // stopped one short of the chain slot it doubles); the chain's rows never get here
+                const int cap = a.win_cap;
+                int64_t s = ((int64_t) a.pos[0] + a.pos[kTreeOff] - 1) % cap;
+                if (s < 0) s += cap;
+                r = (int) s;
             }
         } else if (j < a.n_sel) {
             const int id = a.sel[(size_t) t * a.n_sel + j];

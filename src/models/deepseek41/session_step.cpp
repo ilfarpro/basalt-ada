@@ -267,7 +267,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     {
         std::string se;
         for (int c = 0; c < nc_; ++c)
-            if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+            if (run_tree_) {
+                if (!op_[(size_t) c]->stage_tree(pos, *run_tree_, tree_alt_, stream_on(c), se)) return fail(se);
+            } else if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se))
+                return fail(se);
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
@@ -295,7 +298,16 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const EngramInfo& en = m_.pack().engram;
     const int n_cols = en.hash.n_cols();
     const auto engram_ask = [&](bool first) {
-        if (!en.layers.empty() && from < T) engram_issue(tokens + from, T - from, pos + from, from, 1, first);
+        if (en.layers.empty() || from >= T) return;
+        if (run_tree_) {
+            // the chain's rows hash at their own (contiguous) positions; the alternative's n-gram is its own,
+            // drawn at its position over the history the session just inserted (its ancestors' rows)
+            const int chain_n = run_tree_->n_nodes - 1;
+            if (from < chain_n) engram_issue(tokens + from, chain_n - from, pos + from, from, 1, first);
+            engram_issue(tokens + chain_n, 1, pos + run_tree_->depth[chain_n], chain_n, 2, first);
+            return;
+        }
+        engram_issue(tokens + from, T - from, pos + from, from, 1, first);
     };
     engram_ask(true);
 

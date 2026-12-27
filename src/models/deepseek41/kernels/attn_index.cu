@@ -88,10 +88,10 @@ void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out,
 }
 
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
-               const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream) {
+               const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream, bool tree_words) {
     if (n_tokens < 1 || n_tokens > kMaxT) throw std::invalid_argument("kv_window: bad token count");
     kv_window_kernel<<<n_tokens, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, kv_out, ring,
-                                                                  fmt == CacheFormat::Fp8);
+                                                                  tree_words, fmt == CacheFormat::Fp8);
     check_launch("kv_window");
 }
 
@@ -114,10 +114,12 @@ void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, 
 #if BASALT_CUDA_CC >= 90
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                           a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                                                                          a.virt_ik, a.n_rows, (int) a.tree_words,
                                                                           a.format == CacheFormat::Fp8);
 #else
     index_key_kernel<<<dim3(1, n_tokens), 32 * kKeyWarps, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                   a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                                                                  a.virt_ik, a.n_rows, (int) a.tree_words,
                                                                   a.format == CacheFormat::Fp8);
 #endif
     check_launch("index_key");
@@ -137,7 +139,8 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
     if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
     compress_kernel<<<1, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens, a.ratio, a.rms_eps, a.norm_w,
                                           a.rope_freq, a.state_kv, a.state_score,
-                                          a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
+                                          a.comp_kv, pre, row_of, a.virt_kv, a.n_rows, (int) a.tree_words,
+                                          a.format == CacheFormat::Fp8);
     check_launch("compress");
     if (a.w_idx_k && a.comp_ik) {
         index_keys(a, pre, row_of, pos, n_tokens, s);
@@ -156,7 +159,8 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
     if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
     compress_batch_kernel<<<n_tokens, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio, a.rms_eps, a.norm_w,
                                                        a.rope_freq, a.state_kv, a.state_score,
-                                                       a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
+                                                       a.comp_kv, pre, row_of, a.virt_kv, a.n_rows, (int) a.tree_words,
+                                                       a.format == CacheFormat::Fp8);
     check_launch("compress_window");
     if (a.w_idx_k && a.comp_ik) {
         index_keys(a, pre, row_of, pos, n_tokens, s);
@@ -170,6 +174,27 @@ void compress_window_commit(const CompressArgs& a, const int32_t* pos, int n_acc
     compress_state_kernel<<<1, kLatent, 0, as_stream(stream)>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_accepted, a.ratio,
                                                                 a.state_kv, a.state_score);
     check_launch("compress_window_commit");
+}
+
+void compact_window_rows(void* base, int64_t row_bytes, const int32_t* path, int n_path, void* stream) {
+    if (n_path < 2 || row_bytes <= 0 || (row_bytes & 15)) throw std::invalid_argument("compact_window_rows: shape");
+    compact_rows_kernel<<<n_path, 256, 0, as_stream(stream)>>>(static_cast<uint8_t*>(base), row_bytes, path, n_path,
+                                                               (int) row_bytes);
+    check_launch("compact_window_rows");
+}
+
+void compact_window_ring(uint8_t* ring, int64_t row_bytes, const int32_t* src_slots, int n_path, int64_t pos0,
+                         void* stream) {
+    if (n_path < 2 || row_bytes <= 0 || (row_bytes & 15)) throw std::invalid_argument("compact_window_ring: shape");
+    compact_ring_kernel<<<n_path, 256, 0, as_stream(stream)>>>(ring, row_bytes, src_slots, n_path, pos0,
+                                                               (int) row_bytes);
+    check_launch("compact_window_ring");
+}
+
+void compact_window_state(float* state_kv, float* state_score, const float* ckv, const float* csc, int slot, int row,
+                          void* stream) {
+    compact_state_kernel<<<1, kLatent, 0, as_stream(stream)>>>(state_kv, state_score, ckv, csc, slot, row);
+    check_launch("compact_window_state");
 }
 
 

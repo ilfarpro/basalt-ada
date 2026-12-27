@@ -108,6 +108,9 @@ struct MqaArgs {
     const float* sinks = nullptr;                      ///< [64]
     float scale = 0.044194174f;                        ///< 512^-0.5
     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
+    /// True when `pos` is a session's staged dpos row base (attn_index.hpp kTreeOff): a fork window's alternative
+    /// row reads its own ring slot, the one the chain's walk stops before. Test harnesses leave this false.
+    bool tree_words = false;
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
     float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
 };

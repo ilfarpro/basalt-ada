@@ -1,6 +1,10 @@
 // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
 #include "models/deepseek41/session_internal.hpp"
 
+#include <algorithm>
+
+#include "models/deepseek41/tree.hpp"
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
@@ -132,6 +136,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
+        if (fork_window(r)) {
+            const int n = h_tree_.n_nodes;
+            run_tree_ = &h_tree_;
+            const bool ok = step(h_tree_.tokens, n, r.pos, true, h_tree_picks_, r.logits, err);
+            run_tree_ = nullptr;
+            if (!ok) return {model::Status::Error, err};
+            settle_fork(r);
+            return {};
+        }
         if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
         return {};
     }
@@ -313,6 +326,70 @@ void Session::engram_prev(int64_t pos, int32_t* prev) const {
         const int64_t q = pos - np + j;
         prev[j] = q >= 0 ? hist_[(size_t) q] : 0;
     }
+}
+
+// A fork window: the drafter's runner-up for one of this window's drafts, verified beside the chain's token at the
+// same position. The draft must be this window's own; the position and ratio rules are the builder's.
+bool Session::fork_window(const model::DecodeRequest& r) {
+    if (!tree_init_) {
+        tree_init_ = true;
+        tree_ratio_ = ds41_tree_ratio();
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const int ratio = g_.compress_ratio[(size_t) il];
+            if (ratio > 1 && std::find(tree_forbid_.begin(), tree_forbid_.end(), ratio) == tree_forbid_.end())
+                tree_forbid_.push_back(ratio);
+        }
+        if (tree_ratio_ > 0.f && !tree_forbid_.empty())
+            basalt::log::info("deepseek41: fork windows on (runner-up ratio >= {:.2f})", tree_ratio_);
+    }
+    if (tree_ratio_ <= 0.f || r.tree_accepted == nullptr || r.n_tokens < 3) return false;
+    if (last_drawn_.pos != r.pos || last_drawn_.anchor != r.tokens[0]) return false;  // another window's draft
+    return build_fork_tree(r.tokens, r.n_tokens, r.pos, last_drawn_, h_tree_, tree_alt_, tree_ratio_,
+                           tree_forbid_.data(), (int) tree_forbid_.size());
+}
+
+// The walk and the settle: follow the rows' picks along the chain, take the alternative where it wins the pick,
+// then make the window's caches carry the accepted path's rows and order.
+void Session::settle_fork(const model::DecodeRequest& r) {
+    const int alt = tree_alt_;
+    kernels::TreePath path;
+    path.idx[0] = 0;
+    int np = 1, cur = 0;
+    const int chain_last = alt - 1;   // the builder's rows: the anchor, the chain up to it, the alternative last
+    while (true) {
+        const int32_t p = h_tree_picks_[cur];
+        if (cur == h_tree_.parent[alt] && p == h_tree_.tokens[alt]) {
+            path.idx[np++] = alt;
+            cur = alt;
+            break;
+        }
+        if (cur < chain_last && p == h_tree_.tokens[cur + 1]) {
+            path.idx[np++] = cur + 1;
+            ++cur;
+            continue;
+        }
+        break;
+    }
+    for (int k = 1; k < np; ++k) r.row_tokens[k - 1] = h_tree_.tokens[path.idx[k]];
+    r.row_tokens[np - 1] = h_tree_picks_[cur];   // the token past the accepted path
+    *r.tree_accepted = np - 1;
+    const bool alt_taken = path.idx[np - 1] == alt;
+    const int64_t ff = drafter_ ? (int64_t) drafter_->feature_floats() * 4 : 0;
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there(*this, c);
+        if (!op_[(size_t) c]) continue;
+        op_[(size_t) c]->compact_tree(r.pos, path, stream_on(c));
+        if (ff > 0) op_[(size_t) c]->compact_rows(dfeat_on(c), ff, path, stream_on(c));
+        std::string e;
+        if (!op_[(size_t) c]->stage_committed_rows(r.pos, np, stream_on(c), e))
+            basalt::log::warn("deepseek41: fork settle restaging: %s", e.c_str());
+    }
+    if (alt_taken)
+        for (int k = 1; k < np; ++k) hist_[(size_t) (r.pos + k)] = h_tree_.tokens[path.idx[k]];
+    hist_.resize((size_t) (r.pos + np));
+    kv_valid_ = (int64_t) hist_.size();
+    feat_n_ = np;   // of the tree's rows that step() staged, the path's remain
+    tree_alt_ = -1;
 }
 
 }  // namespace basalt::models::deepseek41

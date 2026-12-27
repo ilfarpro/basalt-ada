@@ -326,6 +326,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&am_ws, argmax_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
+         buf(d_alt, (size_t) cap_rows) && buf(d_altp, (size_t) cap_rows * 2) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
@@ -364,7 +365,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         cudaHostAlloc((void**) &h_conf, 8 * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draw_meta, sizeof(DsparkDrawMeta), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &h_q_ids, (size_t) kT * kDsparkQMax * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_alt, (size_t) cap_rows * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_altp, (size_t) cap_rows * 2 * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
         err = "dspark: cannot allocate pinned staging";
         return false;
     }

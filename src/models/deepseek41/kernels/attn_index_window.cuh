@@ -125,7 +125,7 @@ __device__ __forceinline__ void put_idx(float o, int c, uint8_t* rows0, size_t r
 // ---- window ring ----------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ void kv_window_row(const float* __restrict__ raw, const float* __restrict__ norm_w,
-                                              int32_t p, float eps, const float* __restrict__ freq,
+                                              int32_t p, size_t slot, float eps, const float* __restrict__ freq,
                                               float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
     __shared__ float sh[kLatent];
     __shared__ float red[32];
@@ -144,14 +144,24 @@ __device__ __forceinline__ void kv_window_row(const float* __restrict__ raw, con
         o = (c & 1) ? x1 : x0;
     }
     if (kv_out) kv_out[c] = o;
-    put_win(o, c, ring, (size_t) (p % kWindowSlots), packed);
+    put_win(o, c, ring, slot, packed);
 }
 
 __global__ void kv_window_kernel(const float* __restrict__ raw, const float* __restrict__ norm_w,
                                  const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
-                                 float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
+                                 float* __restrict__ kv_out, uint8_t* __restrict__ ring, int tree_words, bool packed) {
     const int t = blockIdx.x;
-    kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq,
+    // a fork window's alternative row lives in the slot after the chain's last one: its depth doubles a chain row's
+    // position, and two rows in one slot would erase each other; the chain's rows keep their positions' slots
+    const int32_t p = pos[t];
+    size_t slot = (size_t)(p % kWindowSlots);
+    if (tree_words && pos[kTreeOff] && t == pos[kTreeOff + 1]) {
+        int64_t s = (int64_t) pos[0] + pos[kTreeOff] - 1;
+        s %= kWindowSlots;
+        if (s < 0) s += kWindowSlots;
+        slot = (size_t) s;
+    }
+    kv_window_row(raw + (size_t) t * kLatent, norm_w, p, slot, eps, freq,
                   kv_out ? kv_out + (size_t) t * kLatent : nullptr, ring, packed);
 }
 
@@ -159,7 +169,8 @@ __global__ void kv_window_batch_kernel(const float* __restrict__ raw, const floa
                                        const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
                                        KvWindowBatch batch, bool packed) {
     const int t = blockIdx.x;
-    kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq, nullptr, batch.ring[batch.row_seg[t]], packed);
+    kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], (size_t)(pos[t] % kWindowSlots), eps, freq, nullptr,
+                  batch.ring[batch.row_seg[t]], packed);
 }
 
 // ---- compressor -----------------------------------------------------------------------------------------------
@@ -171,7 +182,8 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
                                 const float* __restrict__ norm_w, const float* __restrict__ freq,
                                 float* __restrict__ state_kv, float* __restrict__ state_score,
                                 uint8_t* __restrict__ comp_kv, float* __restrict__ comp_pre,
-                                int32_t* __restrict__ row_of, bool packed) {
+                                int32_t* __restrict__ row_of, uint8_t* __restrict__ virt_kv, int n_rows,
+                                int tree_words, bool packed) {
     __shared__ float sh[kLatent];
     __shared__ float red[32];
     const int c = threadIdx.x;
@@ -180,22 +192,38 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
     sc[0] = state_score[c];
     kv[1] = ratio > 1 ? state_kv[kLatent + c] : 0.f;
     sc[1] = ratio > 1 ? state_score[kLatent + c] : 0.f;
+    // a fork window's alternative row closes its group into a virtual row instead of the cache's: the chain's rows,
+    // the state and the group rows every window reads stay exactly the plain window's; the alternative reads its own
+    // group's row, which no other window can reach (virtual rows sit past the cache's reach)
+    const int alt = tree_words && pos[kTreeOff] ? pos[kTreeOff + 1] : -1;
     for (int t = 0; t < n_tokens; ++t) {
         const int p = pos[t];
+        const bool is_alt = t == alt;
         const int slot = p % ratio;
         const float nkv = ckv[(size_t) t * kLatent + c];
         const float nsc = csc ? csc[(size_t) t * kLatent + c] : 0.f;
-        if (slot == 0) { kv[0] = nkv; sc[0] = nsc; } else { kv[1] = nkv; sc[1] = nsc; }
+        if (!is_alt) {
+            if (slot == 0) { kv[0] = nkv; sc[0] = nsc; } else { kv[1] = nkv; sc[1] = nsc; }
+        }
         const bool close = (p + 1) % ratio == 0;
-        if (c == 0) row_of[t] = close ? p / ratio : kNoRow;
+        if (c == 0) row_of[t] = close ? (is_alt ? n_rows + t : p / ratio) : kNoRow;
         if (!close) continue;
-        float m = sc[0];
-        if (ratio > 1) m = fmaxf(m, sc[1]);
+        // the alternative's parity holds its own row and score, exactly as a plain window's row would; the other
+        // parity holds the shared state the chain left, the group's other member
+        float mem_kv[2], mem_sc[2];
+        if (is_alt) {
+            mem_kv[slot] = nkv; mem_sc[slot] = nsc;
+            mem_kv[1 - slot] = kv[1 - slot]; mem_sc[1 - slot] = sc[1 - slot];
+        }
+        const float* kvv = is_alt ? mem_kv : kv;
+        const float* scl = is_alt ? mem_sc : sc;
+        float m = scl[0];
+        if (ratio > 1) m = fmaxf(m, scl[1]);
         float den = 0.f, num = 0.f;
         for (int j = 0; j < ratio; ++j) {
-            const float e = expf(sc[j] - m);
+            const float e = expf(scl[j] - m);
             den += e;
-            num += kv[j] * e;
+            num += kvv[j] * e;
         }
         const float comp = num / den;
         const float ss = block_sum(comp * comp, red);
@@ -210,7 +238,7 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
             rotate_pair(x0, x1, (float) (p + 1 - ratio), freq[pr]);
             o = (c & 1) ? x1 : x0;
         }
-        put_comp(o, c, comp_kv, (size_t) (p / ratio), packed);
+        put_comp(o, c, is_alt ? virt_kv : comp_kv, is_alt ? (size_t) t : (size_t) (p / ratio), packed);
         __syncthreads();
     }
     state_kv[c] = kv[0];
@@ -248,10 +276,14 @@ __global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRo
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
                  const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
-                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik,
+                 uint8_t* __restrict__ virt_ik, int n_rows, int tree_words, bool packed) {
     const int t = blockIdx.y;
     const int row = row_of[t];
     if (row < 0) return;   // the whole cluster: it is one token's
+    const bool virt = tree_words && row >= n_rows;
+    uint8_t* const dst = virt ? virt_ik : comp_ik;
+    const size_t dst_row = virt ? (size_t) (row - n_rows) : (size_t) row;
     cg::cluster_group cl = cg::this_cluster();
     const int rank = (int) cl.block_rank();
     __shared__ float x[kLatent];
@@ -281,7 +313,7 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
             rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[p]);
             o = (c & 1) ? x1 : x0;
         }
-        put_idx(o, c, comp_ik, (size_t) row, packed);
+        put_idx(o, c, dst, dst_row, packed);
     }
 }
 #else  // BASALT_CUDA_CC < 90: single-CTA index key kernel for Ada (sm_89) without cluster sync.
@@ -289,10 +321,14 @@ __global__ void __launch_bounds__(32 * kKeyWarps)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
                  const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
-                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik,
+                 uint8_t* __restrict__ virt_ik, int n_rows, int tree_words, bool packed) {
     const int t = blockIdx.y;
     const int row = row_of[t];
     if (row < 0) return;
+    const bool virt = tree_words && row >= n_rows;
+    uint8_t* const dst = virt ? virt_ik : comp_ik;
+    const size_t dst_row = virt ? (size_t) (row - n_rows) : (size_t) row;
     __shared__ float x[kLatent];
     __shared__ float y[kIdxDim];
     __shared__ float red[32];
@@ -321,7 +357,7 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
             rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[pr]);
             o = (c & 1) ? x1 : x0;
         }
-        put_idx(o, c, comp_ik, (size_t) row, packed);
+        put_idx(o, c, dst, dst_row, packed);
     }
 }
 #endif  // BASALT_CUDA_CC >= 90

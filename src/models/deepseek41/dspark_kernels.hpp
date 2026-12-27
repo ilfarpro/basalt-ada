@@ -101,6 +101,13 @@ size_t dspark_argmax_batch_workspace_bytes(int max_slots);
 void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32_t* dtok_batch, int tok_stride,
                          int dst_offset, void* workspace, void* stream);
 
+/// The runner-up per slot's row: writes `alt_out[s * out_stride]` (best id other than the chosen one, -1: none) and
+/// `pair_out[2 * (s * out_stride) .. +2)` = the chosen id's logit and the runner-up's. Reads the chosen ids from
+/// `dtok_batch[s * tok_stride + dst_offset]`, so it runs after the argmax or the draw of the same row.
+void dspark_runner_up_batch(const float* col_batch, int n_vocab, int n_slots, const int32_t* dtok_batch, int tok_stride,
+                            int dst_offset, int out_stride, int32_t* alt_out, float* pair_out, void* workspace,
+                            void* stream);
+
 constexpr int kDsparkQMax = 64;   ///< maximum proposal support size (matches kernels::kSamplerNarrowMax)
 
 /// Device-staged sampling parameters for one stochastic DSpark draft block, read from device memory so the draw head

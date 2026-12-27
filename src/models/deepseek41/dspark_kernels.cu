@@ -402,6 +402,71 @@ __global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab,
     if (threadIdx.x == 0) dtok_batch[(size_t) s * tok_stride + dst_offset] = bi;
 }
 
+// The runner-up of each slot's row: the best logit among the ids other than the chosen one, and the chosen id's own
+// logit. A fork window's alternative candidate is the runner-up when its ratio to the top is wide enough.
+__global__ void k_runner_up_batch(const float* __restrict__ col_batch, int n_vocab, const int32_t* __restrict__ dtok_batch,
+                                  int tok_stride, int dst_offset, int out_stride, int32_t* __restrict__ alt_out,
+                                  float* __restrict__ pair_out, BatchArgmaxWs* __restrict__ ws_all) {
+    __shared__ float sv[32];
+    __shared__ int32_t si[32];
+    __shared__ bool last;
+    const int s = blockIdx.y;
+    const float* x = col_batch + (size_t) s * n_vocab;
+    const int excl = dtok_batch[(size_t) s * tok_stride + dst_offset];
+    const float top_val = x[excl >= 0 && excl < n_vocab ? excl : 0];
+    BatchArgmaxWs* ws = ws_all + s;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_vocab; i += gridDim.x * blockDim.x) {
+        if (i == excl) continue;
+        const float v = x[i];
+        if (argmax_better(v, i, bv, bi)) bv = v, bi = i;
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+    }
+    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int nw = (int) (blockDim.x >> 5);
+        bv = (int) threadIdx.x < nw ? sv[threadIdx.x] : -INFINITY;
+        bi = (int) threadIdx.x < nw ? si[threadIdx.x] : 0x7fffffff;
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+        }
+        if (threadIdx.x == 0) {
+            ws->val[blockIdx.x] = bv;
+            ws->idx[blockIdx.x] = bi;
+            __threadfence();
+            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
+        }
+    }
+    __syncthreads();
+    if (!last || threadIdx.x >= 32) return;
+    __threadfence();
+    bv = -INFINITY;
+    bi = 0x7fffffff;
+    for (int b = threadIdx.x; b < (int) gridDim.x; b += 32) {
+        const float v = *(volatile float*) &ws->val[b];
+        const int i = *(volatile int32_t*) &ws->idx[b];
+        if (argmax_better(v, i, bv, bi)) bv = v, bi = i;
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+    }
+    if (threadIdx.x == 0) {
+        alt_out[(size_t) s * out_stride] = bi == 0x7fffffff ? -1 : bi;
+        pair_out[2 * ((size_t) s * out_stride)] = top_val;
+        pair_out[2 * ((size_t) s * out_stride) + 1] = bv;
+    }
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -627,6 +692,18 @@ void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32
     k_argmax_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
         col_batch, n_vocab, dtok_batch, tok_stride, dst_offset, static_cast<BatchArgmaxWs*>(workspace));
     check("dspark_argmax_batch");
+}
+
+void dspark_runner_up_batch(const float* col_batch, int n_vocab, int n_slots, const int32_t* dtok_batch, int tok_stride,
+                            int dst_offset, int out_stride, int32_t* alt_out, float* pair_out, void* workspace,
+                            void* stream) {
+    if (n_slots <= 0 || n_vocab <= 0) throw std::invalid_argument("dspark_runner_up_batch: shape");
+    int blocks = (n_vocab + 255) / 256;
+    if (blocks > kBatchArgmaxBlocks) blocks = kBatchArgmaxBlocks;
+    k_runner_up_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
+        col_batch, n_vocab, dtok_batch, tok_stride, dst_offset, out_stride, alt_out, pair_out,
+        static_cast<BatchArgmaxWs*>(workspace));
+    check("dspark_runner_up_batch");
 }
 
 namespace {

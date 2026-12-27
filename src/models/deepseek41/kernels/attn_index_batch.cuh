@@ -158,23 +158,31 @@ __global__ void kv_window_stage_kernel(const float* __restrict__ raw, const floa
 }
 
 // One block per token; a token closing a group reads its group's rows from the call, or from the carried state for
-// the part of the group before the call. Same arithmetic as compress_kernel.
+// the part of the group before the call. Same arithmetic as compress_kernel. A fork window's alternative row (the
+// tree words of its staged window, attn_index.hpp) closes into a virtual row past the cache and reads the member
+// rows the staging recorded for it: the chain's rows read theirs the same way, so the pair the alternative and its
+// chain sibling form around their shared parent each closes to its own row.
 __global__ void compress_batch_kernel(const float* __restrict__ ckv, const float* __restrict__ csc,
                                       const int32_t* __restrict__ pos, int ratio, float eps,
                                       const float* __restrict__ norm_w, const float* __restrict__ freq,
                                       const float* __restrict__ state_kv, const float* __restrict__ state_score,
                                       uint8_t* __restrict__ comp_kv, float* __restrict__ comp_pre,
-                                      int32_t* __restrict__ row_of, bool packed) {
+                                      int32_t* __restrict__ row_of, uint8_t* __restrict__ virt_kv, int n_rows,
+                                      int tree_words, bool packed) {
     __shared__ float sh[kLatent];
     __shared__ float red[32];
     const int t = blockIdx.x, c = threadIdx.x;
     const int p = pos[t];
+    const int tree = tree_words ? pos[kTreeOff] : 0;
+    const bool is_alt = tree && t == pos[kTreeOff + 1];
     const bool close = (p + 1) % ratio == 0;
-    if (c == 0) row_of[t] = close ? p / ratio : kNoRow;
+    if (c == 0) row_of[t] = close ? (is_alt ? n_rows + t : p / ratio) : kNoRow;
     if (!close) return;
     float kv[2] = {0.f, 0.f}, sc[2] = {0.f, 0.f};
     for (int j = 0; j < ratio; ++j) {
-        const int tj = t - (ratio - 1 - j);
+        const int tj = j == ratio - 1 ? t
+                     : ratio == 2 && tree ? pos[kTreeOff + 2 + t]
+                     : t - (ratio - 1 - j);
         if (tj >= 0) {
             kv[j] = ckv[(size_t) tj * kLatent + c];
             sc[j] = csc ? csc[(size_t) tj * kLatent + c] : 0.f;
@@ -219,6 +227,49 @@ __global__ void compress_state_kernel(const float* __restrict__ ckv, const float
         state_kv[slot * kLatent + c] = ckv[(size_t) tj * kLatent + c];
         state_score[slot * kLatent + c] = csc ? csc[(size_t) tj * kLatent + c] : 0.f;
     }
+}
+
+// ---- fork-window settle -----------------------------------------------------------------------------------------
+
+// A verified fork window's accepted path settles into the chain's rows: row `path[k]` becomes row k, for k = 1..n-1
+// in ascending order (a row's source index never trails its target, so one in-place sweep is safe). A block per
+// moved row, 256 threads over the row's bytes.
+__global__ void compact_rows_kernel(uint8_t* __restrict__ base, int64_t stride, const int32_t* __restrict__ path,
+                                    int n_path, int bytes) {
+    const int k = blockIdx.x;
+    if (k < 1 || k >= n_path) return;
+    uint8_t* const dst = base + (int64_t) k * stride;
+    const uint8_t* const src = base + (int64_t) path[k] * stride;
+    if (src == dst) return;
+    const int n4 = bytes >> 4;
+    for (int i = threadIdx.x; i < n4; i += 256)
+        reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(src)[i];
+    if (threadIdx.x < (bytes & 15)) dst[(n4 << 4) + threadIdx.x] = src[(n4 << 4) + threadIdx.x];
+}
+
+// The same through a ring's slots: source slots the staging recorded, target slot (pos0 + k) % kWindowSlots.
+__global__ void compact_ring_kernel(uint8_t* __restrict__ ring, int64_t stride, const int32_t* __restrict__ src_slots,
+                                    int n_path, int64_t pos0, int bytes) {
+    const int k = blockIdx.x;
+    if (k < 1 || k >= n_path) return;
+    int64_t d = (pos0 + k) % kWindowSlots;
+    if (d < 0) d += kWindowSlots;
+    uint8_t* const dst = ring + d * stride;
+    const uint8_t* const src = ring + (int64_t) src_slots[k] * stride;
+    if (src == dst) return;
+    const int n4 = bytes >> 4;
+    for (int i = threadIdx.x; i < n4; i += 256)
+        reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(src)[i];
+    if (threadIdx.x < (bytes & 15)) dst[(n4 << 4) + threadIdx.x] = src[(n4 << 4) + threadIdx.x];
+}
+
+// An accepted alternative took a position the window's chain had already carried into the compressor's state:
+// the state slot of its position becomes the alternative's row, so the group it belongs to closes with its value.
+__global__ void compact_state_kernel(float* __restrict__ state_kv, float* __restrict__ state_score,
+                                     const float* __restrict__ ckv, const float* __restrict__ csc, int slot, int row) {
+    const int c = threadIdx.x;
+    state_kv[slot * kLatent + c] = ckv[(size_t) row * kLatent + c];
+    if (state_score && csc) state_score[slot * kLatent + c] = csc[(size_t) row * kLatent + c];
 }
 
 int device_sms() {

@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -265,6 +266,8 @@ private:
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
+    bool fork_window(const model::DecodeRequest& r);   // build this window's fork tree, if one qualifies
+    void settle_fork(const model::DecodeRequest& r);   // walk the picks and settle the accepted path into the caches
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
@@ -435,7 +438,7 @@ private:
     // per Engram layer: a window's rows as read from the table ([row][column]) and the two reads that fill them
     // (engram_issue); one read's table rows; the slot of the first Engram layer
     std::vector<std::vector<uint8_t>> eraw_;
-    std::vector<std::array<ngram::PleReader::Ticket, 2>> eread_;
+    std::vector<std::array<ngram::PleReader::Ticket, 3>> eread_;   // per layer: the solo row, a window, a fork's alternative
     std::vector<int32_t> eids_;
     std::vector<uint32_t> erows_;
     size_t efirst_ = 0;
@@ -459,6 +462,14 @@ private:
     PromptHost::Image* image_ = nullptr;   ///< this slot's image buffers, filled per request
     float* dfeat_ = nullptr;     // [rows][target layers][n_embd]
     float* h_dfeat_ = nullptr;
+    // Fork windows (BASALT_DS41_TREE): one alternative token per verified window, riding on the chain's prefix.
+    float tree_ratio_ = 0.f;                    // the runner-up's minimum ratio (0: fork windows off)
+    bool tree_init_ = false;                    // the compressor ratios' forbid list has been gathered
+    std::vector<int> tree_forbid_;              // positions closing a compressor group are out of bounds
+    basalt::kernels::DraftTree h_tree_{};       // the staged fork window
+    int tree_alt_ = -1;                         // its alternative's row
+    int32_t h_tree_picks_[8] = {};              // the rows' picks, read back by the walk
+    const basalt::kernels::DraftTree* run_tree_ = nullptr;  // set while a fork window steps (null: a chain)
     int64_t feat_pos0_ = 0;      // the first position of the rows in dfeat_ that await the drafter, and how many
     int feat_n_ = 0;
     bool staged_ = false;        // those rows' latents were made beside their window (DsparkDrafter::stage)

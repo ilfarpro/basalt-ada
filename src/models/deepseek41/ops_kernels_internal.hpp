@@ -229,6 +229,10 @@ public:
         return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
+    bool stage_tree(int64_t pos, const kernels::DraftTree& tree, int alt_row, void* stream, std::string& err) override;
+    void compact_tree(int64_t pos, kernels::TreePath path, void* stream) override;
+    bool stage_committed_rows(int64_t pos, int n, void* stream, std::string& err) override;
+    void compact_rows(void* base, int64_t row_bytes, kernels::TreePath path, void* stream) override;
     void commit_window(int64_t next_pos, void* stream) override;
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
@@ -334,8 +338,17 @@ private:
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
-    static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
+    static constexpr int kPosStride = 4 * kMaxT + 2 + kMaxT;  // per layer: pos, window start, window rows, visible
+                                                       // compressed rows, the tree words (a chain window's are 0:
+                                                       // the fork window's row count, its alternative's row) and
+                                                       // the fork window's closing-group member rows per row
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
+    std::vector<uint8_t*> virt_kv_, virt_ik_;       // [layer] a fork window's virtual group rows, past every reach
+    int32_t* h_compact_ = nullptr;                  // pinned [2][kMaxT]: settle path rows, then ring source slots
+    int32_t* d_compact_ = nullptr;                  // the same, on device
+    int tree_n_ = 0;                                // rows of the staged fork window (0: a chain window)
+    int tree_alt_ = -1;                             // its alternative's row
+    int64_t tree_p_alt_ = 0;                        // the alternative's position
     int staged_T_ = 1;
     int win_n_ = 0;
     int64_t win_pos0_ = 0;

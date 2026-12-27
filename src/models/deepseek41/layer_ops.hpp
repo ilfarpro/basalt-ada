@@ -5,6 +5,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/dense_ops.hpp"   // DraftTree / TreePath of a fork proposal's window
 #include "models/deepseek41/pack.hpp"
 
 #include <cstdint>
@@ -119,6 +120,29 @@ public:
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }
+    /// A tree verify window (deepseek41 fork proposals): rows are the DraftTree's nodes in order, node 0 the anchor.
+    /// Positions follow the nodes' depths; one alternative node (row `alt_row`, when >= 0) reads its rows beside the
+    /// chain's slots and writes the compressor's group rows beyond the cache's reach, where no window can see them.
+    virtual bool stage_tree(int64_t pos, const kernels::DraftTree& tree, int alt_row, void* stream, std::string& err) {
+        (void) pos; (void) tree; (void) alt_row; (void) stream;
+        err = "stage_tree: the layer backend has no tree windows";
+        return false;
+    }
+    /// A verified tree's settle: the accepted path's rows (node `path.idx[k]` moves to row `k`, `k = 1..path.len-1`)
+    /// take the chain slots in the window ring, the drafter's feature staging and the compressor's scratch rows.
+    virtual void compact_tree(int64_t pos, kernels::TreePath path, void* stream) { (void) pos; (void) path; (void) stream; }
+    /// After a tree settles, its first rows are the accepted chain: re-stage them as a plain window so a later
+    /// `commit_window` folds exactly the path into the carried state.
+    virtual bool stage_committed_rows(int64_t pos, int n, void* stream, std::string& err) {
+        (void) pos; (void) n; (void) stream;
+        err = "stage_committed_rows: the layer backend has no tree windows";
+        return false;
+    }
+
+    /// Rows of an arbitrary plane (the drafter's feature taps) settled the same way: row `path.idx[k]` to row k.
+    virtual void compact_rows(void* base, int64_t row_bytes, kernels::TreePath path, void* stream) {
+        (void) base; (void) row_bytes; (void) path; (void) stream;
+    }
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}

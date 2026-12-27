@@ -131,6 +131,12 @@ struct DsparkDrafter::Impl {
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
+    // fork-window alternatives: the runner-up id per drafted row and the (chosen, runner-up) logit pair
+    int32_t* d_alt = nullptr;    // [cap_rows]
+    float* d_altp = nullptr;     // [cap_rows][2]
+    int32_t* h_alt = nullptr;    // pinned [cap_rows]
+    float* h_altp = nullptr;     // pinned [cap_rows][2]
+    bool tree_alt_ = false;      // capture runner-ups (a fork tree is enabled for the model)
     // batched pinned host staging (allocated only when batch_cap > 1)
     float* h_emb_b = nullptr;
     int32_t* h_meta_b = nullptr;

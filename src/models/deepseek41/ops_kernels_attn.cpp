@@ -25,6 +25,12 @@ CompressArgs KernelOps::compress_args(int il) {
     ca.state_score = st_sc_[il];
     ca.comp_kv = comp_kv_[il];
     ca.comp_ik = comp_ik_[il];
+    // fork windows: the words are live, but a settled alternative never closes a group, so nothing lands in the
+    // virtual rows of a run that honors the rule; the capacity keeps the plain rows on the plain path either way
+    ca.virt_kv = nullptr;
+    ca.virt_ik = nullptr;
+    ca.n_rows = ctx_ / (ratio ? ratio : 1) + 1;
+    ca.tree_words = true;
     return ca;
 }
 
@@ -95,7 +101,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
     if (n_segs == 1) {
         kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                  seg[0]->ring_[il], fmt_, br_[0]);
+                  seg[0]->ring_[il], fmt_, br_[0], true);
     } else {
         KvWindowBatch kb;
         for (int i = 0; i < n_segs; ++i) {

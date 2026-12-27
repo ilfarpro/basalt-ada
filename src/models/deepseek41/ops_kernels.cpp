@@ -80,6 +80,9 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     const size_t max_rows = (size_t) ctx_ + 1;
     if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows))) return oom(err);
     if (cudaHostAlloc((void**) &h_pos_, (size_t) nl * kPosStride * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
+    if (cudaHostAlloc((void**) &h_compact_, (size_t) 2 * kMaxT * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
+    d_compact_ = (int32_t*) carve(2 * kMaxT * 4);
+    if (!d_compact_) return oom(err);
     return true;
 }
 
@@ -448,11 +451,122 @@ bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
             h[2 * kMaxT + t] = p32 - start + 1;
             h[3 * kMaxT + t] = ratio ? (p32 + 1) / ratio : 0;
         }
+        // a chain window: the tree words off
+        h[kTreeOff] = 0;
+        h[kTreeOff + 1] = -1;
+        for (int t = 0; t < kMaxT; ++t) h[kTreeOff + 2 + t] = -1;
     }
     cudaMemcpyAsync(dpos_, h_pos_, (size_t) g_.n_layers * kPosStride * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
     staged_pos_ = pos0;
     staged_T_ = T;
     return true;
+}
+
+bool KernelOps::stage_tree(int64_t pos, const kernels::DraftTree& tree, int alt_row, void* stream, std::string& err) {
+    core::OnDevice here(dev_);
+    const int n = tree.n_nodes;
+    if (n < 3 || n > kMaxT || alt_row < 1 || alt_row >= n || tree.depth[alt_row] < 1 || tree.depth[alt_row] > n - 2) {
+        err = "deepseek41: stage_tree: a fork window needs at least three rows and its alternative among them";
+        return false;
+    }
+    if (pos + n > ctx_) {
+        err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
+        return false;
+    }
+    if (!ensure_positions(pos + n, err)) return false;
+    if (!ensure_tier(err)) return false;
+    commit_window(pos, stream);
+    // the chain's rows keep exactly the plain window's words; the alternative walks up to one before its own
+    // position (its raw row lives in a slot of its own, one past the chain's last) and reads the same compressed
+    // rows as its ancestors
+    for (int il = 0; il < g_.n_layers; ++il) {
+        const int ratio = g_.compress_ratio[(size_t) il];
+        int32_t* h = h_pos_ + il * kPosStride;
+        for (int t = 0; t < n; ++t) {
+            const int32_t p32 = (int32_t) (pos + tree.depth[t]);
+            const int32_t start = std::max<int32_t>(0, p32 - (kWindow - 1));
+            h[t] = p32;
+            h[kMaxT + t] = start;
+            h[2 * kMaxT + t] = t == alt_row ? p32 - start : p32 - start + 1;
+            h[3 * kMaxT + t] = ratio ? (p32 + 1) / ratio : 0;
+            h[kTreeOff + 2 + t] = tree.depth[t] > 0 ? tree.depth[t] - 1 : -1;
+        }
+        h[kTreeOff] = n;
+        h[kTreeOff + 1] = alt_row;
+    }
+    cudaMemcpyAsync(dpos_, h_pos_, (size_t) g_.n_layers * kPosStride * 4, cudaMemcpyHostToDevice,
+                    (cudaStream_t) stream);
+    staged_pos_ = pos;
+    staged_T_ = n;
+    win_pos0_ = pos;
+    win_n_ = n;
+    tree_n_ = n;
+    tree_alt_ = alt_row;
+    tree_p_alt_ = pos + tree.depth[alt_row];
+    return true;
+}
+
+bool KernelOps::stage_committed_rows(int64_t pos, int n, void* stream, std::string& err) {
+    core::OnDevice here(dev_);
+    if (n < 1 || n > kMaxT) {
+        err = "deepseek41: stage_committed_rows: 1.." + std::to_string(kMaxT) + " rows";
+        return false;
+    }
+    // the settled window's rows carry contiguous positions now: the commit of the accepted path reads them as a
+    // chain's; the window's own bookkeeping (win_pos0_, win_n_) stays as the fork window left it
+    tree_n_ = 0;
+    tree_alt_ = -1;
+    return stage_positions(pos, n, stream);
+}
+
+void KernelOps::compact_tree(int64_t pos, kernels::TreePath path, void* stream) {
+    const int np = path.len;
+    if (np < 2 || np > kMaxT || tree_n_ == 0) return;
+    core::OnDevice here(dev_);
+    // where each path row lives: its row in the window's planes, and its slot in the ring (the alternative's raw
+    // row sits in its own slot, one past the chain's last)
+    bool alt_taken = false;
+    int alt_k = -1;
+    for (int k = 0; k < np; ++k) {
+        h_compact_[k] = path.idx[k];
+        if (path.idx[k] == tree_alt_) {
+            alt_taken = true;
+            alt_k = k;
+        }
+        const int64_t p = pos + (path.idx[k] == tree_alt_ ? tree_n_ - 1 : path.idx[k]);
+        int32_t s = (int32_t) (p % kWindowSlots);
+        if (s < 0) s += kWindowSlots;
+        h_compact_[kMaxT + k] = s;
+    }
+    cudaMemcpyAsync(d_compact_, h_compact_, 2 * kMaxT * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    for (int il = 0; il < g_.n_layers; ++il) {
+        if (m_.card_of(il) != card_) continue;
+        if (ring_[il])
+            compact_window_ring(ring_[il], win_row_bytes(fmt_), d_compact_ + kMaxT, np, pos, stream);
+        if (!g_.compress_ratio[(size_t) il] || kv_source(il) != il) continue;
+        float* ckv = static_cast<float*>(cws_l_[il]);
+        float* csc = ckv + kMaxT * kLatent;
+        compact_window_rows(ckv, kLatent * 4, d_compact_, np, stream);
+        compact_window_rows(csc, kLatent * 4, d_compact_, np, stream);
+        // an accepted alternative carries its position into the compressor's state in place of the chain's token
+        if (alt_taken) {
+            const int ratio = g_.compress_ratio[(size_t) il];
+            int slot = (int32_t) (tree_p_alt_ % ratio);
+            if (slot < 0) slot += ratio;
+            compact_window_state(st_kv_[il], st_sc_[il], ckv, csc, slot, alt_k, stream);
+        }
+    }
+    tree_n_ = 0;
+    tree_alt_ = -1;
+}
+
+void KernelOps::compact_rows(void* base, int64_t row_bytes, kernels::TreePath path, void* stream) {
+    const int np = path.len;
+    if (np < 2 || np > kMaxT) return;
+    core::OnDevice here(dev_);
+    for (int k = 0; k < np; ++k) h_compact_[k] = path.idx[k];
+    cudaMemcpyAsync(d_compact_, h_compact_, (size_t) np * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    compact_window_rows(base, row_bytes, d_compact_, np, stream);
 }
 
 bool KernelOps::attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,

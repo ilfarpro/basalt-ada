@@ -48,6 +48,10 @@ struct DsparkDraft {
     float conf[kDsparkBlock];                    ///< the confidence head's estimate that token[i] is accepted
     int32_t q_ids[kDsparkBlock][kDsparkQMax];    ///< proposal support token ids per draft (-1 padded)
     float q_p[kDsparkBlock][kDsparkQMax];        ///< normalized proposal probabilities per draft (0.0f padded)
+    /// Fork-window alternatives (the drafter fills these when the model runs with fork windows enabled):
+    /// alt[i] is the row's runner-up token (-1: none) and alt_r[i] its probability ratio to token[i].
+    int32_t alt[kDsparkBlock] = {-1, -1, -1, -1, -1};
+    float alt_r[kDsparkBlock] = {0.f, 0.f, 0.f, 0.f, 0.f};
 };
 
 struct DsparkBatchItem {
