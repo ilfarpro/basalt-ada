@@ -8,6 +8,12 @@
 // sits at the chain's second position.
 //
 // Enabled by BASALT_DS41_TREE = the minimum runner-up probability ratio (0.05 .. 1.0); unset or 0: chain windows.
+//
+// STATUS: closed, not merged. Measured on the four-card Ada rig (ABBA, greedy gate green, --diag-tier-frozen):
+// the alternative is built for 0.26% of windows (the draft head is overconfident - its runner-up rarely reaches
+// even 5% of the top token) and wins 27% of those, worth ~+0.1% of tokens; the runner-up pass costs 0.1-2.5%
+// every window, and the decode here is PCIe/expert-streaming bound (~30 tok/s, ~38 ms windows) so draft gains
+// cannot pay it back. Revisit only when decode turns draft-bound: smaller MoE, fatter cards, short contexts.
 #include <cstdlib>
 
 #include <cstdint>
