@@ -50,8 +50,10 @@ reason, and the others serve. The server exits with status 2 only when no model 
 
 ## Requests and turns
 
-A request's `model` is the alias or the file's name on every API. Any other name is a 404, and so is no name at all while several
-models are configured. With one model configured, a request may leave `model` out or send it as null and that model answers.
+A request's `model` is the alias or the file's name on every API. While several models are configured, any other name
+is a 404, and so is no name at all. With one model configured, a request may leave `model` out or send it as null and
+that model answers, and any non-blank name answers by it too, as llama.cpp's single-model server does;
+`strict-model-name` makes such a name a 404 instead. The reply always names the served model, never the requested one.
 `/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`. A checked model's row also names its context as `context_length`
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's

@@ -31,6 +31,7 @@ class Shared:
         self.trusted_origins: list[str] = []
         self.allowed_hosts: list[str] = []
         self.health_loading_503 = False               # --health-loading 503: /health answers 503 while a model loads
+        self.strict_model_name = False                # --strict-model-name: an unknown name is a 404 even with one model
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
         self.settings_view: dict = {}                 # the --config file and command line, secrets dropped, for /api/salty/config

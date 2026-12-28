@@ -71,6 +71,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `model` | model entry | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
 | `alias` | model entry | string | name in the file | The model name the API reports. |
+| `strict-model-name` | server | switch | off | With one model configured: a request naming a name that serves nothing gets a 404 instead of an answer from the one model. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
 | `web-host` | server | address | `127.0.0.1` | The page's listen address. Needs `web-port`. |

@@ -336,6 +336,8 @@ class ServiceCore:
         self.trusted_origins: list[str] = []
         # DNS-rebinding guard: extra Host names ("*" = any) and all names answered, set by serve()
         self.allowed_hosts: list[str] = []
+        # --strict-model-name: a request naming a model this server does not have is a 404 even with one model
+        self.strict_model_name = False
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.status = {"busy": False, "queued": 0}      # what the model is doing now
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
