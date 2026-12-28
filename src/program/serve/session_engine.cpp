@@ -34,6 +34,17 @@ void SessionRuntime::save_profile_at_exit() {
     std::vector<uint32_t> order(total.size());
     std::iota(order.begin(), order.end(), 0u);
     std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return total[a] > total[b]; });
+    {
+        uint64_t grand = 0, top = 0;
+        int64_t slots = 0;
+        for (const auto& c : sessions_[0]->experts_by_card()) slots += c.slots;
+        for (const uint64_t v : total) grand += v;
+        for (size_t i = 0; i < order.size() && (int64_t) i < slots; ++i) top += total[order[i]];
+        basalt::log::info("basalt serve",
+                          "expert heat: %llu lookups; the %lld hottest pairs (the cards' slots) hold %.1f%% of them - "
+                          "the best a placement of this many slots can do",
+                          (unsigned long long) grand, (long long) slots, grand ? 100.0 * (double) top / (double) grand : 0.0);
+    }
     std::vector<std::pair<int32_t, int32_t>> ranked;
     ranked.reserve(order.size());
     for (const uint32_t i : order) ranked.emplace_back((int32_t) (i / (size_t) ne), (int32_t) (i % (size_t) ne));
