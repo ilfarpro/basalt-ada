@@ -236,6 +236,7 @@ public:
     /// Read on the tier's owning thread, outside the decode loop.
     SlotStats slot_stats() const;
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
+    double next_wait_report_ = 1000.0;                ///< ms_wait at which the next progress line is printed
 
 private:
     int device_ = -1;

@@ -421,6 +421,10 @@ bool PeerExperts::idle(std::string& err) {
         if (!ck(e, "finish", err)) return false;
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms_wait >= next_wait_report_) {
+        basalt::log::info("peer", "GPU %d: %.0f ms waited for the peer stream so far", device_, ms_wait);
+        while (ms_wait >= next_wait_report_) next_wait_report_ += 1000.0;
+    }
     queued_ = false;
     return true;
 }
