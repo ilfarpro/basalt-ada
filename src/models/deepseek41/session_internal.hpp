@@ -464,8 +464,7 @@ private:
     float* h_dfeat_ = nullptr;
     // Fork windows (BASALT_DS41_TREE): one alternative token per verified window, riding on the chain's prefix.
     float tree_ratio_ = 0.f;                    // the runner-up's minimum ratio (0: fork windows off)
-    bool tree_init_ = false;                    // the compressor ratios' forbid list has been gathered
-    std::vector<int> tree_forbid_;              // positions closing a compressor group are out of bounds
+    bool tree_init_ = false;                    // the ratio has been read
     basalt::kernels::DraftTree h_tree_{};       // the staged fork window
     int tree_alt_ = -1;                         // its alternative's row
     int32_t h_tree_picks_[8] = {};              // the rows' picks, read back by the walk

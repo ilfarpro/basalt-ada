@@ -9,7 +9,7 @@ constexpr int kMaxRows = 8;  // kernels::DraftTree holds 32 nodes; a session win
 }  // namespace
 
 bool build_fork_tree(const int32_t* window, int t, int64_t pos, const DsparkDraft& d, kernels::DraftTree& tree,
-                     int& alt_row, float min_ratio, const int* forbid, int n_forbid) {
+                     int& alt_row, float min_ratio) {
     if (window == nullptr || t < 3 || min_ratio <= 0.f) return false;
     // the fork window keeps the engine's row count: the chain loses its deepest draft, the alternative takes that
     // row (the deepest drafts almost never verify anyway)
@@ -20,12 +20,6 @@ bool build_fork_tree(const int32_t* window, int t, int64_t pos, const DsparkDraf
     for (int i = 0; i < lim; ++i) {
         if (d.alt[i] < 0 || d.alt_r[i] < min_ratio) continue;
         if (d.alt[i] == window[i + 1]) continue;  // the chain already carries it
-        // the alternative's position: a group it closes was written with the chain's token and cannot be rewritten
-        const int64_t p1 = pos + i + 2;  // one past the alternative's position
-        bool closes = false;
-        for (int f = 0; f < n_forbid; ++f)
-            if (forbid[f] > 1 && p1 % forbid[f] == 0) closes = true;
-        if (closes) continue;
         fork = i;
         break;
     }
@@ -45,6 +39,7 @@ bool build_fork_tree(const int32_t* window, int t, int64_t pos, const DsparkDraf
     tree.edge_p[a] = d.alt_r[fork];
     tree.n_nodes = a + 1;
     alt_row = a;
+    (void) pos;
     return true;
 }
 

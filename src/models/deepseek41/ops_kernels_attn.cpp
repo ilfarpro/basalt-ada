@@ -25,10 +25,10 @@ CompressArgs KernelOps::compress_args(int il) {
     ca.state_score = st_sc_[il];
     ca.comp_kv = comp_kv_[il];
     ca.comp_ik = comp_ik_[il];
-    // fork windows: the words are live, but a settled alternative never closes a group, so nothing lands in the
-    // virtual rows of a run that honors the rule; the capacity keeps the plain rows on the plain path either way
-    ca.virt_kv = nullptr;
-    ca.virt_ik = nullptr;
+    // fork windows: the tree words are live; an alternative closes its group into the virtual rows (never the
+    // cache's), and the settle copies an accepted one's row over the chain's at the group's own index
+    ca.virt_kv = virt_kv_[(size_t) il];
+    ca.virt_ik = virt_ik_[(size_t) il];
     ca.n_rows = ctx_ / (ratio ? ratio : 1) + 1;
     ca.tree_words = true;
     return ca;
@@ -191,6 +191,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         }
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
+        a.tree_words = true;   // the staged dpos row carries the fork-window words (a chain window's are 0)
         a.rope = rope_[kind];
         a.out = attn_;
         sparse_mqa(a, mws_, stream);

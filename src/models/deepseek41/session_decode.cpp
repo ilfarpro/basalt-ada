@@ -334,18 +334,12 @@ bool Session::fork_window(const model::DecodeRequest& r) {
     if (!tree_init_) {
         tree_init_ = true;
         tree_ratio_ = ds41_tree_ratio();
-        for (int il = 0; il < g_.n_layers; ++il) {
-            const int ratio = g_.compress_ratio[(size_t) il];
-            if (ratio > 1 && std::find(tree_forbid_.begin(), tree_forbid_.end(), ratio) == tree_forbid_.end())
-                tree_forbid_.push_back(ratio);
-        }
-        if (tree_ratio_ > 0.f && !tree_forbid_.empty())
+        if (tree_ratio_ > 0.f)
             basalt::log::info("deepseek41", "fork windows on (runner-up ratio >= %.2f)", tree_ratio_);
     }
     if (tree_ratio_ <= 0.f || r.tree_accepted == nullptr || r.n_tokens < 3) return false;
     if (last_drawn_.pos != r.pos || last_drawn_.anchor != r.tokens[0]) return false;  // another window's draft
-    return build_fork_tree(r.tokens, r.n_tokens, r.pos, last_drawn_, h_tree_, tree_alt_, tree_ratio_,
-                           tree_forbid_.data(), (int) tree_forbid_.size());
+    return build_fork_tree(r.tokens, r.n_tokens, r.pos, last_drawn_, h_tree_, tree_alt_, tree_ratio_);
 }
 
 // The walk and the settle: follow the rows' picks along the chain, take the alternative where it wins the pick,

@@ -212,7 +212,7 @@ __global__ void compress_batch_kernel(const float* __restrict__ ckv, const float
         rotate_pair(x0, x1, (float) (p + 1 - ratio), freq[pr]);
         o = (c & 1) ? x1 : x0;
     }
-    put_comp(o, c, comp_kv, (size_t) (p / ratio), packed);
+    put_comp(o, c, is_alt ? virt_kv : comp_kv, is_alt ? (size_t) t : (size_t) (p / ratio), packed);
 }
 
 // The carried state after the call: the last token of each slot.

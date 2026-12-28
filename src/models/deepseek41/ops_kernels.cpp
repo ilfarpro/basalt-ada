@@ -49,6 +49,8 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     st_kv_.assign((size_t) nl, nullptr);
     st_sc_.assign((size_t) nl, nullptr);
     cws_l_.assign((size_t) nl, nullptr);
+    virt_kv_.assign((size_t) nl, nullptr);
+    virt_ik_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
         if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
         // the ring and the compressor's state live with the conversation (fixed regions of the pool)
@@ -64,6 +66,11 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
             st_kv_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
             st_sc_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
             cws_l_[il] = carve(compress_workspace_bytes());
+            // a fork window's alternative closes its group into these rows: past every window's reach, the chain's
+            // rows stay exactly the plain window's; the settle copies an accepted alternative's row into the cache
+            virt_kv_[il] = carve((uint64_t) kMaxT * comp_row_bytes(fmt_));
+            virt_ik_[il] = carve((uint64_t) kMaxT * idx_row_bytes(fmt_));
+            if (!virt_kv_[il] || !virt_ik_[il]) return oom(err);
         }
     }
     float tab[kRopePairs];
@@ -393,7 +400,9 @@ uint64_t KernelOps::fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed
         if (m.card_of(il) != card) continue;
         b += aligned((uint64_t) kWindowSlots * win_row_bytes(m.cache_format()));
         if (g.compress_ratio[(size_t) il] && kv_source(il) == il)
-            b += 2 * aligned((uint64_t) g.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes());
+            b += 2 * aligned((uint64_t) g.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes()) +
+                 aligned((uint64_t) kMaxT * comp_row_bytes(m.cache_format())) +
+                 aligned((uint64_t) kMaxT * idx_row_bytes(m.cache_format()));
     }
     return b;
 }
@@ -469,6 +478,10 @@ bool KernelOps::stage_tree(int64_t pos, const kernels::DraftTree& tree, int alt_
         err = "deepseek41: stage_tree: a fork window needs at least three rows and its alternative among them";
         return false;
     }
+    // the kernels settle an alternative's group only through the member rows the ratio<=2 fold records; a model
+    // whose compress ratios exceed that has no support for fork windows yet
+    for (int il = 0; il < g_.n_layers; ++il)
+        if (g_.compress_ratio[(size_t) il] > 2) { err = "deepseek41: stage_tree: compress ratios above 2 are not settled"; return false; }
     if (pos + n > ctx_) {
         err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
         return false;
@@ -554,6 +567,18 @@ void KernelOps::compact_tree(int64_t pos, kernels::TreePath path, void* stream) 
             int slot = (int32_t) (tree_p_alt_ % ratio);
             if (slot < 0) slot += ratio;
             compact_window_state(st_kv_[il], st_sc_[il], ckv, csc, slot, alt_k, stream);
+            // if it closed its group, its virtual row becomes the cache's row of that group (the chain's row there
+            // held the chain token; a ratio-1 group is the token's own, a ratio-2 group the parent-and-token pair)
+            if ((tree_p_alt_ + 1) % ratio == 0) {
+                const cudaStream_t s = (cudaStream_t) stream;
+                const int64_t row = tree_p_alt_ / ratio;
+                const int64_t rb = comp_row_bytes(fmt_), ib = idx_row_bytes(fmt_);
+                cudaMemcpyAsync(comp_kv_[il] + row * rb, virt_kv_[il] + (int64_t) tree_alt_ * rb, (size_t) rb,
+                                cudaMemcpyDeviceToDevice, s);
+                if (comp_ik_[il] && virt_ik_[il])
+                    cudaMemcpyAsync(comp_ik_[il] + row * ib, virt_ik_[il] + (int64_t) tree_alt_ * ib, (size_t) ib,
+                                    cudaMemcpyDeviceToDevice, s);
+            }
         }
     }
     tree_n_ = 0;

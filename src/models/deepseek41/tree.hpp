@@ -30,12 +30,11 @@ inline float ds41_tree_ratio() {
 
 /// Build a fork window's tree from a verify window `window[0 .. t)` (row 0 the anchor) and the session's last draft.
 /// Rows 0 .. n_chain are the window's chain, one alternative row rides on the first draft whose runner-up qualifies
-/// (depth = its position, parent = the chain node before it). A window of 8 rows leaves 6 drafts of room: the
-/// longest chains verify without the alternative. Qualifying means: the runner-up differs from the chain's token,
-/// its ratio reaches `min_ratio`, and its position closes no compressor group (a closing position's group rows are
-/// written during the window and cannot be re-derived for the alternative: `(pos + i + 2) % forbid[i]` rules those
-/// out per compressor ratio). Fills `tree` and `alt_row`; returns false when no draft qualifies.
+/// (depth = its position, parent = the chain node before it). Qualifying means: the runner-up differs from the
+/// chain's token and its ratio reaches `min_ratio`. A group the alternative's position closes lands in the virtual
+/// rows during the window; the settle copies it into the cache when the alternative is accepted (see
+/// KernelOps::compact_tree). Fills `tree` and `alt_row`; returns false when no draft qualifies.
 bool build_fork_tree(const int32_t* window, int t, int64_t pos, const DsparkDraft& d, kernels::DraftTree& tree,
-                     int& alt_row, float min_ratio, const int* forbid, int n_forbid);
+                     int& alt_row, float min_ratio);
 
 }  // namespace basalt::models::deepseek41
