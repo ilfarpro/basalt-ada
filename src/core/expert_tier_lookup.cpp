@@ -228,6 +228,12 @@ void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint3
             pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
         }
     map_.take(lookups);
+    {
+        uint64_t ls = 0;
+        for (uint32_t v : lookups) ls += v;
+        basalt::log::info("mapdbg", "expert_pairs: open=%d layers=%d experts=%d lookups=%zu sum=%llu", (int) map_.is_open(),
+                          n_layers_, n_expert_, lookups.size(), (unsigned long long) ls);
+    }
 }
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {
