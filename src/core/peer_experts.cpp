@@ -45,6 +45,9 @@ size_t act_row_bytes(int64_t n_embd) {
 PeerExperts::~PeerExperts() { close(); }
 
 void PeerExperts::close() {
+    if (ms_wait > 0)
+        basalt::log::info("peer", "GPU %d: host spun %.0f ms waiting for the peer stream over the run (peer GPU %d)", device_,
+                          ms_wait, device_ + 1);
     if (wake_thread_.joinable()) wake_thread_.join();
     if (device_ < 0) return;
     {
@@ -410,6 +413,7 @@ bool PeerExperts::idle(std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     {
         On on(device_);
+        window_clock::Timer t(window_clock::Part::gpu_wait);   // the peer wait is GPU time: show it in the gap parts
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
