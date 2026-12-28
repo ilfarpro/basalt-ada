@@ -36,6 +36,7 @@ class Base(unittest.TestCase):
             engine = MockEngine(tok, ["Hello."], max_context=4096)
             engine.model_path = "/packs/" + file
             svcs.append(Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), model_name=alias))
+        self.svcs = svcs
         self.httpd = serve(svcs[0] if len(svcs) == 1 else Router(svcs), port=0)
         self.port = self.httpd.server_address[1]
 
@@ -152,6 +153,33 @@ class SeveralModels(Base):
         for path in PATHS:
             with self.subTest(path=path):
                 self.assert_name_404(path, "")
+
+
+class StrictModelName(Base):
+    """--strict-model-name: an unknown name is the 404 even with one model configured; the served names stay served."""
+
+    def setUp(self):
+        super().setUp()
+        self.svcs[0].strict_model_name = True
+
+    def test_an_unknown_name_is_404_in_the_api_shape(self):
+        for path in PATHS:
+            with self.subTest(path=path):
+                self.assert_name_404(path, "本机-deepseek")
+
+    def test_the_listed_name_and_the_file_name_are_still_served(self):
+        for path, body in PATHS.items():
+            for name in (ALIAS, FILE):
+                with self.subTest(path=path, name=name):
+                    status, _ = self.post(path, {"model": name, **body})
+                    self.assertEqual(status, 200)
+
+    def test_no_name_still_goes_to_the_only_model(self):
+        for path, body in PATHS.items():
+            for extra in ({}, {"model": None}):
+                with self.subTest(path=path, extra=extra):
+                    status, raw = self.post(path, {**extra, **body})
+                    self.assertEqual(status, 200, raw)
 
 
 if __name__ == "__main__":
