@@ -446,6 +446,12 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
+    /// The session's cumulative per-pair expert lookup heat (layer-major over its tiers in layer order):
+    /// the --expert-profile-save source. False without routed experts or when nothing was counted.
+    virtual bool expert_heat(std::vector<uint64_t>& out, int64_t& n_layers, int64_t& n_expert) const {
+        (void) out; (void) n_layers; (void) n_expert;
+        return false;
+    }
     /// A dense model's weights as the server's map (core::weight_map_build): `total` bytes of its layers, kExpertMapCells
     /// cells each with its home (core::ExpertHome) and a count of 0. False for a model with routed experts.
     virtual bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {

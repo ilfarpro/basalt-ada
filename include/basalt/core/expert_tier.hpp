@@ -420,6 +420,10 @@ public:
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+    /// Cumulative per-pair lookup heat since open(), layer-major (layer * n_expert_ + e): the --expert-profile-save source.
+    void lookup_heat(std::vector<uint64_t>& out) const { out.insert(out.end(), heat_.begin(), heat_.end()); }
+    int layers() const { return n_layers_; }
+    int experts() const { return n_expert_; }
 
 private:
     bool plan_ext(std::string& err);
@@ -690,6 +694,7 @@ private:
     float* zero_row_ = nullptr;
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
+    std::vector<uint64_t> heat_;            ///< [layer * n_expert + e] cumulative lookups since open() (expert profile save)
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 

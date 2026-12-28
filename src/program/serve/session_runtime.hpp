@@ -62,6 +62,7 @@ public:
 
     // session_engine.cpp
     int init_before_input() override;
+    void save_profile_at_exit() override;
     std::string identity_words() const;
     int init_after_input() override;
     void print_info() override;

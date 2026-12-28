@@ -72,6 +72,8 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// --expert-profile-save P (--serve): save the cumulative routing heat as a profile at QUIT
+    std::string expert_profile_save;
     /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
     /// takes its own default (models/vram_reserve.hpp).
     int vram_reserve_mib = model::flag_default::vram_reserve_mib;

@@ -235,6 +235,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     case Flag::peer_reserve_mib: o.peer_reserve_mib = (int) v.number; o.peer_reserve_given = true; break;
     case Flag::expert_profile: o.expert_profile = text; break;
+    case Flag::expert_profile_save: o.expert_profile_save = text; break;
     case Flag::resident_budget_gib: {
         const char* raw = args.next(row.name);
         char* end = nullptr;

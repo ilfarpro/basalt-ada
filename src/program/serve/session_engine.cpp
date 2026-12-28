@@ -1,8 +1,49 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
 #include "session_runtime.hpp"
+#include <algorithm>
+#include <numeric>
+#include "basalt/core/expert_cache.hpp"
 
 namespace basalt::program::serve {
+
+// --expert-profile-save: the sessions' cumulative per-pair routing heat, hottest first, in the profile format
+void SessionRuntime::save_profile_at_exit() {
+    if (o.expert_profile_save.empty()) return;
+    std::vector<uint64_t> total;
+    int64_t nl = 0, ne = 0;
+    bool any = false;
+    for (const auto& s : sessions_) {
+        std::vector<uint64_t> h;
+        int64_t l = 0, e = 0;
+        if (!s || !s->expert_heat(h, l, e)) continue;
+        if (!any) {
+            nl = l;
+            ne = e;
+            total.assign(h.size(), 0);
+        }
+        if ((int64_t) h.size() != nl * ne) continue;
+        for (size_t i = 0; i < total.size(); ++i) total[i] += h[i];
+        any = true;
+    }
+    if (!any || ne <= 0) {
+        basalt::log::info("basalt serve", "expert profile not saved: no routing heat (--expert-profile-save %s)",
+                          o.expert_profile_save.c_str());
+        return;
+    }
+    std::vector<uint32_t> order(total.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return total[a] > total[b]; });
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    ranked.reserve(order.size());
+    for (const uint32_t i : order) ranked.emplace_back((int32_t) (i / (size_t) ne), (int32_t) (i % (size_t) ne));
+    std::string err;
+    if (basalt::core::write_expert_profile(o.expert_profile_save, nl, ne, ranked, err))
+        basalt::log::info("basalt serve", "expert profile saved to %s (%d x %d pairs, heat-ranked)", o.expert_profile_save.c_str(),
+                          (int) nl, (int) ne);
+    else
+        basalt::log::warn("basalt serve", "the expert profile was not saved: %s", err.c_str());
+}
 
 int SessionRuntime::init_before_input() {
     if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot

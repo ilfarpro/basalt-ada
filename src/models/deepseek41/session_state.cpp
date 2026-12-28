@@ -90,6 +90,22 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return core::tier_map(tiers(), total, homes, routed);
 }
 
+bool Session::expert_heat(std::vector<uint64_t>& out, int64_t& n_layers, int64_t& n_expert) const {
+    bool any = false;
+    n_layers = 0;
+    n_expert = 0;
+    for (const core::ExpertTier* t : tiers()) {
+        if (!t) continue;
+        if (n_layers == 0) {
+            n_layers = t->layers();
+            n_expert = t->experts();
+        }
+        t->lookup_heat(out);
+        any = true;
+    }
+    return any && (int64_t) out.size() == n_layers * n_expert;
+}
+
 std::string Session::info_words() const {
     const std::string kv = m_.cache_format() == CacheFormat::Fp8 ? "kv=fp8+fp4" : "kv=fp16";
     const std::string words = core::tier_info_words(tiers(), kv);

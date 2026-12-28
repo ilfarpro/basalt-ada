@@ -670,6 +670,7 @@ int Runtime::shutdown() {
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
                           st.evicted, st.dropped);
     }
+    save_profile_at_exit();
     at_exit();
     return 0;
 }
