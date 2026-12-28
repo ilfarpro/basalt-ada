@@ -4,6 +4,9 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    if (tree_try_ > 0)
+        basalt::log::info("deepseek41", "fork windows: %lld built, %lld alternatives accepted", (long long) tree_try_,
+                          (long long) tree_hit_);
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);

@@ -465,6 +465,7 @@ private:
     // Fork windows (BASALT_DS41_TREE): one alternative token per verified window, riding on the chain's prefix.
     float tree_ratio_ = 0.f;                    // the runner-up's minimum ratio (0: fork windows off)
     bool tree_init_ = false;                    // the ratio has been read
+    int64_t tree_try_ = 0, tree_hit_ = 0;       // fork windows built / alternatives the walk accepted
     basalt::kernels::DraftTree h_tree_{};       // the staged fork window
     int tree_alt_ = -1;                         // its alternative's row
     int32_t h_tree_picks_[8] = {};              // the rows' picks, read back by the walk

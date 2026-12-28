@@ -339,7 +339,9 @@ bool Session::fork_window(const model::DecodeRequest& r) {
     }
     if (tree_ratio_ <= 0.f || r.tree_accepted == nullptr || r.n_tokens < 3) return false;
     if (last_drawn_.pos != r.pos || last_drawn_.anchor != r.tokens[0]) return false;  // another window's draft
-    return build_fork_tree(r.tokens, r.n_tokens, r.pos, last_drawn_, h_tree_, tree_alt_, tree_ratio_);
+    const bool ok = build_fork_tree(r.tokens, r.n_tokens, r.pos, last_drawn_, h_tree_, tree_alt_, tree_ratio_);
+    if (ok) ++tree_try_;
+    return ok;
 }
 
 // The walk and the settle: follow the rows' picks along the chain, take the alternative where it wins the pick,
@@ -368,6 +370,7 @@ void Session::settle_fork(const model::DecodeRequest& r) {
     r.row_tokens[np - 1] = h_tree_picks_[cur];   // the token past the accepted path
     *r.tree_accepted = np - 1;
     const bool alt_taken = path.idx[np - 1] == alt;
+    if (alt_taken) ++tree_hit_;
     const int64_t ff = drafter_ ? (int64_t) drafter_->feature_floats() * 4 : 0;
     for (int c = 0; c < nc_; ++c) {
         ToCard there(*this, c);
