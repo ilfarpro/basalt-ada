@@ -3,10 +3,31 @@
 
 namespace basalt::models::deepseek41 {
 
+namespace {
+
+/// Host time of the routed window, split into the spans that make it (nanoseconds; printed as ms per layer).
+struct HostProf {
+    int64_t total = 0, arm = 0, ids = 0, plan = 0, lookup = 0, fetch = 0, raise = 0, cpustart = 0, dispatch = 0, tail = 0;
+    uint64_t layers = 0;
+};
+thread_local HostProf g_hp;
+
+struct ProfSpan {
+    int64_t& slot;
+    std::chrono::steady_clock::time_point t0;
+    explicit ProfSpan(int64_t& s) : slot(s), t0(std::chrono::steady_clock::now()) {}
+    ProfSpan(const ProfSpan&) = delete;
+    ProfSpan& operator=(const ProfSpan&) = delete;
+    ~ProfSpan() { slot += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(); }
+};
+
+}  // namespace
+
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
 bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                           std::string& err) {
+    ProfSpan prof_total(g_hp.total);
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
@@ -27,21 +48,29 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
-    if (peer && !peer->prepare_for_copy_pump(err)) return false;
-    tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
-    if (peer) {
-        if (layer_is_exl3(el)) (void) peer_d_out(peer);
-        kernels::NativeExpertLayout limited = L;
-        limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
-        armed.peer = peer;
+    {
+        ProfSpan prof(g_hp.arm);
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
+        if (peer) {
+            if (layer_is_exl3(el)) (void) peer_d_out(peer);
+            kernels::NativeExpertLayout limited = L;
+            limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+            if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
+            armed.peer = peer;
+        }
     }
-    await_ids(st, T * K);
+    {
+        ProfSpan prof(g_hp.ids);
+        await_ids(st, T * K);
+    }
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
     int uidx[kLookupK];   // [t * K + k] -> index in uniq
     int start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
+    {
+    ProfSpan prof_plan(g_hp.plan);
     for (int t = 0; t < T; ++t)
         for (int k = 0; k < K; ++k) {
             const int32_t e = h_ids_[t * K + k];
@@ -62,12 +91,21 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             row[j] = r;
         }
     }
+    }
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = tier_->fetch_rows(tl, lk, start);
+    {
+        ProfSpan prof(g_hp.lookup);
+        if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+    }
+    int n_fetched = 0;
+    {
+        ProfSpan prof(g_hp.fetch);
+        n_fetched = tier_->fetch_rows(tl, lk, start);
+    }
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
     if (peer) {
+        ProfSpan prof(g_hp.raise);
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
         if (!peer->raise(tl, h_ids_, kind, err)) return false;
@@ -84,6 +122,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
+        ProfSpan prof(g_hp.cpustart);
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
         join.tier = tier_.get();
     }
@@ -219,6 +258,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
         return true;
     };
+    {
+    ProfSpan prof_disp(g_hp.dispatch);
     if (per_expert) {
         if (!dispatch_v8(false, ex_plan_)) {
             if (n_fetched) tier_->release_fetch(st);
@@ -262,6 +303,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
+    }
+    {
+    ProfSpan prof_tail(g_hp.tail);
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     float* peer_out = (peer && peer->dma_out()) ? peer_d_out(peer) : nullptr;
@@ -299,6 +343,17 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
+    }
+    ++g_hp.layers;
+    if (g_hp.layers % 4000 == 0) {
+        const double k = 40.0 / 1e6 / (double) g_hp.layers;   // ns/layer -> ms per window (40 layers)
+        basalt::log::info("hostprof",
+                          "hostprof: %llu layers: window(40L) total %.1f | arm %.1f ids %.1f plan %.1f lookup %.1f fetch %.1f "
+                          "raise %.1f cpustart %.1f dispatch %.1f tail %.1f ms",
+                          (unsigned long long) g_hp.layers, k * g_hp.total, k * g_hp.arm, k * g_hp.ids, k * g_hp.plan,
+                          k * g_hp.lookup, k * g_hp.fetch, k * g_hp.raise, k * g_hp.cpustart, k * g_hp.dispatch,
+                          k * g_hp.tail);
+    }
     return true;
 }
 
