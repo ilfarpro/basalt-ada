@@ -21,6 +21,14 @@ const char* type_name(int type) {
     return type == 14 ? "q6_k" : type == 13 ? "q5_k" : type == 8 ? "q8_0" : type == 46 ? "mxfp8" : "bf16";
 }
 
+double e4m3_val(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    const double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+    return (b & 0x80) ? -v : v;
+}
+
+double ue8m0_val(uint8_t u) { return u == 255 ? 0.0 : std::ldexp(1.0, (int) u - 127); }
+
 void put_half(uint8_t* p, float v) {
     const __half h = __float2half(v);
     std::memcpy(p, &h, 2);
@@ -50,14 +58,14 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
     for (auto& b : w) b = (uint8_t) g();
     for (size_t i = 0; i < (size_t) kRows * kBlocks; ++i) {
         uint8_t* b = &w[i * bsz];
-        if (type == 14) put_half(b + 208, 0.003f + 0.001f * (float) (g() % 7));
+        if (type == 46) {
+            for (int s = 0; s < 4; ++s) b[s] = (uint8_t) (116 + g() % 8);
+            for (int k = 0; k < 128; ++k)
+                if ((b[4 + k] & 0x7F) == 0x7F) b[4 + k] = 0x38;
+        } else if (type == 14) put_half(b + 208, 0.003f + 0.001f * (float) (g() % 7));
         else if (type == 13) { put_half(b, 0.004f); put_half(b + 2, 0.002f); }
         else if (type == 8) put_half(b, 0.0002f + 0.0001f * (float) (g() % 7));
-        else if (type == 46) {
-            for (int s = 0; s < 4; ++s) b[s] = (uint8_t) (118 + (g() % 11));
-            for (int j = 4; j < 132; ++j)
-                if ((b[j] & 0x7Fu) == 0x7Fu) b[j] &= 0xFEu;
-        } else {
+        else {
             for (int j = 0; j < 32; ++j) put_bf16(b + 2 * j, (float) ((int) (g() % 2001) - 1000) * 1e-4f);
         }
     }
@@ -105,10 +113,11 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
                 double acc = 0;
                 for (int kb = 0; kb < kBlocks; ++kb) {
                     const uint8_t* b = &w[((size_t) (gi * kAttnOutRank + r) * kBlocks + kb) * bsz];
-                    if (type == 14) basalt::dequantize_q6_K(b, wrow.data());
+                    if (type == 46) {
+                        for (int e = 0; e < 128; ++e) wrow[e] = (float) (e4m3_val(b[4 + e]) * ue8m0_val(b[e / 32]));
+                    } else if (type == 14) basalt::dequantize_q6_K(b, wrow.data());
                     else if (type == 13) basalt::dequantize_q5_K(b, wrow.data());
                     else if (type == 8) basalt::dequantize_q8_0(b, wrow.data());
-                    else if (type == 46) basalt::dequantize_mxfp8(b, wrow.data());
                     else basalt::dequantize_bf16(b, wrow.data(), elems);
                     for (int e = 0; e < elems; ++e) acc += (double) wrow[e] * attn[(size_t) (t * kAttnGroups + gi) * kAttnGroupIn + kb * elems + e];
                 }
@@ -151,7 +160,8 @@ int main() {
     dstest::check(cudaStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
     for (int type : {14, 13, 8, 46, 30})
-        for (int T : {1, 2, 3, 4, 8}) run(type, T, true, v);
+        for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
+    run(46, 16, true, v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

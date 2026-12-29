@@ -27,14 +27,18 @@ public:
         float* host_ret = nullptr;        // optional shared portable pinned return buffer (non-P2P)
         int64_t host_ret_rows = 0;        // row capacity of host_ret
         void* host_ret_free_ev = nullptr; // optional cudaEvent_t on main_device guarding host_ret reuse
+        bool enable_reduce = true;        // allocate [max_tokens][n_embd] peer accumulator when VRAM permits
+        bool allow_fp16_x = false;        // allow FP16-only d_x_ fallback when FP32 d_x_ does not fit on peer
     };
 
     struct Expert {
-        const uint8_t* blob = nullptr;    // peer device ptr if on_peer, else pinned host ptr
+        const uint8_t* blob = nullptr;    // peer device ptr if on_peer, main device ptr if on_main, else pinned host ptr
         bool on_peer = false;
+        bool on_main = false;             // true when blob resides on main_device (copied via P2P)
         kernels::NativeExpertLayout L{};
         uint64_t ebytes = 0;
         const int32_t* tok = nullptr;     // [n] token indices in [0, n_tokens)
+        const int32_t* pair = nullptr;    // [n] flat indices into w_main (required when w_main != nullptr)
         int n = 0;                        // row count (> 0)
         int64_t out_off = 0;              // row offset into dst_main (relative to dst_main)
         int pre_slot = -1;                // >= 0 when blob resides in d_pre_blobs_[pre_slot] from prefetch()
@@ -76,6 +80,13 @@ public:
     void close();
     bool is_open() const;
 
+    /// Maximum tokens per layer accepted by this instance (0 when closed).
+    int max_tokens() const;
+    /// True when peer-side weighted-sum reduction buffer [max_tokens][n_embd] is allocated.
+    bool has_reduce() const;
+    /// True when open() fell back to half-size FP16 activations (`d_x_`) on tight peer VRAM.
+    bool fp16_x_only() const;
+
     bool can_reduce() const;
     bool can_p2p() const;
     int peer_device() const;
@@ -109,6 +120,11 @@ public:
     bool run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
              float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main,
              const RunOptions& opts);
+
+    /// Upstream v0.9.0 split-mode form: weights indexed by Expert::pair into w_main, peer-side weighted sum.
+    bool run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
+             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main,
+             const float* w_main, int w_len, void* x_ready_ev = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & copies, without touching main_stream.
     /// Returns false with `err` if any CUDA/cuBLAS call failed on the worker.

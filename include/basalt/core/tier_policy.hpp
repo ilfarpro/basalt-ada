@@ -236,13 +236,15 @@ inline int uniform_peer_slots(const std::vector<uint64_t>& room, const std::vect
 /// are more cards than layers. Feasibility only falls as homes rise, so a binary search finds the best count; each count
 /// is checked exactly over every contiguous split (reach[c][i]: the first c cards can hold the first i layers). Filling
 /// each card as far as it goes is NOT enough when the cards' rooms differ: a big early block can starve a small card.
-inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room, uint64_t reserve,
-                                 int n_expert, int& homes) {
+/// Reserves are in bytes. Missing entries use zero and extra entries are ignored.
+inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room,
+                                 const std::vector<uint64_t>& reserves, int n_expert, int& homes) {
     const int L = (int) layer_bytes.size(), n = (int) room.size();
     auto fits_h = [&](uint64_t h) {
         std::vector<uint8_t> reach((size_t) (n + 1) * (size_t) (L + 1), 0);
         reach[0] = 1;
         for (int c = 0; c < n; ++c) {
+            const uint64_t reserve = (size_t) c < reserves.size() ? reserves[(size_t) c] : 0;
             const uint64_t cap = room[(size_t) c] > reserve ? room[(size_t) c] - reserve : 0;
             for (int i = 0; i < L; ++i) {
                 if (!reach[(size_t) c * (size_t) (L + 1) + (size_t) i]) continue;
@@ -276,6 +278,7 @@ inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const
     double total_w = 0.0, total_cap = 0.0;
     std::vector<uint64_t> caps((size_t) n, 0);
     for (int c = 0; c < n; ++c) {
+        const uint64_t reserve = (size_t) c < reserves.size() ? reserves[(size_t) c] : 0;
         caps[(size_t) c] = room[(size_t) c] > reserve ? room[(size_t) c] - reserve : 0;
         total_cap += (double) caps[(size_t) c];
     }
@@ -314,6 +317,10 @@ inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const
         best.lo[(size_t) c - 1] = i;
     }
     return best;
+}
+inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room, uint64_t reserve,
+                                 int n_expert, int& homes) {
+    return split_by_bytes(layer_bytes, room, std::vector<uint64_t>(room.size(), reserve), n_expert, homes);
 }
 
 /// Fills each peer card's layer block independently up to `room[c] - reserve[c] - read_past` using uniform `layer_bytes`.
@@ -735,6 +742,14 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
     if (free_bytes <= keep || one_each == 0 || most <= 0) return 0;
     const uint64_t n = (free_bytes - keep) / one_each;
     return n < (uint64_t) most ? (int64_t) n : most;
+}
+
+/// Homes per layer that fit in `free_bytes` with `keep` left free and `per_off` more for each of the `most` experts a layer
+/// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
+/// takes no more than the staging it spares fits none, as with no room.
+inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, uint64_t per_off, int64_t most) {
+    if (most <= 0 || (per_off > 0 && per_off >= one_each)) return 0;
+    return slots_beside(free_bytes, keep + (uint64_t) most * per_off, one_each - per_off, most);
 }
 
 /// Extra slots per layer beside `per_layer` open ones: what `free_bytes` holds above the tier's own room (`room`) and the

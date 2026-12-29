@@ -155,6 +155,11 @@ int resident_plan(Context& context) {
         in.n_embd = g.n_embd;
         in.n_ff = g.n_ff;
         in.reserve = (uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20;
+        if (!o.peer_reserves_mib.empty() && o.gpus.cards.size() > 1) {
+            in.reserves.reserve(o.gpus.cards.size() - 1);
+            for (size_t p = 0; p + 1 < o.gpus.cards.size(); ++p)
+                in.reserves.push_back((uint64_t) std::max(o.peer_reserve_for(p), peer_floor_mib()) << 20);
+        }
         in.keep = [pin_map, first_keep, dm_b, card_pf](size_t card) -> uint64_t {
             const uint64_t pf = card < card_pf.size() ? card_pf[card] : 0;
             return ((card == 1 ? first_keep : 0) + pf + dm_b + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB

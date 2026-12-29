@@ -57,9 +57,7 @@ std::vector<float> get(const float* d, size_t n) {
 }
 struct Err {
     double abs = 0, ref = 0;
-    // NaN is poison, not a no-op: std::max keeps the first operand when the second compares false, which silently
-    // dropped every NaN difference (an all-NaN run printed "0.000e+00" and passed).  The ternaries let a NaN in:
-    // once recorded, every later comparison against it is false and the NaN stays - and rel() < anything fails.
+    // NaN is poison, not a no-op: ternaries let a NaN stay once recorded.
     void add(float a, float b) {
         const double d = std::fabs(a - b), r = std::fabs(b);
         abs = d <= abs ? abs : d;
@@ -263,31 +261,40 @@ int main(int argc, char** argv) {
         cudaStreamSynchronize(st);
         const std::vector<float> y0 = get(Y0, (size_t) s.T * ldy), y1 = get(Y1, (size_t) s.T * ldy),
                                  y2 = get(Y2, (size_t) s.T * ldy);
-        Err eb, ex;
+        Err eb, ex, exact_whole, exact_sliced, es;
+        int64_t worst_t = 0, worst_n = 0;
         for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) eb.add(y1[t * ldy + n], y0[t * ldy + n]);
+            for (int64_t n = 0; n < s.N; ++n) {
+                eb.add(y1[t * ldy + n], y0[t * ldy + n]);
+                if (!(std::fabs(y2[t * ldy + n] - y1[t * ldy + n]) <= es.abs)) {
+                    worst_t = t;
+                    worst_n = n;
+                }
+                es.add(y2[t * ldy + n], y1[t * ldy + n]);
+            }
         std::uniform_int_distribution<int64_t> pt(0, s.T - 1), pn(0, s.N - 1);
-        for (int k = 0; k < 256; ++k) {   // the copy's exact values in double
-            const int64_t t = pt(rng), n = pn(rng);
-            double ref = 0;
+        for (int k = 0; k <= 256; ++k) {   // sample and check the largest row-slice difference explicitly
+            const int64_t t = k == 256 ? worst_t : pt(rng), n = k == 256 ? worst_n : pn(rng);
+            double ref = 0, rounded = 0;
             for (int64_t i = 0; i < s.K; ++i) {
                 const double x = (double) f32(X[t * s.K + i]);
-                ref += x * (double) hq[n * s.K + i] * (double) f16f(hs[n * v.srow + i / 32]);
+                const float w = (float) hq[n * s.K + i] * f16f(hs[n * v.srow + i / 32]);
+                ref += x * (double) w;
+                rounded += x * (double) f32(bf16(w));
             }
             ex.add(y1[t * ldy + n], (float) ref);
+            exact_whole.add(y1[t * ldy + n], (float) rounded);
+            exact_sliced.add(y2[t * ldy + n], (float) rounded);
         }
-        Err es;   // row slices: cuBLAS may pick another kernel for the narrower product (another summation order)
-        for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) es.add(y2[t * ldy + n], y1[t * ldy + n]);
-        // The summation-order gap of two legitimate fp32 products at K = hc*n_embd is arch-dependent: sm_120
-        // measures under 1e-5, an RTX 4080 SUPER measured 1.6e-05/1.7e-05 for the skinny sliced shape (the values
-        // themselves are right: the double reference agrees within 2e-3).  A real slice bug misses by orders of
-        // magnitude, not by two.
+        // Slicing may select another cuBLAS reduction. Compare both reductions to the bf16-rounded weights in
+        // double, separately from the approximation introduced by rounding the 8-bit copy to bf16.
         const bool sliced = es.rel() < 5e-5;
         std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
                     "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
         expect(ex.rel() < 5e-3, "the product against the copy in double");
         expect(eb.rel() < 5e-2, "the product against bf16");
+        std::printf("  vs rounded copy in double: whole rel %.1e, sliced rel %.1e\n", exact_whole.rel(), exact_sliced.rel());
+        expect(exact_whole.rel() < 2e-5 && exact_sliced.rel() < 2e-5, "the products against the rounded copy in double");
         expect(sliced, "row slices");
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }

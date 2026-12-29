@@ -16,6 +16,7 @@
 // reached it).
 #include "basalt/prefill/peer_share.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -205,8 +206,12 @@ struct PeerShare::Impl {
             p.dst = gu + d.n_ff;
         }
         ctx->run(p, ps);
-        L.act(gu, h, l, ps);
-        mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
+        if (L.act_quant) {
+            L.act_quant(gu, hq, l, ps);
+        } else {
+            L.act(gu, h, l, ps);
+            mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
+        }
         if (wait_out) cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
         mmq::Product q = p;
         q.w = zc ? nullptr : (l.stage + L.down_off + L.d_stride * (size_t) l.q0);
@@ -349,6 +354,10 @@ uint64_t PeerShare::peer_bytes(const Dims& d) {
     uint64_t sum = 0;
     layout(d, [&](size_t b) { sum += (b + 255) / 256 * 256; }, [](size_t) {});
     return sum;
+}
+
+uint64_t PeerShare::main_bytes(const Dims& d) {
+    return core::cuda_malloc_bytes(mmq::q8_bytes(kQuantRows, d.n_embd));
 }
 
 uint64_t PeerShare::host_bytes(const Dims& d) {

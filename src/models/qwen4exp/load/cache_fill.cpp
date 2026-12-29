@@ -58,11 +58,11 @@ int cache_fill(Context& context) {
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
-    auto card_room = [&](int dev, int cur) -> uint64_t {
+    auto card_room = [&](int dev, size_t peer_idx, int cur) -> uint64_t {
         size_t pfree = 0, ptotal = 0;
         if (cudaSetDevice(dev) != cudaSuccess || basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) return 0;
         const uint64_t pf_b = peer_prompt_bytes(dev);
-        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, peer_floor_mib()) << 20) +
+        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_for(peer_idx), peer_floor_mib()) << 20) +
                                  pf_b + (pf_b > 0 ? serve::kPeerPromptRuntimeBytes : 0) +
                                  basalt::core::Verifier::dm_peer_bytes(g) +
                                  basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
@@ -77,8 +77,8 @@ int cache_fill(Context& context) {
             (void) cudaGetLastError();
             return 0;
         }
-        for (int dev : o.peer_devices)   // (each card once: gpu names a card once)
-            if (dev < count) room += card_room(dev, cur);
+        for (size_t p = 0; p < o.peer_devices.size(); ++p)   // (each card once: gpu names a card once)
+            if (o.peer_devices[p] < count) room += card_room(o.peer_devices[p], p, cur);
         (void) cudaSetDevice(cur);
         (void) cudaGetLastError();
         return room;
@@ -272,7 +272,8 @@ int cache_fill(Context& context) {
             };
             add(st.ss);
             if (bk < context.bslot_ss->size())
-                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+                for (const auto& u : (*context.bslot_ss)[bk])
+                    if (u.get() != &st.ss) add(*u);   // (slot 0 is the stage's own session)
             // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
             // is rounded up to a granule
             st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(

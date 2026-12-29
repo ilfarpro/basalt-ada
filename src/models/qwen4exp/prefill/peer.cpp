@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -88,14 +89,13 @@ void add_range_bf16(uint16_t* dst, const uint16_t* const* srcs, int n_src, size_
 }
 
 // The peer card's prompt buffers for chunks of up to `Tp` tokens: safe to call before sync_dims(g) because
-// Prefill::peer_bytes runs during cache sizing.
-PeerShare::Dims share_dims(int64_t Tp, const MmqPlan& mp) {
+// Prefill::peer_memory runs during cache sizing.
+PeerShare::Dims share_dims(const core::ModelGeometry& g, int64_t Tp, const MmqPlan& mp) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    const auto& sh = basalt::models::qwen4exp::active_shape();
-    const int64_t plan_n = sh.embd;
-    const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
-    const int64_t k_used = g_dims.K > 0 ? g_dims.K : 10;
-    const int64_t n_exp = g_dims.NE > 0 ? g_dims.NE : 512;
+    const int64_t plan_n = g.n_embd;
+    const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : g.n_ff;
+    const int64_t k_used = g.n_expert_used > 0 ? g.n_expert_used : 10;
+    const int64_t n_exp = g.n_expert > 0 ? g.n_expert : 512;
     PeerShare::Dims d;
     d.n_embd = plan_n;
     d.n_ff = plan_ff;
@@ -250,13 +250,17 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
     }
 }
 
-uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev) {
-    if (!mmq_plan().any) return 0;
+Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev) {
+    if (!mmq_plan().any || chunk <= 0) return {};
     const int64_t Tp = peer_tokens(chunk, peer_dev);
-    if (Tp <= 0) return 0;
-    const auto& sh = basalt::models::qwen4exp::active_shape();
-    const uint64_t reduce_bytes = (uint64_t) Tp * (uint64_t) sh.embd * 4ull + (32ull << 20);
-    return PeerShare::peer_bytes(share_dims(Tp, mmq_plan())) + reduce_bytes;
+    if (Tp <= 0) return {};
+    const auto dims = share_dims(g, Tp, mmq_plan());
+    const uint64_t host = PeerShare::host_bytes(dims) + (uint64_t) Tp * (uint64_t) g.n_embd * 2ull;
+    const uint64_t mappings = core::pin_mapping_bytes(host);
+    const uint64_t reduce_bytes = (uint64_t) Tp * (uint64_t) g.n_embd * 4ull + (32ull << 20);
+    return {PeerShare::main_bytes(dims) + mappings,
+            PeerShare::peer_bytes(dims) + reduce_bytes + mappings,
+            host};
 }
 
 void Prefill::prepare_peer_mmq(int peer_dev) {
@@ -320,7 +324,7 @@ bool Prefill::set_peers(const std::vector<PeerSpec>& peers, double main_link_gbp
     mp->routed_T_max = std::min<int64_t>(tmax, stream_all_min() - 1);
     mp->cap_rows = tmax * K;
 
-    const PeerShare::Dims dims = share_dims(tmax, mmq_plan());
+    const PeerShare::Dims dims = share_dims(*m.g, tmax, mmq_plan());
     for (const PeerSpec& ps : valid) {
         MultiPeerPrefill::PeerCard card;
         card.peer = ps.peer;

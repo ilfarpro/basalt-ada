@@ -2,6 +2,7 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/card_model_kernels.hpp"
 #include "basalt/core/device.hpp"
@@ -21,13 +22,23 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+static bool peer_head_compiled(int dev) {
+    int ccx = 0, ccy = 0;
+    if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return basalt::core::cuda_cc_peer_compiled(ccx, ccy);
+}
+
 static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1) {
     // the peer's rows are head kernels on its card: a peer card of another capability runs only the peer
     // tier's kernels, so the head stays whole on the main card
     if (!basalt::core::card_runs_model_kernels(dev1)) return 0;
     if (type == 13 ? !basalt::kernels::q5k_head_supported(N, T) : type == 14) return 0;
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
-    if (bw0 <= 0.0 || bw1 <= 0.0 || rb == 0) return 0;
+    if (bw0 <= 0.0 || bw1 <= 0.0 || rb == 0 || !peer_head_compiled(dev1)) return 0;
     return basalt::models::qwen4exp::head_split_rows((double) rb, bw0, bw1, basalt::core::device_h2d_gbps(dev1) * 1e9, T, V);
 }
 
@@ -37,7 +48,7 @@ static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1)
 static int hs_plan_two(int V, int dev0, int dev1) {
     if (!basalt::core::card_runs_model_kernels(dev1)) return 0;   // the peer's screen runs on its card
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
-    if (bw0 <= 0.0 || bw1 <= 0.0 || bw1 >= bw0) return 0;
+    if (bw0 <= 0.0 || bw1 <= 0.0 || bw1 >= bw0 || !peer_head_compiled(dev1)) return 0;
     constexpr double screen_row = 2080.0, hand_off = 20e-6;   // the bytes a row's screen reads; the trips and the list
     const double c0 = screen_row / bw0, c1 = screen_row / bw1;
     const double r1 = ((double) V * c0 - hand_off) / (c0 + c1);   // r1 c1 + hand_off = (V - r1) c0
