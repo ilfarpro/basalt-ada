@@ -210,7 +210,7 @@ void Session::images_done() {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
-            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
         }
     }
@@ -364,7 +364,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
-        if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow();
     }
     return {status, err};
@@ -435,7 +435,7 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
         tc->release_peer_reduce();
-        if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!tc->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tc->grow();
     }
 }

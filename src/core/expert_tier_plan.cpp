@@ -37,7 +37,7 @@ bool ExpertTier::recalled() const {
 void ExpertTier::restore(bool ranked_too) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     cudaDeviceSynchronize();   // a slot arena opened or mapped again is zeroed off the copy stream: the copies go after it
-    const int64_t nb = base_slots(), promoted = promoted_;
+    const int64_t nb = base_slots(), promoted = promoted_, dropped = dropped_;
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
         int64_t empty = 0;
@@ -54,12 +54,12 @@ void ExpertTier::restore(bool ranked_too) {
         const auto place = [&](int e) {
             if (!pinned(l, e) || held(e)) return true;
             ++tick_;
-            if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
+            if (claim(l, e, blob_of(l, e), copy_stream_, /*homes_too=*/false, /*whole=*/true) < 0) {
                 if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
                     basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
                 land_all();
                 ++tick_;
-                if (claim(l, e, blob_of(l, e), copy_stream_) < 0) return false;
+                if (claim(l, e, blob_of(l, e), copy_stream_, /*homes_too=*/false, /*whole=*/true) < 0) return false;
             }
             --empty;
             return true;
@@ -99,6 +99,7 @@ void ExpertTier::restore(bool ranked_too) {
         basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
     land_all();
     promoted_ = promoted;
+    dropped_ = dropped;
 }
 
 void ExpertTier::shrink() {
@@ -467,15 +468,25 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
+    const auto fit_reclaim = [&](uint64_t avail_b, int64_t want_n) {
+        return tiered_copies
+            ? reclaim_tiered_slots(avail_b, reclaim_room, free_floor_, want_n)
+            : core::policy::reclaim_slots(avail_b, reclaim_room, free_floor_, one_each_, want_n);
+    };
     if (lent_per_layer_ == 0 && per_layer_ > 0 && per_layer_ < planned_per_layer_) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (core::device_memory(-1, free_b, total_b, why)) {
-            const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
-            const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
-            const int64_t could = tiered_copies
-                ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
-                : core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
+            const uint64_t mapped_b = (uint64_t) cache_.mapped_bytes();
+            int64_t could = fit_reclaim(free_b + mapped_b, planned_per_layer_);
+            if (could <= per_layer_ && fetch_scratch_ != nullptr) {
+                const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
+                if (fit_reclaim(free_b + mapped_b + scratch_b, planned_per_layer_) > per_layer_) {
+                    close_fetch_scratch();
+                    if (core::device_memory(-1, free_b, total_b, why))
+                        could = fit_reclaim(free_b + mapped_b, planned_per_layer_);
+                }
+            }
             if (could > per_layer_) lend_all();
         }
     }
@@ -490,9 +501,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const int64_t n = tiered_copies
-        ? fit_tiered_slots(free_b, reclaim_room, free_floor_, want)
-        : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
+    const int64_t n = fit_reclaim(free_b, want);
     if (n < 1) {
         err = s_.name + ": the VRAM expert tier cannot take back any of its " + std::to_string(want) + " slots per layer (" +
               std::to_string(free_b >> 20) + " MiB free)";
@@ -549,7 +558,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     }
     if (lent_per_layer_ > 0) {
         const int64_t n = (homes_.main == 0 && any_per_expert())
-            ? fit_tiered_slots(free_b, reserve_, free_floor_, lent_per_layer_)
+            ? reclaim_tiered_slots(free_b, reserve_, free_floor_, lent_per_layer_)
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;

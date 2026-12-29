@@ -321,6 +321,27 @@ int main() {
         CHECK(reclaim_slots(3000, room, 2200, one, 8) == 8);
         CHECK(reclaim_slots(3000, room, 1500, one, 30) == 5);
         CHECK(reclaim_slots(3000, room, 2500, one, 30) == 0);
+        // Non-linear fit curve (reclaim_slots_with): whole-fit above floor alone takes all lent slots back,
+        // otherwise it falls back to room + floor.
+        {
+            constexpr uint64_t MiB = 1ull << 20;
+            auto fit_curve = [](uint64_t fb, uint64_t rr, uint64_t fl, int64_t cap) -> int64_t {
+                constexpr uint64_t need[8] = {0, 500 * MiB, 1000 * MiB, 1500 * MiB, 2000 * MiB, 2450 * MiB, 2930 * MiB, 3400 * MiB};
+                constexpr uint64_t vmm_headroom = 4 * MiB;
+                if (cap <= 0 || fb <= rr + fl + vmm_headroom) return 0;
+                const uint64_t avail = fb - (rr + fl + vmm_headroom);
+                int64_t best = 0;
+                for (int64_t n = 1; n <= cap && n < 8; ++n)
+                    if (need[n] <= avail) best = n;
+                return best;
+            };
+            // 3526 MiB free, 64 MiB floor, 128 MiB room, 7 slots need 3400 MiB (+ 4 MiB headroom = 3468 MiB).
+            // Fits above floor alone, even though it does not fit above room + floor (3596 MiB).
+            CHECK(reclaim_slots_with(3526 * MiB, 128 * MiB, 64 * MiB, 7, fit_curve) == 7);
+            // At 3450 MiB free, 7 slots do not fit above floor alone -> falls back to room + floor -> 6 slots.
+            CHECK(reclaim_slots_with(3450 * MiB, 128 * MiB, 64 * MiB, 7, fit_curve) == 6);
+            CHECK(reclaim_slots_with(3526 * MiB, 128 * MiB, 64 * MiB, 0, fit_curve) == 0);
+        }
         // the plan's size is fixed: what grow plans at the start is what a prompt's shrink and grow open again, and an
         // exact count the card cannot hold (base + ext below it) is refused while one it holds, or auto, is not
         const int64_t ext = grow_slots(3000, room, 0, one, 4, 384, 10);   // capped at 10 per layer: 6 beside 4
