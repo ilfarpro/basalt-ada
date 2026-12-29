@@ -582,6 +582,8 @@ int main() {
                 core::ExpertTier tier2(s2);
                 core::LoadPlan plan2;
                 core::ExpertTier::Reserve res2;
+                res2.beside_homes = 128ull << 20;
+                res2.modules = 128ull << 20;
                 bool ok2 = tier2.open(res2, h_rows, plan2, err);
                 if (ok2) {
                     core::Loader loader2;
@@ -674,6 +676,26 @@ int main() {
                     tier2.settle();
                     CHECK(tier2.slots() == slots_before);
                     check_all_vram_bytes();
+                    // Verify whole-fit above free_floor_ alone: with reclaim_room = 128 MiB, raising the floor so free_b
+                    // leaves only 32 MiB above actual_vram still takes back all slots without subtracting reclaim_room.
+                    {
+                        tier2.lend_all();
+                        CHECK(tier2.slots() == 0);
+                        size_t fb = 0, tb = 0;
+                        core::gpu_mem_info(&fb, &tb);
+                        if (fb > actual_vram + (64ull << 20)) {
+                            const int64_t floor_mib = (int64_t) ((fb - actual_vram - (32ull << 20)) >> 20);
+                            tier2.set_free_floor(floor_mib);
+                            CHECK(tier2.reclaim(err, /*restore_lent=*/true));
+                            tier2.settle();
+                            CHECK(tier2.slots() == slots_before);
+                            check_all_vram_bytes();
+                            tier2.set_free_floor(-1);
+                        } else {
+                            CHECK(tier2.reclaim(err, /*restore_lent=*/true));
+                            tier2.settle();
+                        }
+                    }
                     std::printf("expert_tier_test: v8 2-class VRAM cache ok (vram=%llu < uniform=%llu)\n",
                                 (unsigned long long) actual_vram, (unsigned long long) uniform_vram);
                 }

@@ -47,7 +47,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         if (low) {
             t[c]->lend_all();
         } else {
-            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+            if (!t[c]->reclaim(e, /*restore=*/true)) return {model::Status::Error, e};
             t[c]->grow();
         }
         expert_slots += t[c]->gpu_slots();
@@ -196,7 +196,7 @@ void Session::kv_room_take() {
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t || t->closed_wanted(0) == 0) continue;
         cudaDeviceSynchronize();
-        if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow();
     }
 }

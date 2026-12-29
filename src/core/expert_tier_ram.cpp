@@ -532,6 +532,13 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     return lo;
 }
 
+int64_t ExpertTier::reclaim_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t want) const {
+    return core::policy::reclaim_slots_with(free_b, room_reserve, floor_b, want,
+                                            [this](uint64_t fb, uint64_t rr, uint64_t fl, int64_t cap) {
+                                                return fit_tiered_slots(fb, rr, fl, cap);
+                                            });
+}
+
 // The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the permanently pinned homes_.main:
 // ext_ is the dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
 void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const {

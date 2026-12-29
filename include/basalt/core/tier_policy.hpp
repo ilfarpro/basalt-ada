@@ -764,6 +764,15 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
+/// Generic form of reclaim_slots for a non-linear per-slot byte curve `fit(free_bytes, room, floor, cap)`:
+/// takes all `lent` slots back when they fit above `floor` alone, else what fits above `room + floor`.
+template <class FitFn>
+inline int64_t reclaim_slots_with(uint64_t free_bytes, uint64_t room, uint64_t floor, int64_t lent, FitFn&& fit) {
+    if (lent <= 0) return 0;
+    if (fit(free_bytes, 0, floor, lent) == lent) return lent;
+    return fit(free_bytes, room, floor, lent);
+}
+
 /// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
 /// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
 inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
