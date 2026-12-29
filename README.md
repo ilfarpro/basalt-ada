@@ -14,6 +14,7 @@ only on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the in
 | Model | Quant | Ada Lovelace | Ada with Ada peer | Ada with Blackwell peer |
 |-------|-------|--------------|-------------------|-------------------------|
 | DeepSeek V4.1 Flash 1214 | [STQ-2.250bpw](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/blob/main/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt) | ✅ | untested | ✅ |
+| DeepSeek V4.1 Flash 1214 | [STQ-2.750bpw](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/blob/main/DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt) | ✅ | untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q4**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q4_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q5**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q5_K_XL.basalt) | ✅ | implemented, untested | ✅ |
 | Qwen3.8 Flash Next | [UD-**Q6**_K_XL](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/Qwen3.8-FN-UD-Q6_K_XL.basalt) | ✅ | implemented, untested | ✅ |
