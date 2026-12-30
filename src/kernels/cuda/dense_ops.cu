@@ -98,17 +98,12 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
     check("swiglu_clamped");
 }
 
-void swiglu_clamped_quantize_q8_1(const float* g, const float* u, float limit, void* y_q8_1,
-                                  int64_t n_elems, void* stream) {
-    if (n_elems <= 0) return;
-    if ((n_elems & 31) != 0) {
-        basalt::log::error("basalt", "swiglu_clamped_quantize_q8_1: n_elems %lld not a multiple of 32",
-                           (long long) n_elems);
-        std::exit(1);
-    }
-    launch_pdl(swiglu_clamped_quantize_q8_1_kernel, blocks_for(n_elems), dim3(256), 0, (cudaStream_t) stream, g, u,
-               limit, static_cast<Q81Fm*>(y_q8_1), n_elems);
-    check("swiglu_clamped_quantize_q8_1");
+void swiglu_clamped_q8_1(const float* g, const float* u, float limit, void* x_q8_1, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (n % 32 != 0) { basalt::log::error("basalt", "swiglu_clamped_q8_1: n %lld", (long long) n); std::exit(1); }
+    launch_pdl(swiglu_clamped_q8_1_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, g, u, limit,
+               static_cast<Q81Fm*>(x_q8_1), n);
+    check("swiglu_clamped_q8_1");
 }
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {

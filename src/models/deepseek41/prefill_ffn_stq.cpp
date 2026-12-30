@@ -65,9 +65,52 @@ void PrefillFfnImpl::prefetch_stq_layer(int next_tl) {
     stq_pre_layer_ = next_tl;
 }
 
+bool PrefillFfnImpl::acquire_bank(size_t bank, std::string& err) {
+    auto& fence = file_free_[bank];
+    const auto rc = fence ? cudaEventSynchronize(fence) : cudaEventCreateWithFlags(&fence, cudaEventDisableTiming);
+    if (rc == cudaSuccess) return true;
+    err = std::string("deepseek41: STQ prompt staging: ") + cudaGetErrorString(rc);
+    return false;
+}
+
+const uint8_t* PrefillFfnImpl::file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads) {
+    const auto& range = m_.pack().experts_range;
+    const auto& el = m_.pack().experts[(size_t) il];
+    const auto span = prefillp::file_span(range.offset, range.bytes, range.offset + el.blob_offset(expert),
+                                        el.blob_size(expert), platform::DirectFile::alignment());
+    auto* dst = m_.prompt_host().ring + index * file_stride_;
+    reads.push_back({span.offset, span.bytes, dst});
+    return dst + span.skip;
+}
+
+bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
+    if (!file_stride_ || rows < prefillp::kShortPrompt) return true;
+    constexpr size_t batch = prefillp::kFileBatch;
+    const int tl = il - tier_lo_;
+    std::vector<core::FileReads::Blob> reads;
+    primed_.assign(g_.n_expert, nullptr);
+    for (int r = 0; r < g_.n_expert && reads.size() < batch * (prefillp::kFileBanks - 2); ++r) {
+        const int e = tier_->ranked(tl, r);
+        const auto src = tier_->locate(tl, e);
+        if (src.dev || src.pinned || src.peer) continue;
+        if (reads.size() % batch == 0 && !acquire_bank(reads.size() / batch, err)) return false;
+        primed_[e] = file_request(il, e, reads.size(), reads);
+    }
+    if (reads.empty()) return true;
+    if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    stq_reads_.start(reads);
+    return true;
+}
+
+// STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
+// ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out,
-                                cudaStream_t st, std::string& err) {
+                               cudaStream_t st, std::string& err) {
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
+    struct DrainReads {
+        core::FileReads& io;
+        ~DrainReads() { if (io.busy()) { std::string ignored; io.wait(ignored); } }
+    } drain{stq_reads_};
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
     const bool x_pre_staged = (x_staged_layer_ == il && x_staged_tokens_ == T);
@@ -136,6 +179,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         uint64_t ebytes = 0;
         int pre_slot = -1;
         const uint8_t* peer_blob = nullptr;
+        const uint8_t* file_blob = nullptr;
+        bool early = false;
         bool peer_on_main = false;
         bool from_ram = true;
         kernels::NativeExpertLayout L{};
@@ -398,6 +443,61 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         cudaMemcpyAsync(w_exp_, w_h, (size_t) tok_n * sizeof(float), cudaMemcpyHostToDevice, st);
     }
 
+
+    // Row positions were assigned above. Interleave resident products with file reads
+    // without changing the map or the reduction order. Only routed experts are used.
+    constexpr size_t batch = prefillp::kFileBatch, banks = prefillp::kFileBanks;
+    std::vector<ActiveExp*> disk;
+    size_t early = 0, reserved = 0;
+    if (file_stride_) {
+        auto split = std::stable_partition(other.begin(), other.end(), [](const ActiveExp& a) { return a.src.dev || a.src.pinned; });
+        if (stq_reads_.busy()) {
+            // Retry on demand if a speculative read failed: it may not be needed.
+            std::string ignored;
+            if (stq_reads_.wait(ignored)) {
+                for (auto it = split; it != other.end(); ++it) {
+                    it->file_blob = primed_[it->e];
+                    it->early = it->file_blob != nullptr;
+                    early += it->early;
+                }
+                if (early) {
+                    reserved = banks - 2;
+                    std::stable_partition(split, other.end(), [](const ActiveExp& a) { return a.early; });
+                }
+            }
+        }
+        const size_t local = split - other.begin(), files = other.size() - local;
+        if (local && files > batch) {
+            std::vector<ActiveExp> ordered;
+            ordered.reserve(other.size());
+            size_t r = 0;
+            for (size_t f = 0; f < files; ++f) {
+                const size_t to = local * std::min(f + batch, files) / files;
+                while (r < to) ordered.push_back(other[r++]);
+                ordered.push_back(other[local + f]);
+            }
+            other.swap(ordered);
+        }
+        for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
+        if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
+            return false;
+    }
+    size_t issued = 0, ready = 0, consumed = 0;
+    std::vector<core::FileReads::Blob> reads;
+    auto issue = [&]() {
+        const size_t count = std::min(batch, disk.size() - issued);
+        if (!count) return true;
+        const size_t bank = (reserved + issued / batch) % banks;
+        if (!acquire_bank(bank, err)) return false;
+        reads.clear();
+        for (size_t j = 0; j < count; ++j) {
+            auto& a = *disk[issued++];
+            a.file_blob = file_request(il, a.e, bank * batch + j, reads);
+        }
+        stq_reads_.start(reads);
+        return true;
+    };
+    if (!issue()) return false;
     if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
         err = "deepseek41: cublasSetStream failed in STQ prefill";
         return false;
@@ -726,7 +826,6 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM),
     // accumulating each expert's output directly into out via scatter_weighted_add (unique tokens per expert).
-    int file_since_ev = 0;
     for (size_t i = 0; i < other.size(); ++i) {
         const ActiveExp& ae = other[i];
         const int e = ae.e;
@@ -756,15 +855,22 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
                 }
-            } else if (pf_on_ && tl >= 0 && (size_t) tl < pf_idx_.size() && pf_idx_[(size_t) tl][(size_t) e] >= 0) {
-                const int64_t seq = pf_base_[(size_t) tl] + pf_idx_[(size_t) tl][(size_t) e];
-                if (!wait_ready(seq, err)) return false;
-                const uint8_t* rptr = ring_ + (size_t) (seq % ring_pieces_) * slot_;
-                cudaMemcpyAsync(B.blobs, rptr, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-                if (++file_since_ev >= 8) {
-                    if (!record_pf_copy(seq + 1, err)) return false;
-                    release_done(false);
-                    file_since_ev = 0;
+            } else if (ae.file_blob) {
+                if (!ae.early && consumed == ready) {
+                    if (!stq_reads_.wait(err)) return false;
+                    ready = issued;
+                    if (!issue()) return false;
+                }
+                cudaError_t rc = cudaMemcpyAsync(B.blobs, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                if (ae.early) {
+                    if (--early == 0) for (size_t b = 0; b < reserved && rc == cudaSuccess; ++b)
+                        if (file_free_[b]) rc = cudaEventRecord(file_free_[b], copy_);
+                } else if (++consumed == ready && rc == cudaSuccess) {
+                    rc = cudaEventRecord(file_free_[(reserved + (consumed - 1) / batch) % banks], copy_);
+                }
+                if (rc != cudaSuccess) {
+                    err = std::string("deepseek41: STQ prompt copy: ") + cudaGetErrorString(rc);
+                    return false;
                 }
             } else {
                 cudaEventSynchronize(B.copied);

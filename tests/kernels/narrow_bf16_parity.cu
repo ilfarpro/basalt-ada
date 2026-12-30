@@ -5,8 +5,10 @@
 // route; on an sm_89 one the codes' bits from their fields and f32 against the f16 route.  Each kernel prints a digest
 // of its bits: a binary with both cubins (cmake -DPEER_ADA=ON) run on the two cards must print the same digests, which
 // is the two instruction sets' parity.  Exit 77 without a GPU.
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -65,6 +67,16 @@ unsigned long long digest(const unsigned* p, size_t n) {
     unsigned long long d = 1469598103934665603ull;
     for (size_t i = 0; i < n; ++i) d = (d ^ p[i]) * 1099511628211ull;
     return d;
+}
+
+
+__global__ void kv4_decode(unsigned* got) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 v = bk::kv4_decode8(e2m1_word(i), i >> 8);
+    got[4 * i + 0] = v.x;
+    got[4 * i + 1] = v.y;
+    got[4 * i + 2] = v.z;
+    got[4 * i + 3] = v.w;
 }
 
 float e4m3f(unsigned b) {
@@ -136,6 +148,27 @@ int main() {
     }
     std::printf("e2m1x8 scaled: digest got 0x%016llx alt 0x%016llx\n", digest(g.data(), 4 * kN),
                 digest(a.data(), 4 * kN));
+
+
+    kv4_decode<<<kN / 256, 256>>>(got);
+    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::printf("FAIL: kv4_decode kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    for (unsigned i = 0; i < kN; ++i) {
+        const float sc = e4m3f(i >> 8);
+        const unsigned w = e2m1_word(i);
+        for (int k = 0; k < 4; ++k)
+            for (int half = 0; half < 2; ++half) {
+                const unsigned gh = (g[4 * i + k] >> (16 * half)) & 0xffffu;
+                const float want = e2m1f(w >> (8 * k + 4 * half)) * sc;
+                const bool ok = want != want ? ((gh & 0x7c00u) == 0x7c00u && (gh & 0x03ffu) != 0)
+                                             : gh == __half_as_ushort(__float2half_rn(want));
+                if (!ok && fails++ < 8)
+                    std::printf("FAIL kv4_decode8 input 0x%x k %d half %d: got 0x%04x, host 0x%04x\n", i, k, half, gh,
+                                (unsigned) __half_as_ushort(__float2half_rn(want)));
+            }
+    }
 
     std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
                 blackwell ? (BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route"

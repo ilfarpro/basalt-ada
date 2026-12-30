@@ -70,27 +70,10 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     const uint8_t* hsrc = via != nullptr ? via : b;   // whose bytes this DMA reads, for level 14's witness
     const size_t ebytes = (size_t) lay.blob_size(l, e);
-    if (via != nullptr) {
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, ebytes, m.copy);
-        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device, ebytes, m.copy);
-        ++owner.stats_.experts_dma;
-    } else if (pinned) {
-        // DMA straight from the page-locked arena: the copy stream only waits for the slot
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], b, ebytes, cudaMemcpyHostToDevice, m.copy);
-        ++owner.stats_.experts_dma;
-    } else {
-        // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
-        const uint8_t* hb = m.stager->wait(job_of[j]);
-        hsrc = hb;
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], hb, ebytes, cudaMemcpyHostToDevice, m.copy);
-        m.stager->issued_one(job_of[j], m.copy);
-    }
-    if (p0 == 0) dbg_stage_src(hsrc, (size_t) lay.blob_bytes(l), l, e, sl);
-    cudaEventRecord(m.copied[sl], m.copy);
-    m.stage_live[sl] = true;
+    const int job = via || pinned ? -1 : job_of[j];
+    if (p0 == 0 && job < 0) dbg_stage_src(hsrc, (size_t) lay.blob_bytes(l), l, e, sl);
+    if (!experts.chunk.stage(sl, {(int32_t) l, e, b, job, via}, ebytes, false, err)) return false;
+    if (job < 0) ++owner.stats_.experts_dma;
     if (p0 == 0) dbg_slot_copy_hash(m.stage_dev[sl], (size_t) lay.blob_bytes(l), l, e, sl, m.copy);
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
@@ -118,7 +101,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
-                cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                if (!experts.chunk.wait_copy(stage_of[j])) return false;
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
@@ -129,23 +112,23 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         const size_t kend = seq_start[(size_t) l + 1];
         auto release_to = [&](int32_t e_stop) {
             while (k < kend && seq[k].e < e_stop) {
-                if (gg_nslots > 0) flush();   // the open group's slots get their event first
+                if (gg_nslots > 0 && !flush()) return false;
+                // The issuer still reads used_of for skipped entries until it publishes their copy.
+                if (!wait_issued(k)) return false;
                 const int sl = (int) (k % (size_t) m.ring);
-                cudaEventRecord(m.used[sl], m.cs);
+                if (!experts.chunk.record_used(sl, m.cs)) return false;
                 m.used_of[sl] = sl;
                 consumed = ++k;
                 give_back(consumed);
             }
+            return true;
         };
         for (size_t j = 0; j < order.size(); ++j) {
             const int32_t e = order[j];
-            release_to(e);
+            if (!release_to(e)) return false;
             if (k < kend && seq[k].e == e) {
                 const int sl = (int) (k % (size_t) m.ring);
-                wait_issued(k);
-                if (!group_gather) {
-                    cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
-                }
+                if (!wait_issued(k) || (!group_gather && !experts.chunk.wait_copy(sl))) return false;
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;
                 if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
@@ -159,7 +142,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 if (group_gather && gg_nslots == 0) give_back(consumed);
             }
         }
-        release_to(m.g->n_expert);
+        if (!release_to(m.g->n_expert)) return false;
     }
     return true;
 }

@@ -166,19 +166,24 @@ bool Engine::ensure_wide_sampler(std::string& e) {
     return true;
 }
 
-basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
-    if (kv_floor <= 0) return {-1, 0};
+int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
     int64_t spare = read_kv_vram_room(sd.idx, (elastic_floor_mib() << 20) + pool_headroom());
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t floor = floor_slots >= 0 ? floor_slots : cache_floor_slots_side(sd);
         spare += gran * basalt::program::kv_cache_spare_granules(
-                            sd.cache->mapped_bytes(), gran, std::min<int64_t>(cache_floor_slots_side(sd), sd.cache->full_slots()),
+                            sd.cache->mapped_bytes(), gran, std::min<int64_t>(floor, sd.cache->full_slots()),
                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
     }
-    spare = std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
+    return std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
+}
+
+basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
+    if (kv_floor <= 0) return {-1, 0};
+    const int64_t spare = kv_spare_bytes(sd);
     // the side's sessions: its solo state, and in a pool every slot's state on that side
     basalt::core::SessionState* solo = sd.idx == 0 ? &ss : &stages[(size_t) (sd.idx - 1)]->ss;
     std::vector<basalt::core::SessionState*> sess = {solo};

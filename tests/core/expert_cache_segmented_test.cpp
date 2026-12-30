@@ -25,6 +25,18 @@ size_t free_vram() {
     return f;
 }
 
+// Drivers that charge allocations against a system commit limit may retire released virtual memory asynchronously.
+size_t wait_for_freed(size_t before, size_t want, size_t tol) {
+    size_t best = 0;
+    for (int i = 0; i <= 160; ++i) {
+        const size_t cur = free_vram();
+        const size_t freed = cur > before ? cur - before : 0;
+        if (freed > best) best = freed;
+        if (freed + tol >= want) return freed;
+        if (i < 160) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return best;
+}
 // slot i holds the byte (i * 7 + 1) everywhere
 bool fill(basalt::core::ExpertCache& c, int64_t from, int64_t to, int64_t blob) {
     std::vector<uint8_t> b((size_t) blob);
@@ -80,20 +92,10 @@ int main() {
         if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
-        const size_t freed = [before] {   // the shrink hands whole 8 MiB segments to the driver, and a GPU test running
-            // beside this one can map them before the next reading - and its own frees settle a moment later: take the
-            // best reading within a short grace, as a signed delta (a plain size_t difference wraps the other way
-            // when a neighbor has taken more than we gave back).
-            long long best = 0;
-            for (int tries = 0; tries < 12; ++tries) {
-                const long long delta = (long long) free_vram() - (long long) before;
-                if (delta > best) best = delta;
-                if (best + (8ll << 20) >= (64ll << 20)) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            }
-            return best < 0 ? 0u : (size_t) best;
-        }();
-        if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (WDDM rounds a little)
+        const bool shared_commit = basalt::core::current_device_unified_memory() && basalt::platform::available_commit().has_value();
+        const size_t tol = shared_commit ? (24u << 20) : (8u << 20);
+        const size_t freed = wait_for_freed(before, (size_t) (64ll << 20), tol);
+        if (freed + tol < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (plus system commit jitter if polled)
             std::fprintf(stderr, "freed %zu bytes\n", freed);
             return fail("VRAM not given back");
         }

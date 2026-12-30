@@ -6,6 +6,7 @@
 
 #include "dec_moe_rows.cuh"
 
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 
 #include <cuda_runtime.h>
@@ -17,6 +18,11 @@ namespace {
 
 constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
 constexpr int kDmSpan = 64;               // down rows per work item
+
+__device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
+    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
+        .load(cuda::memory_order_relaxed);
+}
 
 constexpr int kDmTileEnt8 = 8;   // entries of one expert an item of the tensor-core experts takes (dm_tile_experts)
 
@@ -66,10 +72,8 @@ __device__ void dm_abort_raw(const DmWatch& w, const int32_t* ids, const int32_t
                              int32_t ng, int32_t ne, uint32_t reason, uint32_t phase, int g, uint32_t have,
                              uint32_t want) {
     if (atomicCAS(w.abort, 0u, 1u) != 0u) return;
-    __threadfence_system();
-    *(volatile uint32_t*) w.done_m = 0xffffffffu;   // CUDA0's waits on this window pass
-    if (w.mdone_m != nullptr) *(volatile uint32_t*) w.mdone_m = 0xffffffffu;
-    __threadfence_system();
+    doorbell_store_release(w.done_m, UINT32_MAX);
+    if (w.mdone_m) doorbell_store_release(w.mdone_m, UINT32_MAX);
     if (w.diag_m == nullptr) return;
     uint32_t h0 = 0, h1 = 0;
     for (int i = 0; ids != nullptr && i < w.n; ++i) {
@@ -82,9 +86,7 @@ __device__ void dm_abort_raw(const DmWatch& w, const int32_t* ids, const int32_t
     d[9] = (uint32_t) ng; d[10] = (uint32_t) ne;
     d[11] = start != nullptr && g >= 0 && g < ng ? (uint32_t) (start[g + 1] - start[g]) : 0u;
     d[12] = h0; d[13] = h1;
-    __threadfence_system();
-    d[0] = reason;
-    __threadfence_system();
+    doorbell_store_release(w.diag_m, reason);
 }
 
 __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, uint32_t phase, int g, uint32_t have,
@@ -104,8 +106,8 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
     while ((v = *(const volatile unsigned int*) word) < want) {
         __nanosleep(20);
         if ((++spins & 255u) != 0u) continue;
-        if (*(volatile unsigned int*) w.abort != 0u) return false;
-        if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
+        if (dm_ld(w.abort) != 0u) return false;
+        if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
         if (!limit) continue;
         const unsigned long long t = dm_now();
         if (t0 == 0) t0 = t;
