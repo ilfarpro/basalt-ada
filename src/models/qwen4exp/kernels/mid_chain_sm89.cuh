@@ -2,7 +2,7 @@
 // for mid_chain.cu. Included inside namespace mkc after MP, MPerm, m_tile and the primitives from attn_chain_kernel.cuh.
 #pragma once
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
 
 // 256-thread cooperative cp.async.cg of a 16-row pair tile (by is always a multiple of 16 bytes).
 __device__ __forceinline__ void m_fill_cp(const MP& p, const MPerm& P, const PSplit& ps, int k, char* sm, int ltid) {
