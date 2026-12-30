@@ -1,3 +1,4 @@
+#include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "state.hpp"
@@ -232,6 +233,9 @@ void Prefill::set_ring_remote(const int32_t* res, const core::ExpertCache* cache
 
 void Prefill::set_peer_share(bool on) { impl_->peer_share = on; }
 int64_t Prefill::peer_routed_rows_max() const { return impl_->mp ? impl_->mp->routed_T_max : 0; }
+int64_t Prefill::peer_split_defer_max() const {
+    return impl_->mp ? std::min<int64_t>(impl_->mp->routed_T_max, kPeerSplitDeferMax) : 0;
+}
 
 void Prefill::release_peer_reduce() {
     if (!impl_->mp) return;
@@ -409,6 +413,73 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
         return true;
     }
     return set_peers({{peer, 0.0}}, 0.0, err);
+}
+
+void PeerStage::must(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill peer stage: %s: %s", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+bool PeerStage::setup(int peer_dev, size_t blob_bytes) {
+    if (ok && dev == peer_dev && bytes >= blob_bytes) return true;
+    release();
+    dev = peer_dev;
+    if (cudaGetDevice(&primary_dev) != cudaSuccess) { cudaGetLastError(); release(); return false; }
+    bytes = blob_bytes;
+    for (int i = 0; i < kBufs; ++i)
+        if (cudaHostAlloc((void**) &buf[i], bytes, cudaHostAllocPortable) != cudaSuccess) { cudaGetLastError(); release(); return false; }
+    // h2d is recorded on the primary's copy stream, so it belongs to the current (primary) device; the rest to the peer
+    for (int i = 0; i < kBufs; ++i)
+        if (cudaEventCreateWithFlags(&h2d[i], cudaEventDisableTiming) != cudaSuccess) { release(); return false; }
+    const core::OnDevice od(dev);
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { release(); return false; }
+    for (int i = 0; i < kBufs; ++i)
+        if (cudaEventCreateWithFlags(&d2h[i], cudaEventDisableTiming) != cudaSuccess) { release(); return false; }
+    ok = true;
+    return true;
+}
+
+void PeerStage::copy(void* dst, const void* src, size_t nbytes, cudaStream_t copy_stream) {
+    const int b = n++ % kBufs;
+    {
+        const core::OnDevice od(dev);
+        must(cudaStreamWaitEvent(stream, h2d[b], 0), "wait for the buffer's previous host-to-device copy");
+        must(cudaMemcpyAsync(buf[b], src, nbytes, cudaMemcpyDeviceToHost, stream), "device-to-host copy");
+        must(cudaEventRecord(d2h[b], stream), "record the device-to-host copy");
+    }
+    must(cudaStreamWaitEvent(copy_stream, d2h[b], 0), "wait for the device-to-host copy");
+    must(cudaMemcpyAsync(dst, buf[b], nbytes, cudaMemcpyHostToDevice, copy_stream), "host-to-device copy");
+    must(cudaEventRecord(h2d[b], copy_stream), "record the host-to-device copy");
+}
+
+void PeerStage::release() {
+    ok = false;
+    if (dev >= 0) {
+        const core::OnDevice od(dev);
+        if (stream) cudaStreamSynchronize(stream);
+        for (int i = 0; i < kBufs; ++i)
+            if (d2h[i]) { cudaEventDestroy(d2h[i]); d2h[i] = nullptr; }
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    }
+    if (primary_dev >= 0) {
+        const core::OnDevice op(primary_dev);
+        for (int i = 0; i < kBufs; ++i)
+            if (h2d[i]) {
+                cudaEventSynchronize(h2d[i]);
+                cudaEventDestroy(h2d[i]);
+                h2d[i] = nullptr;
+            }
+    }
+    for (int i = 0; i < kBufs; ++i) {
+        if (buf[i]) { cudaFreeHost(buf[i]); buf[i] = nullptr; }
+        d2h[i] = h2d[i] = nullptr;
+    }
+    stream = nullptr;
+    n = 0;
+    dev = -1;
+    primary_dev = -1;
 }
 
 }  // namespace basalt::prefill

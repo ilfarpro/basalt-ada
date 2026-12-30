@@ -77,6 +77,12 @@ constexpr int64_t kPeerReduceSlice = 2048;
 // per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
 // x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
 constexpr int64_t kPeerNoFp4Rows = 767;
+// Launch row cap for PeerShare's intermediate buffers on the peer card: capping per-launch rows bounds peer scratch
+// VRAM even when T_max spans all routed-only chunk sizes up to kStreamAllMinPeer - 1.
+constexpr int64_t kPeerLaunchRowsMax = 1024;
+// Longest chunk size for which prompt-split defers to CUDA0 + PeerShare instead of splitting layers across cards
+// (kept below kSplitMinChunk so layer-split prompt pipelining is unchanged).
+constexpr int64_t kPeerSplitDeferMax = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {

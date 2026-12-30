@@ -5,10 +5,15 @@
 # Every model that ships: the architecture ids, as `general.architecture` names them.
 set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next mistral5 museglimmer)
 
+# Deprecated architectures remain available by explicit selection. Give each a successor for the loader diagnostic.
+set(BASALT_DEPRECATED_MODELS qwen35moe)
+set(BASALT_SUCCESSOR_qwen35moe "Qwen4-35B-A3B (qwen4exp)")
+
 # The default follows the card: an Ada (89) build starts from qwen4exp and deepseek41, the models an Ada main card serves;
 # name one on the command line to build it and take responsibility for it. Everywhere else the default is "all", which
-# follows BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The cache keeps the word, not the
-# list: a list would stay in the folder and leave every newer model out. A folder that already holds a value keeps it.
+# picks up new non-deprecated models automatically.
+# The cache keeps the word, not the list: a list would stay in the folder and leave every newer model out. A folder that
+# already holds a value keeps it.
 if(BASALT_CUDA_CC STREQUAL "89")
   set(_basalt_models_default "qwen4exp;deepseek41")
 else()
@@ -18,12 +23,13 @@ set(BASALT_MODELS "${_basalt_models_default}" CACHE STRING
     "Models to build: all, or a semicolon list from: ${BASALT_BUILTIN_MODELS}")
 string(REPLACE ";" ", " _basalt_valid "${BASALT_BUILTIN_MODELS}")
 if(NOT BASALT_MODELS)
-  message(FATAL_ERROR "BASALT_MODELS is empty: leave it out to build every model, or give a semicolon list from: "
+  message(FATAL_ERROR "BASALT_MODELS is empty: leave it out to build the default models, or give a semicolon list from: "
                       "${_basalt_valid} (quote the list, as in \"-DBASALT_MODELS=qwen4exp;deepseek41\")")
 endif()
 # The resolved list, as a normal variable over the cache entry for the rest of the configure.
 if(BASALT_MODELS STREQUAL "all")
   set(BASALT_MODELS ${BASALT_BUILTIN_MODELS})
+  list(REMOVE_ITEM BASALT_MODELS ${BASALT_DEPRECATED_MODELS})
 endif()
 
 list(REMOVE_DUPLICATES BASALT_MODELS)
@@ -53,3 +59,12 @@ file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/builtin_models.inc CONTENT "
 # The registry names the models in its error for a pack whose model this build left out.
 string(REPLACE ";" "," _basalt_known "${BASALT_BUILTIN_MODELS}")
 string(REPLACE ";" "," _basalt_built "${BASALT_MODELS}")
+
+set(_basalt_successors "")
+foreach(_m IN LISTS BASALT_DEPRECATED_MODELS)
+  if(NOT _m IN_LIST BASALT_BUILTIN_MODELS OR NOT BASALT_SUCCESSOR_${_m})
+    message(FATAL_ERROR "Deprecated model '${_m}' needs a built-in architecture and successor")
+  endif()
+  string(APPEND _basalt_successors "{\"${_m}\", \"${BASALT_SUCCESSOR_${_m}}\"},\n")
+endforeach()
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/deprecated_models.inc CONTENT "${_basalt_successors}" @ONLY)

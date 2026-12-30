@@ -7,7 +7,6 @@
 #include "basalt/core/card_model_kernels.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/models/qwen4exp/decode/head_split.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"

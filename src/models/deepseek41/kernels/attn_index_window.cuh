@@ -26,6 +26,7 @@
 #include "attn_index_common.cuh"
 
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -36,7 +37,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -159,7 +159,7 @@ inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
 
 void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 // ---- cache rows -----------------------------------------------------------------------------------------------

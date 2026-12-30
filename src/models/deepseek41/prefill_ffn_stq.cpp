@@ -114,8 +114,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
     const bool x_pre_staged = (x_staged_layer_ == il && x_staged_tokens_ == T);
+    const bool x_f32_pre_staged = x_pre_staged && !x_staged_is_f16_;
+    const bool x_f16_pre_staged = x_pre_staged && x_staged_is_f16_;
     x_staged_layer_ = -1;
     x_staged_tokens_ = 0;
+    x_staged_is_f16_ = false;
     const bool split_mode =
         (split_stq_ != nullptr && split_stq_->is_open() && T >= 64 && T <= split_stq_->max_tokens() &&
          (!split_stq_->can_p2p() || split_stq_->can_reduce()));
@@ -153,6 +156,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         w_staged_layer_ = -1;
     } else {
+        if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
+        ids_staged_layer_ = -1;
+        ids_x_f16_ready_ = false;
+        w_staged_layer_ = -1;
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * (size_t) K * 4, cudaMemcpyDeviceToHost);
         basalt::core::device_copy(h_w_ids_, w, (size_t) T * (size_t) K * sizeof(float), cudaMemcpyDeviceToHost);
@@ -482,6 +489,19 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
             return false;
     }
+    struct PromptFill {
+        core::ExpertTier* tier;
+        cudaStream_t stream;
+        ~PromptFill() { if (tier) tier->finish_retained(stream, false); }
+    } fill{nullptr, copy_};
+    std::vector<uint8_t*> retained;
+    if (file_stride_ && tier_ && m_.cards() == 1 && m_.sessions() == 1) {
+        std::vector<int> counts(NE);
+        for (int e = 0; e < NE; ++e) counts[e] = (int) by[e].size();
+        fill.tier = tier_;
+        const auto& host = m_.prompt_host();
+        retained = tier_->retain_prompt(tl, counts, host.ring, host.slot * (size_t) host.ring_pieces, m_.batch_rows() * K);
+    }
     size_t issued = 0, ready = 0, consumed = 0;
     std::vector<core::FileReads::Blob> reads;
     auto issue = [&]() {
@@ -509,6 +529,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     bool any_peer_f16 = false;
     bool need_h_f16 = false, need_h_f32 = false;
+    bool any_non_p2p_f16_only_active = false;
     for (size_t p = 0; p < np; ++p) {
         if (peer_lists[p].empty()) continue;
         StqPeerPrefill* sp = peer_of(p);
@@ -517,22 +538,38 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             if (ae.ne <= kStqFusedRows) any_fused = true;
         const bool use_f16 = (x_f16_ != nullptr && !any_fused);
         peer_f16_ok[p] = use_f16 ? 1 : 0;
-        if (use_f16) any_peer_f16 = true;
         if (!sp->can_p2p()) {
+            if (sp->fp16_x_only()) any_non_p2p_f16_only_active = true;
             if (use_f16 && stq_h_x_f16_ != nullptr) need_h_f16 = true;
             else if (!use_f16 && stq_h_x_ != nullptr) need_h_f32 = true;
         }
+    }
+    // Keep non-P2P peers on a single FP32 broadcast when any of them needs FP32, avoiding a dual F16+F32 D2H.
+    if (need_h_f32 && need_h_f16 && !any_non_p2p_f16_only_active && stq_h_x_ != nullptr) {
+        for (size_t p = 0; p < np; ++p) {
+            if (!peer_lists[p].empty() && !peer_of(p)->can_p2p()) peer_f16_ok[p] = 0;
+        }
+        need_h_f16 = false;
+    }
+    for (size_t p = 0; p < np; ++p) {
+        if (!peer_lists[p].empty() && peer_f16_ok[p] != 0) any_peer_f16 = true;
+    }
+    if (!split_mode) {
+        if (need_h_f32) stq_pre_x_mode_ = StqPreXMode::F32;
+        else if (need_h_f16) stq_pre_x_mode_ = StqPreXMode::F16;
+        else stq_pre_x_mode_ = StqPreXMode::None;
     }
     if (x_f16_ && !ids_x_f16_pre && (!other.empty() || any_peer_f16))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
     // Host-staged activation broadcast for non-P2P peers: copy x_f16 / x ONCE D2H on d2h_st_ so all non-P2P peers
     // read concurrently from portable pinned RAM instead of serializing through CUDA's blocking bounce path.
-    const bool do_h_f32 = need_h_f32 && !x_pre_staged;
-    if ((need_h_f16 || do_h_f32) && d2h_st_ != nullptr) {
+    const bool do_h_f16 = need_h_f16 && !x_f16_pre_staged;
+    const bool do_h_f32 = need_h_f32 && !x_f32_pre_staged;
+    if ((do_h_f16 || do_h_f32) && d2h_st_ != nullptr) {
         cudaEventRecord(x_cast_ev_, st);
         cudaStreamWaitEvent(d2h_st_, x_cast_ev_, 0);
-        if (need_h_f16) {
+        if (do_h_f16) {
             for (StqPeerPrefill* prev : prev_h_f16_peers_) {
                 if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
             }
@@ -672,7 +709,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         const float* cpu_hx = nullptr;
         cudaEvent_t wait_ev = nullptr;
         bool compact_inputs = false;
-        if (need_h_f32 && d2h_st_ != nullptr && stq_h_x_ != nullptr) {
+        if ((need_h_f32 || x_f32_pre_staged) && d2h_st_ != nullptr && stq_h_x_ != nullptr) {
             cpu_hx = stq_h_x_;
             wait_ev = x_h_f32_ready_ev_;
         } else {
@@ -730,11 +767,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
             }
             gstart[(size_t) ng] = row_cur;
-            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
+            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[(size_t) g0]) {
-                    if (n_gu >= 32) {
+                    if (n_gu >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
                         return false;
                     }
@@ -748,7 +786,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
                 }
                 if (!ddone[(size_t) g0]) {
-                    if (n_d >= 32) {
+                    if (n_d >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ down rates in prefill batch";
                         return false;
                     }
@@ -826,6 +864,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM),
     // accumulating each expert's output directly into out via scatter_weighted_add (unique tokens per expert).
+    int file_since_ev = 0;
+    int64_t pf_recorded = (pf_on_ && tl >= 0 && (size_t) tl < pf_base_.size()) ? pf_base_[(size_t) tl] : 0;
     for (size_t i = 0; i < other.size(); ++i) {
         const ActiveExp& ae = other[i];
         const int e = ae.e;
@@ -841,6 +881,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         } else if (ae.pre_slot >= 0 && (size_t) ae.pre_slot < stq_pre_blobs_.size()) {
             blob_dev = stq_pre_blobs_[(size_t) ae.pre_slot];
         } else {
+            if (!retained.empty() && retained[e] && !ae.file_blob) {
+                err = "deepseek41: retained expert has no file input";
+                return false;
+            }
             Stage& B = stage_[stq_stage_seq_++ & 1];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
@@ -861,7 +905,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     ready = issued;
                     if (!issue()) return false;
                 }
-                cudaError_t rc = cudaMemcpyAsync(B.blobs, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                auto* destination = !retained.empty() && retained[e] ? retained[e] : B.blobs;
+                cudaError_t rc = cudaMemcpyAsync(destination, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                blob_dev = destination;
                 if (ae.early) {
                     if (--early == 0) for (size_t b = 0; b < reserved && rc == cudaSuccess; ++b)
                         if (file_free_[b]) rc = cudaEventRecord(file_free_[b], copy_);
@@ -871,6 +917,27 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 if (rc != cudaSuccess) {
                     err = std::string("deepseek41: STQ prompt copy: ") + cudaGetErrorString(rc);
                     return false;
+                }
+            } else if (pf_on_ && tl >= 0 && (size_t) tl < pf_idx_.size() && pf_idx_[(size_t) tl][(size_t) e] >= 0) {
+                const int64_t seq = pf_base_[(size_t) tl] + pf_idx_[(size_t) tl][(size_t) e];
+                if (seq > pf_recorded && seq - pf_recorded >= std::max<int64_t>(1, ring_pieces_ / 2)) {
+                    if (!record_pf_copy(seq, err)) return false;
+                    release_done(false);
+                    pf_recorded = seq;
+                    file_since_ev = 0;
+                }
+                if (!wait_ready(seq, err)) return false;
+                const uint8_t* rptr = ring_ + (size_t) (seq % ring_pieces_) * slot_;
+                const cudaError_t rc = cudaMemcpyAsync(B.blobs, rptr, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                if (rc != cudaSuccess) {
+                    err = std::string("deepseek41: STQ ring copy: ") + cudaGetErrorString(rc);
+                    return false;
+                }
+                if (++file_since_ev >= 8) {
+                    if (!record_pf_copy(seq + 1, err)) return false;
+                    release_done(false);
+                    pf_recorded = seq + 1;
+                    file_since_ev = 0;
                 }
             } else {
                 cudaEventSynchronize(B.copied);
@@ -882,7 +949,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             }
             cudaEventRecord(B.copied, copy_);
-            blob_dev = B.blobs;
+            if (!blob_dev) blob_dev = B.blobs;
         }
         if (ne <= kStqFusedRows) {
             if (ae.pre_slot >= 0 && (size_t) ae.pre_slot < stq_pre_ready_.size())
@@ -941,7 +1008,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         cudaEventRecord(dq_free_[d], st);
     }
-    if (pf_on_ && tl >= 0 && (size_t) tl + 1 < pf_base_.size() && pf_base_[(size_t) tl + 1] > pf_base_[(size_t) tl]) {
+    if (pf_on_ && tl >= 0 && (size_t) tl + 1 < pf_base_.size() && pf_base_[(size_t) tl + 1] > pf_recorded) {
         if (!record_pf_copy(pf_base_[(size_t) tl + 1], err)) return false;
         release_done(false);
     }
@@ -1035,7 +1102,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                                     d_u_row_ + u_row_off, d_u_w_ + u_row_off, n_utok, n, out, st);
     }
 
-    if (x_pre_staged && x_h_f32_ready_ev_) cudaStreamWaitEvent(st, x_h_f32_ready_ev_, 0);
+    if (x_f32_pre_staged && x_h_f32_ready_ev_) cudaStreamWaitEvent(st, x_h_f32_ready_ev_, 0);
+    if (x_f16_pre_staged && x_h_f16_ready_ev_) cudaStreamWaitEvent(st, x_h_f16_ready_ev_, 0);
     cudaEventRecord(h_done_[buf], st);
     if (il == tier_lo_ + run_layers_ - 1) {
         if (m_.cards() > 1) {

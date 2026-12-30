@@ -116,9 +116,9 @@ bool Verifier::dm_sync(std::string& err) {
     ch.clear();
     if (d->pdev >= 0) diff_indices(peer_->residency().data(), d->shadow1);
     if (!ch.empty()) {
-        decode_events().tag(1u << 5);
         const int32_t* now = peer_->residency().data();
         const size_t a = ch.front(), b = (size_t) ch.back() + 1;
+        decode_events().tag(1u << 5);
         {
             const OnDevice on(device_);
             if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
@@ -161,23 +161,11 @@ bool Verifier::dm_sync(std::string& err) {
                 err = "verify: device-planned MoE peer table upload";
                 return false;
             }
-        } else {
-            // the changed entries ride in kernel arguments: the peer window behind them on the stream never waits
-            // for the refill copies queued ahead of it on the card's copy engine
-            basalt::kernels::DmTablePut tp;
-            tp.tab = d->ptab;
-            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-                tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
-                for (int j = 0; j < tp.n; ++j) {
-                    tp.idx[j] = ch[k + (size_t) j];
-                    tp.val[j] = addr(ch[k + (size_t) j]);
-                }
-                if (!basalt::kernels::dec_moe_table_put(tp, d->ps)) {
-                    mirror_unknown(d->shadow1);
-                    err = "verify: device-planned MoE peer table update";
-                    return false;
-                }
-            }
+        } else if (!publish_peer_puts(d->shadow1, ch, d->ptab, addr, [&](const auto& p) {
+                       return basalt::kernels::dec_moe_table_put(p, d->ps);
+                   })) {
+            err = "verify: device-planned MoE peer table update";
+            return false;
         }
         for (const uint32_t idx : ch) d->shadow1[idx] = now[idx];
     }
@@ -186,7 +174,8 @@ bool Verifier::dm_sync(std::string& err) {
         const int32_t* now = x.peer->residency().data();
         diff_indices(now, x.shadow);
         if (ch.empty()) continue;
-        const size_t a = ch.front(), b = (size_t) ch.back() + 1;
+        const size_t a = ch.front();
+        const size_t b = (size_t) ch.back() + 1;
         {
             const OnDevice on(device_);
             if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
@@ -225,21 +214,11 @@ bool Verifier::dm_sync(std::string& err) {
                 err = "verify: device-planned MoE table upload of a further peer";
                 return false;
             }
-        } else {
-            basalt::kernels::DmTablePut tp;
-            tp.tab = x.ptab;
-            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-                tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
-                for (int j = 0; j < tp.n; ++j) {
-                    tp.idx[j] = ch[k + (size_t) j];
-                    tp.val[j] = addr(ch[k + (size_t) j]);
-                }
-                if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
-                    mirror_unknown(x.shadow);
-                    err = "verify: device-planned MoE table update of a further peer";
-                    return false;
-                }
-            }
+        } else if (!publish_peer_puts(x.shadow, ch, x.ptab, addr, [&](const auto& p) {
+                       return basalt::kernels::dec_moe_table_put(p, x.ps);
+                   })) {
+            err = "verify: device-planned MoE table update of a further peer";
+            return false;
         }
         for (const uint32_t idx : ch) x.shadow[idx] = now[idx];
     }
