@@ -153,6 +153,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         w_staged_layer_ = -1;
     } else {
+        if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
+        ids_staged_layer_ = -1;
+        ids_x_f16_ready_ = false;
+        w_staged_layer_ = -1;
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * (size_t) K * 4, cudaMemcpyDeviceToHost);
         basalt::core::device_copy(h_w_ids_, w, (size_t) T * (size_t) K * sizeof(float), cudaMemcpyDeviceToHost);

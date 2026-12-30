@@ -490,6 +490,8 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
                 while (can_issue_next(lim))
                     if (!issue_next(err)) return false;
             }
+        } else if (has_stq_ && tier_ && run_layers_ > 0 && T >= 64) {
+            (void) start_file_prefetch(1);
         }
     }
     if (!ahead_ && all_vram_iq(il, T)) return true;
@@ -513,8 +515,6 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;
     }
-    ids_staged_layer_ = il;
-    ids_staged_tokens_ = T;
     x_staged_layer_ = -1;
     x_staged_tokens_ = 0;
     if (has_stq_ && x != nullptr && T >= 64 && d2h_st_ != nullptr && stq_h_x_ != nullptr && !stq_peers_.empty()) {
@@ -536,22 +536,6 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
             cudaEventRecord(x_h_f32_ready_ev_, d2h_st_);
             x_staged_layer_ = il;
             x_staged_tokens_ = T;
-        }
-    }
-    if (il == tier_lo_) {
-        stop_prefetch();
-        ahead_ = false;
-        ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
-            ahead_ = start_ahead();
-            if (ahead_) {
-                const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
-                while (issued_ < target)
-                    if (!issue_next(err)) return false;
-            }
-        } else if (has_stq_ && tier_ && run_layers_ > 0 && T >= 64) {
-            (void) start_file_prefetch(1);
         }
     }
     return true;
@@ -606,13 +590,21 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
-    if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
+    if (layer_is_exl3(el)) {
+        if (il == tier_lo_ && !ahead_primed_) {
+            if (!stage_ok(stop_prefetch(), err)) return false;
+            if (tier_ && run_layers_ > 0 && T >= 64) (void) start_file_prefetch(1);
+        }
+        ahead_primed_ = false;
+        return routed_stq(il, T, x, ids, w, out, st, err);
+    }
+    if (il == tier_lo_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T))
             ahead_ = start_ahead();
     }
-    if (!layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {
+    if (!ahead_ && all_vram_iq(il, T)) {
         ahead_primed_ = false;
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
         if (L.bytes != el.blob_bytes) {
@@ -655,14 +647,6 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
-    if (layer_is_exl3(el)) {
-        if (il == tier_lo_ && !ahead_primed_) {
-            stop_prefetch();
-            if (tier_ && run_layers_ > 0 && T >= 64) (void) start_file_prefetch(1);
-        }
-        ahead_primed_ = false;
-        return routed_stq(il, T, x, ids, w, out, st, err);
-    }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     if (L.bytes != el.blob_bytes) {
         err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
