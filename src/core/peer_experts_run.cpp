@@ -246,12 +246,12 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
         }
     }
     // Pack active words forward in place so Meta upload moves only live entries instead of all 41 KiB.
-    static_assert(10 * kMetaMax + 3 <= Meta::stq_words(kMetaMax), "compact STQ Meta must fit Meta");
+    static_assert(10 * kMetaMax + 4 <= Meta::stq_words(kMetaMax), "compact STQ Meta must fit Meta");
     const int off_start = 2 * groups;
     const int off_dst = off_start + groups + 1;
     const int off_tok = off_dst + rows;
     const int off_count = off_tok + rows;
-    const int off_out_row = off_count + 2;
+    const int off_out_row = off_count + 3;
     const int off_vec = off_out_row + rows;
     const int off_dn = off_vec + groups;
     const int off_gui = off_dn + groups;
@@ -261,7 +261,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     std::memmove(pw + off_start, hm.start, (size_t) (groups + 1) * 4);
     std::memmove(pw + off_dst, hm.dst, (size_t) rows * 4);
     std::memmove(pw + off_tok, hm.tok, (size_t) rows * 4);
-    std::memmove(pw + off_count, hm.count, 2 * 4);
+    std::memmove(pw + off_count, hm.count, 3 * 4);
     std::memmove(pw + off_out_row, hm.out_row, (size_t) rows * 4);
     std::memmove(pw + off_vec, hm.vec_off, (size_t) groups * 4);
     std::memmove(pw + off_dn, hm.dn_off, (size_t) groups * 4);
