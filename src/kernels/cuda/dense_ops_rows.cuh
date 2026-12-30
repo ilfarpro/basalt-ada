@@ -102,15 +102,19 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
-__global__ void swiglu_clamped_quantize_q8_1_kernel(const float* g, const float* u, float limit, Q81Fm* y,
-                                                    int64_t n_elems) {
+__device__ __forceinline__ void swiglu_clamped_q8_1_stage(const float* g, const float* u, float limit, Q81Fm* y,
+                                                          int64_t n, int64_t i) {
+    if (i >= n) return;   // n is a multiple of 32: whole warps return
+    const float gv = fminf(g[i], limit), uv = fminf(fmaxf(u[i], -limit), limit);
+    const float xi = __fmul_rn(gv / (1.0f + expf(-gv)), uv);
+    q8_1_store_fm(xi, y, (size_t) (i >> 5), (int) (i & 31));
+}
+
+__global__ void swiglu_clamped_q8_1_kernel(const float* g, const float* u, float limit, Q81Fm* y, int64_t n) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_elems) return;
-    const float gv = fminf(g[i], limit), uv = fminf(fmaxf(u[i], -limit), limit);
-    const float xi = gv / (1.0f + expf(-gv)) * uv;
-    q8_1_store_fm(xi, y, (size_t) (i >> 5), (int) (threadIdx.x & 31));
+    swiglu_clamped_q8_1_stage(g, u, limit, y, n, i);
 }
 
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.

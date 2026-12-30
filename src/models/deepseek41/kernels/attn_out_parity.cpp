@@ -104,6 +104,22 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
         std::printf("  width-invariance tok0 vs T=1: %s\n", winv ? "bitwise" : "DIFFER");
         v.expect(winv, "grouped wo_a token 0 is width-invariant");
     }
+    if (type == 46 && (T == 1 || T == 6)) {
+        // attn_out_q8 with aliased xq_scratch must match attn_out bitwise
+        Dev<float> ob_out1((size_t) T * kAttnEmbd), ob_out2((size_t) T * kAttnEmbd);
+        const size_t ob_blocks = (kAttnGroups * kAttnOutRank) / 128;
+        std::vector<uint8_t> wb((size_t) kAttnEmbd * ob_blocks * 132, 0x38);
+        for (size_t i = 0; i < (size_t) kAttnEmbd * ob_blocks; ++i)
+            for (int s = 0; s < 4; ++s) wb[i * 132 + s] = 120;
+        Dev<uint8_t> dwb(wb.size());
+        dwb.up(wb);
+        AttnOutWeights ow{dw.p, 46, dwb.p, 46};
+        attn_out(da.p, ow, T, xq.p, oa_ref.p, ob_out1.p, g_stream);
+        K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
+        attn_out_q8(xq.p, ow, T, xq.p, oa_new.p, ob_out2.p, g_stream);
+        dstest::check(cudaStreamSynchronize(g_stream), "attn_out_q8");
+        v.expect(ob_out1.down() == ob_out2.down(), "attn_out_q8 equals attn_out bitwise");
+    }
     // CPU reference on a row subset, unquantised activations
     double se = 0, sr = 0, max_abs = 0, max_rel = 0;
     std::vector<float> wrow(256);
