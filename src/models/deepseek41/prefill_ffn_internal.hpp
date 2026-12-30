@@ -261,7 +261,10 @@ private:
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr, d2h_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr, x_f16_ev_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0, w_staged_layer_ = -1;
+    enum class StqPreXMode : uint8_t { Unset, None, F16, F32 };
     int x_staged_layer_ = -1, x_staged_tokens_ = 0;
+    bool x_staged_is_f16_ = false;
+    StqPreXMode stq_pre_x_mode_ = StqPreXMode::Unset;
     bool ids_x_f16_ready_ = false;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;

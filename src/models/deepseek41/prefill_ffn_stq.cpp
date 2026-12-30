@@ -114,8 +114,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
     const bool x_pre_staged = (x_staged_layer_ == il && x_staged_tokens_ == T);
+    const bool x_f32_pre_staged = x_pre_staged && !x_staged_is_f16_;
+    const bool x_f16_pre_staged = x_pre_staged && x_staged_is_f16_;
     x_staged_layer_ = -1;
     x_staged_tokens_ = 0;
+    x_staged_is_f16_ = false;
     const bool split_mode =
         (split_stq_ != nullptr && split_stq_->is_open() && T >= 64 && T <= split_stq_->max_tokens() &&
          (!split_stq_->can_p2p() || split_stq_->can_reduce()));
@@ -526,6 +529,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     bool any_peer_f16 = false;
     bool need_h_f16 = false, need_h_f32 = false;
+    bool any_non_p2p_f16_only_active = false;
     for (size_t p = 0; p < np; ++p) {
         if (peer_lists[p].empty()) continue;
         StqPeerPrefill* sp = peer_of(p);
@@ -534,22 +538,38 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             if (ae.ne <= kStqFusedRows) any_fused = true;
         const bool use_f16 = (x_f16_ != nullptr && !any_fused);
         peer_f16_ok[p] = use_f16 ? 1 : 0;
-        if (use_f16) any_peer_f16 = true;
         if (!sp->can_p2p()) {
+            if (sp->fp16_x_only()) any_non_p2p_f16_only_active = true;
             if (use_f16 && stq_h_x_f16_ != nullptr) need_h_f16 = true;
             else if (!use_f16 && stq_h_x_ != nullptr) need_h_f32 = true;
         }
+    }
+    // Keep non-P2P peers on a single FP32 broadcast when any of them needs FP32, avoiding a dual F16+F32 D2H.
+    if (need_h_f32 && need_h_f16 && !any_non_p2p_f16_only_active && stq_h_x_ != nullptr) {
+        for (size_t p = 0; p < np; ++p) {
+            if (!peer_lists[p].empty() && !peer_of(p)->can_p2p()) peer_f16_ok[p] = 0;
+        }
+        need_h_f16 = false;
+    }
+    for (size_t p = 0; p < np; ++p) {
+        if (!peer_lists[p].empty() && peer_f16_ok[p] != 0) any_peer_f16 = true;
+    }
+    if (!split_mode) {
+        if (need_h_f32) stq_pre_x_mode_ = StqPreXMode::F32;
+        else if (need_h_f16) stq_pre_x_mode_ = StqPreXMode::F16;
+        else stq_pre_x_mode_ = StqPreXMode::None;
     }
     if (x_f16_ && !ids_x_f16_pre && (!other.empty() || any_peer_f16))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
     // Host-staged activation broadcast for non-P2P peers: copy x_f16 / x ONCE D2H on d2h_st_ so all non-P2P peers
     // read concurrently from portable pinned RAM instead of serializing through CUDA's blocking bounce path.
-    const bool do_h_f32 = need_h_f32 && !x_pre_staged;
-    if ((need_h_f16 || do_h_f32) && d2h_st_ != nullptr) {
+    const bool do_h_f16 = need_h_f16 && !x_f16_pre_staged;
+    const bool do_h_f32 = need_h_f32 && !x_f32_pre_staged;
+    if ((do_h_f16 || do_h_f32) && d2h_st_ != nullptr) {
         cudaEventRecord(x_cast_ev_, st);
         cudaStreamWaitEvent(d2h_st_, x_cast_ev_, 0);
-        if (need_h_f16) {
+        if (do_h_f16) {
             for (StqPeerPrefill* prev : prev_h_f16_peers_) {
                 if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
             }
@@ -689,7 +709,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         const float* cpu_hx = nullptr;
         cudaEvent_t wait_ev = nullptr;
         bool compact_inputs = false;
-        if (need_h_f32 && d2h_st_ != nullptr && stq_h_x_ != nullptr) {
+        if ((need_h_f32 || x_f32_pre_staged) && d2h_st_ != nullptr && stq_h_x_ != nullptr) {
             cpu_hx = stq_h_x_;
             wait_ev = x_h_f32_ready_ev_;
         } else {
@@ -1082,7 +1102,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                                     d_u_row_ + u_row_off, d_u_w_ + u_row_off, n_utok, n, out, st);
     }
 
-    if (x_pre_staged && x_h_f32_ready_ev_) cudaStreamWaitEvent(st, x_h_f32_ready_ev_, 0);
+    if (x_f32_pre_staged && x_h_f32_ready_ev_) cudaStreamWaitEvent(st, x_h_f32_ready_ev_, 0);
+    if (x_f16_pre_staged && x_h_f16_ready_ev_) cudaStreamWaitEvent(st, x_h_f16_ready_ev_, 0);
     cudaEventRecord(h_done_[buf], st);
     if (il == tier_lo_ + run_layers_ - 1) {
         if (m_.cards() > 1) {

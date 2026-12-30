@@ -15,6 +15,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
     if (d2h_st_) cudaStreamSynchronize(d2h_st_);
+    if (d2h_st_) cudaStreamSynchronize(d2h_st_);
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
     for (int i = 0; i < 2; ++i) {
@@ -403,6 +404,7 @@ void PrefillFfnImpl::detach() {
         if (ev) cudaEventSynchronize(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (d2h_st_) cudaStreamSynchronize(d2h_st_);
     if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
         cudaEventSynchronize(cpu_hrows_done_ev_);
         cpu_hrows_pending_ = false;
@@ -431,6 +433,10 @@ void PrefillFfnImpl::detach() {
     ids_staged_layer_ = -1;
     ids_staged_tokens_ = 0;
     ids_x_f16_ready_ = false;
+    x_staged_layer_ = -1;
+    x_staged_tokens_ = 0;
+    x_staged_is_f16_ = false;
+    stq_pre_x_mode_ = StqPreXMode::Unset;
     early_layer_ = -1;
     for (auto& s : early_.slots) s = {};
 }
@@ -457,6 +463,8 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     x_staged_layer_ = -1;
     x_staged_tokens_ = 0;
+    x_staged_is_f16_ = false;
+    stq_pre_x_mode_ = StqPreXMode::Unset;
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
     stq_pre_layer_ = -1;
@@ -509,34 +517,64 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     if (!stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
-        stq_peer_for(il - tier_lo_) != nullptr) {
+    const bool exl3_layer = has_stq_ && layer_is_exl3(m_.pack().experts[(size_t) il]);
+    // Predict whether non-P2P peers need F16, F32, or no speculative D2H from the previous layer in this chunk.
+    StqPreXMode pre_mode = StqPreXMode::None;
+    if (exl3_layer && x != nullptr && T >= 64 && d2h_st_ != nullptr && !stq_peers_.empty()) {
+        bool any_non_p2p = false;
+        bool all_non_p2p_f16_only = true;
+        for (const auto& sp : stq_peers_) {
+            if (sp && sp->is_open() && !sp->can_p2p()) {
+                any_non_p2p = true;
+                if (!sp->fp16_x_only()) all_non_p2p_f16_only = false;
+            }
+        }
+        if (any_non_p2p) {
+            if (stq_pre_x_mode_ == StqPreXMode::None) {
+                pre_mode = StqPreXMode::None;
+            } else if (all_non_p2p_f16_only || stq_pre_x_mode_ == StqPreXMode::F16) {
+                if (stq_h_x_f16_ != nullptr && x_f16_ != nullptr) pre_mode = StqPreXMode::F16;
+                else if (!all_non_p2p_f16_only && stq_h_x_ != nullptr) pre_mode = StqPreXMode::F32;
+            } else if (stq_pre_x_mode_ == StqPreXMode::F32 ||
+                       (stq_pre_x_mode_ == StqPreXMode::Unset && T >= 256)) {
+                if (stq_h_x_ != nullptr) pre_mode = StqPreXMode::F32;
+            }
+        }
+    }
+    if (x && exl3_layer && x_f16_ && T >= 64 &&
+        (stq_peer_for(il - tier_lo_) != nullptr || pre_mode == StqPreXMode::F16)) {
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;
     }
     x_staged_layer_ = -1;
     x_staged_tokens_ = 0;
-    if (has_stq_ && x != nullptr && T >= 64 && d2h_st_ != nullptr && stq_h_x_ != nullptr && !stq_peers_.empty()) {
-        bool any_non_p2p = false;
-        for (const auto& sp : stq_peers_) {
-            if (sp && sp->is_open() && !sp->can_p2p()) {
-                any_non_p2p = true;
-                break;
-            }
+    x_staged_is_f16_ = false;
+    if (pre_mode == StqPreXMode::F16 && ids_x_f16_ready_) {
+        cudaStreamWaitEvent(d2h_st_, ids_ev_out_, 0);
+        cudaStreamWaitEvent(d2h_st_, x_f16_ev_, 0);
+        for (StqPeerPrefill* prev : prev_h_f16_peers_) {
+            if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
         }
-        if (any_non_p2p) {
-            cudaStreamWaitEvent(d2h_st_, ids_ev_out_, 0);
-            for (StqPeerPrefill* prev : prev_h_f32_peers_) {
-                if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
-            }
-            prev_h_f32_peers_.clear();
-            cudaMemcpyAsync(stq_h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost,
-                            d2h_st_);
-            cudaEventRecord(x_h_f32_ready_ev_, d2h_st_);
-            x_staged_layer_ = il;
-            x_staged_tokens_ = T;
+        prev_h_f16_peers_.clear();
+        cudaMemcpyAsync(stq_h_x_f16_, x_f16_, (size_t) T * (size_t) g_.n_embd * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, d2h_st_);
+        cudaEventRecord(x_h_f16_ready_ev_, d2h_st_);
+        x_staged_layer_ = il;
+        x_staged_tokens_ = T;
+        x_staged_is_f16_ = true;
+    } else if (pre_mode == StqPreXMode::F32) {
+        cudaStreamWaitEvent(d2h_st_, ids_ev_out_, 0);
+        for (StqPeerPrefill* prev : prev_h_f32_peers_) {
+            if (void* ev = prev->x_done_event()) cudaStreamWaitEvent(d2h_st_, (cudaEvent_t) ev, 0);
         }
+        prev_h_f32_peers_.clear();
+        cudaMemcpyAsync(stq_h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost,
+                        d2h_st_);
+        cudaEventRecord(x_h_f32_ready_ev_, d2h_st_);
+        x_staged_layer_ = il;
+        x_staged_tokens_ = T;
+        x_staged_is_f16_ = false;
     }
     return true;
 }
