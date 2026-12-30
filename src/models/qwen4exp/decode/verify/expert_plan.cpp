@@ -119,12 +119,33 @@ bool Verifier::dm_sync(std::string& err) {
         const int32_t* now = peer_->residency().data();
         const size_t a = ch.front(), b = (size_t) ch.back() + 1;
         decode_events().tag(1u << 5);
-        const int32_t* src = d->shadow1.data() + a;
-        if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
-        if (copy_small(d->res1 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
-            mirror_unknown(d->shadow1);
-            err = "verify: device-planned MoE peer residency upload";
-            return false;
+        {
+            const OnDevice on(device_);
+            if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
+                basalt::kernels::DmResPut rp;
+                rp.res = d->res1;
+                for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmResPutMax) {
+                    rp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmResPutMax);
+                    for (int j = 0; j < rp.n; ++j) {
+                        const uint32_t idx = ch[k + (size_t) j];
+                        rp.idx[j] = idx;
+                        rp.slot[j] = now[idx];
+                    }
+                    if (!basalt::kernels::dec_moe_res_put(rp, cs_)) {
+                        mirror_unknown(d->shadow1);
+                        err = "verify: device-planned MoE peer residency update";
+                        return false;
+                    }
+                }
+            } else {
+                const int32_t* src = now + a;
+                if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
+                if (copy_small(d->res1 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
+                    mirror_unknown(d->shadow1);
+                    err = "verify: device-planned MoE peer residency upload";
+                    return false;
+                }
+            }
         }
         auto addr = [&](size_t i) {
             return now[i] >= 0 ? (unsigned long long) peer_->slot_address(now[i]) : 0ull;
@@ -155,11 +176,31 @@ bool Verifier::dm_sync(std::string& err) {
         if (ch.empty()) continue;
         const size_t a = ch.front();
         const size_t b = (size_t) ch.back() + 1;
-        std::memcpy(x.shadow.data() + a, now + a, (b - a) * 4);
-        if (copy_small(x.res + a, x.shadow.data() + a, (b - a) * 4, cs_) != cudaSuccess) {
-            mirror_unknown(x.shadow);
-            err = "verify: device-planned MoE residency upload of a further peer";
-            return false;
+        {
+            const OnDevice on(device_);
+            if (ch.size() <= (size_t) basalt::kernels::kDmResPutMax * 4) {
+                basalt::kernels::DmResPut rp;
+                rp.res = x.res;
+                for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmResPutMax) {
+                    rp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmResPutMax);
+                    for (int j = 0; j < rp.n; ++j) {
+                        const uint32_t idx = ch[k + (size_t) j];
+                        rp.idx[j] = idx;
+                        rp.slot[j] = now[idx];
+                    }
+                    if (!basalt::kernels::dec_moe_res_put(rp, cs_)) {
+                        mirror_unknown(x.shadow);
+                        err = "verify: device-planned MoE residency update of a further peer";
+                        return false;
+                    }
+                }
+            } else {
+                if (copy_small(x.res + a, now + a, (b - a) * 4, cs_) != cudaSuccess) {
+                    mirror_unknown(x.shadow);
+                    err = "verify: device-planned MoE residency upload of a further peer";
+                    return false;
+                }
+            }
         }
         auto addr = [&](size_t i) {
             return now[i] >= 0 ? (unsigned long long) x.peer->slot_address(now[i]) : 0ull;
@@ -173,11 +214,9 @@ bool Verifier::dm_sync(std::string& err) {
                 err = "verify: device-planned MoE table upload of a further peer";
                 return false;
             }
-            continue;
-        }
-        if (!publish_peer_puts(x.shadow, ch, x.ptab, addr, [&](const auto& p) {
-                return basalt::kernels::dec_moe_table_put(p, x.ps);
-            })) {
+        } else if (!publish_peer_puts(x.shadow, ch, x.ptab, addr, [&](const auto& p) {
+                       return basalt::kernels::dec_moe_table_put(p, x.ps);
+                   })) {
             err = "verify: device-planned MoE table update of a further peer";
             return false;
         }

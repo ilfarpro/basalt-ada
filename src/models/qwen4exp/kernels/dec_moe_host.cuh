@@ -334,9 +334,9 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool til
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const void* fn = dm_peer_kernel_for(a.mixl != nullptr, tile, exl);
+    const void* fn = dm_peer_kernel_for(a.mixl != nullptr, tile, exl, kq);
     if (a.mixl != nullptr) {   // the mixer split's kernel holds fewer blocks a multiprocessor than the rings' one
-        const int cap = dec_moe_peer_blocks(tile, true, exl);
+        const int cap = dec_moe_peer_blocks(tile, true, exl, kq);
         if (cap > 0) blocks = std::min(blocks, cap);
     }
     if (tile && !dm_peer_tile_prepare(fn)) {

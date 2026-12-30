@@ -145,7 +145,7 @@ void two_card_checks(LayerCase& c) {
                         pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                         pa.n_expert = NE; pa.k = KK; pa.n_embd = H; pa.n_ff = FF;
                         pa.steps = RINGS; pa.scratch = pscr; pa.arrive = parr; pa.rq = rq; pa.rs = rs;
-                        if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
+                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, false, false, peer_kq)) std::exit(2);
                         std::atomic_ref<uint32_t> seq(h_words[16]), done(h_words[32]);
                         for (uint32_t r = 1; r <= (uint32_t) count; ++r) {
                             if (r == 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
