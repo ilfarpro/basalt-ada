@@ -59,12 +59,13 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 
 int pair_v8_warps(int n_in) {
     const int nb = n_in / kHad;
-    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : 8;
+    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : nb % 3 == 0 ? 3 : 8;
 }
 // launch_pair with the warps the input width takes
 template<class... Rest>
 void launch_pair_warps(const PairV8Args& a, Rest... rest) {
     switch (pair_v8_warps(a.n_in)) {
+        case 3: launch_pair<3>(a, rest...); break;
         case 4: launch_pair<4>(a, rest...); break;
         case 5: launch_pair<5>(a, rest...); break;
         default: launch_pair<8>(a, rest...); break;
@@ -72,7 +73,7 @@ void launch_pair_warps(const PairV8Args& a, Rest... rest) {
 }
 
 // every entry point starts with this (exl3_pair.cuh's files are modules of their own)
-void load_modules() { cuda_launch::load_together<load_pair<4>, load_pair<5>, load_pair<8>, load_pair_rates>(); }
+void load_modules() { cuda_launch::load_together<load_pair<3>, load_pair<4>, load_pair<5>, load_pair<8>, load_pair_rates>(); }
 
 void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_band_pair, cudaStream_t s) {
     // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= 512 blocks), or when the

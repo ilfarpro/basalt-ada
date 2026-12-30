@@ -868,7 +868,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_dev_stage(const PairV8DevArgs
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 3 ? 6 : (NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3)))
 exl3_pair_bands_v8_dev_kernel(PairV8DevArgs a) {
     __shared__ float part[2][NWARP][8][16];
     alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];

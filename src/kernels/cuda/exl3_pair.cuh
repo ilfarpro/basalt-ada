@@ -64,7 +64,7 @@ struct PairV8DevArgs {
 // 42; wspec: the one window width of the launch's rates (16 or 18), 0 for both.
 template<int NWARP>
 void launch_pair(const PairV8Args& a, dim3 grid, bool bands, bool low_rate, int wspec, cudaStream_t s);
-/// Built for four and five warps only (exl3_expert_v8_dev_supported).
+/// Built for three, four and five warps only (exl3_expert_v8_dev_supported).
 template<int NWARP>
 void launch_pair(const PairV8DevArgs& a, dim3 grid, bool bands, cudaStream_t s);
 /// Loads the file's kernels on the current device.

@@ -278,7 +278,8 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 512);
         const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
         const int w = pair_v8_warps(a.n_in);
-        if (w == 4) launch_pair<4>(a, grid, use_band_pair, s);
+        if (w == 3) launch_pair<3>(a, grid, use_band_pair, s);
+        else if (w == 4) launch_pair<4>(a, grid, use_band_pair, s);
         else if (w == 5) launch_pair<5>(a, grid, use_band_pair, s);
         else launch_pair<8>(a, grid, use_band_pair, s);
     };

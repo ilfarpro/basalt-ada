@@ -85,7 +85,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
 }
 
 template<int K2, int N, int NWARP, int W = 16>
-__global__ void __launch_bounds__(32 * NWARP, N > 0 ? (NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) : 1)
+__global__ void __launch_bounds__(32 * NWARP, N > 0 ? (NWARP == 3 ? 6 : (NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3)))) : 1)
 exl3_rows_kernel(RowsArgs a) {
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[N > 0 ? NWARP : 1][2][4][32];

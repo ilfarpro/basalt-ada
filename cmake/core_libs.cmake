@@ -114,6 +114,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/exl3_pair_rates.cu
+    src/kernels/cuda/exl3_pair_w3.cu
     src/kernels/cuda/exl3_pair_w4.cu
     src/kernels/cuda/exl3_pair_w5.cu
     src/kernels/cuda/exl3_pair_w8.cu
@@ -165,6 +166,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/exl3_pair_rates.cu
+                        src/kernels/cuda/exl3_pair_w3.cu
                         src/kernels/cuda/exl3_pair_w4.cu
                         src/kernels/cuda/exl3_pair_w5.cu
                         src/kernels/cuda/exl3_pair_w8.cu
