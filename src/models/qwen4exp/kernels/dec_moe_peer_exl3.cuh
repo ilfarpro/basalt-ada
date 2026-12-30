@@ -130,7 +130,7 @@ __device__ __forceinline__ void dm_peer_exl3_rows(const DmShared& sm, int mats, 
                                                   int rate, int window, const ActRef& xa, int n_in, float* __restrict__ rows,
                                                   int n_out, float (*part)[8][16], uint32_t (*wsmem)[2][4][32]) {
     const int cap = kDmCap, nb_in = n_in / kHad;
-    int nwarp = pair ? (nb_in % 4 == 0 ? 4 : (nb_in % 5 == 0 ? 5 : 8)) : (nb_in % 5 == 0 ? 5 : 8);
+    int nwarp = pair ? (nb_in % 4 == 0 ? 4 : (nb_in % 5 == 0 ? 5 : (nb_in % 3 == 0 ? 3 : 8))) : (nb_in % 5 == 0 ? 5 : 8);
     // the grouped kernels' 8-warp split leaves empty warps when nb_in < 8: the active ones run in block order,
     // so a warp a block keeps the same partials and their sum order
     if (nwarp == 8 && nb_in < 8) nwarp = nb_in;

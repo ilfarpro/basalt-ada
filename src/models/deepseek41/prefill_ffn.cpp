@@ -15,7 +15,6 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
     if (d2h_st_) cudaStreamSynchronize(d2h_st_);
-    if (d2h_st_) cudaStreamSynchronize(d2h_st_);
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
     for (int i = 0; i < 2; ++i) {
