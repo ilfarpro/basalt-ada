@@ -309,7 +309,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns
 #else
-            if (k + ns < mine) cp_async_wait1();
+            if (ns >= 4 && k + ns < mine) cp_async_wait1();
             else cp_async_wait0();
             barn(2 + gi, 256);
 #endif

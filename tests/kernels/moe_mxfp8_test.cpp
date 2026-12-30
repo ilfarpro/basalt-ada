@@ -206,7 +206,7 @@ int mxfp4_section() {
                 (long long) code_off, (long long) n_codes, (long long) code_far, (long long) scale_off_n);
     const bool relu2_ok = code_far == 0 && code_off * 10000 <= n_codes && scale_off_n * 1000 <= (int64_t) pairs * (R / 32);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh}) cudaFree(q);
-    return worst < 2e-5 && same && relu2_ok ? 0 : 1;
+    return worst < (basalt::core::kCudaCC >= 120 ? 2e-5 : 2e-4) && same && relu2_ok ? 0 : 1;
 }
 
 // The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down

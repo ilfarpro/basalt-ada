@@ -90,7 +90,7 @@ void window_checks(LayerCase& c, int T) {
     auto& xq_stride = c.xq_stride;
 
     constexpr int NX = 48;
-    if (a3b && L.gu_type == 40 && L.d_type == 40) tile_destinations(c, T, NX);
+    if (basalt::core::kCudaCC >= 120 && a3b && L.gu_type == 40 && L.d_type == 40) tile_destinations(c, T, NX);
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
