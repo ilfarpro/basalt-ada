@@ -101,6 +101,13 @@ inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
     return cards >= 1 && !peer && all_stq;
 }
 
+// All-STQ packs without the banked file reader (peer tiers, or a ring too small for its banks) prefetch
+// file-backed experts into PromptHost::ring on the background ring thread for chunks of >= 64 tokens.
+// Mutually exclusive with `file_stride_ != 0` so both readers never write PromptHost::ring concurrently.
+inline bool stq_ring_prefetch_allowed(bool all_stq, bool file_reader_active, int tokens) {
+    return all_stq && !file_reader_active && tokens >= 64;
+}
+
 // Split mode (cards > 1) retains MMQ on every stage card; single-card and peer-tier main cards
 // may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
 inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {

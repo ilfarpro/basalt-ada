@@ -844,6 +844,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM),
     // accumulating each expert's output directly into out via scatter_weighted_add (unique tokens per expert).
+    int file_since_ev = 0;
+    int64_t pf_recorded = (pf_on_ && tl >= 0 && (size_t) tl < pf_base_.size()) ? pf_base_[(size_t) tl] : 0;
     for (size_t i = 0; i < other.size(); ++i) {
         const ActiveExp& ae = other[i];
         const int e = ae.e;
@@ -895,6 +897,27 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 if (rc != cudaSuccess) {
                     err = std::string("deepseek41: STQ prompt copy: ") + cudaGetErrorString(rc);
                     return false;
+                }
+            } else if (pf_on_ && tl >= 0 && (size_t) tl < pf_idx_.size() && pf_idx_[(size_t) tl][(size_t) e] >= 0) {
+                const int64_t seq = pf_base_[(size_t) tl] + pf_idx_[(size_t) tl][(size_t) e];
+                if (seq > pf_recorded && seq - pf_recorded >= std::max<int64_t>(1, ring_pieces_ / 2)) {
+                    if (!record_pf_copy(seq, err)) return false;
+                    release_done(false);
+                    pf_recorded = seq;
+                    file_since_ev = 0;
+                }
+                if (!wait_ready(seq, err)) return false;
+                const uint8_t* rptr = ring_ + (size_t) (seq % ring_pieces_) * slot_;
+                const cudaError_t rc = cudaMemcpyAsync(B.blobs, rptr, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                if (rc != cudaSuccess) {
+                    err = std::string("deepseek41: STQ ring copy: ") + cudaGetErrorString(rc);
+                    return false;
+                }
+                if (++file_since_ev >= 8) {
+                    if (!record_pf_copy(seq + 1, err)) return false;
+                    release_done(false);
+                    pf_recorded = seq + 1;
+                    file_since_ev = 0;
                 }
             } else {
                 cudaEventSynchronize(B.copied);
@@ -965,7 +988,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         cudaEventRecord(dq_free_[d], st);
     }
-    if (pf_on_ && tl >= 0 && (size_t) tl + 1 < pf_base_.size() && pf_base_[(size_t) tl + 1] > pf_base_[(size_t) tl]) {
+    if (pf_on_ && tl >= 0 && (size_t) tl + 1 < pf_base_.size() && pf_base_[(size_t) tl + 1] > pf_recorded) {
         if (!record_pf_copy(pf_base_[(size_t) tl + 1], err)) return false;
         release_done(false);
     }

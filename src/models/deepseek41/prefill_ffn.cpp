@@ -490,7 +490,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
                 while (can_issue_next(lim))
                     if (!issue_next(err)) return false;
             }
-        } else if (has_stq_ && tier_ && run_layers_ > 0 && T >= 64) {
+        } else if (prefillp::stq_ring_prefetch_allowed(all_stq_, file_stride_ != 0, T) && tier_ && run_layers_ > 0) {
             (void) start_file_prefetch(1);
         }
     }
@@ -593,7 +593,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (layer_is_exl3(el)) {
         if (il == tier_lo_ && !ahead_primed_) {
             if (!stage_ok(stop_prefetch(), err)) return false;
-            if (tier_ && run_layers_ > 0 && T >= 64) (void) start_file_prefetch(1);
+            if (prefillp::stq_ring_prefetch_allowed(all_stq_, file_stride_ != 0, T) && tier_ && run_layers_ > 0)
+                (void) start_file_prefetch(1);
         }
         ahead_primed_ = false;
         return routed_stq(il, T, x, ids, w, out, st, err);

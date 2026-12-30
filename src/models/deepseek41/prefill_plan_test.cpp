@@ -125,6 +125,21 @@ int main() {
         CHECK(!stq_file_reader_allowed(1, true, true));
         CHECK(!stq_file_reader_allowed(1, false, false));
         CHECK(!stq_file_reader_allowed(0, false, true));
+        // Background ring prefetch runs only on all-STQ packs without the banked file reader and for chunks >= 64.
+        CHECK(stq_ring_prefetch_allowed(true, false, 64));
+        CHECK(stq_ring_prefetch_allowed(true, false, 4096));
+        CHECK(!stq_ring_prefetch_allowed(true, false, 63));
+        CHECK(!stq_ring_prefetch_allowed(true, false, 0));
+        CHECK(!stq_ring_prefetch_allowed(true, true, 4096));
+        CHECK(!stq_ring_prefetch_allowed(false, false, 4096));
+        for (const int cards : {0, 1, 2}) {
+            for (const bool peer : {false, true}) {
+                for (const bool all_stq : {false, true}) {
+                    const bool fr = stq_file_reader_allowed(cards, peer, all_stq);
+                    CHECK(!(fr && stq_ring_prefetch_allowed(all_stq, fr, 4096)));
+                }
+            }
+        }
         // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
         // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
         CHECK(iq_prefill_allowed(1, false, false));
