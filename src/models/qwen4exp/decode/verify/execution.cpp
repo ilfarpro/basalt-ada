@@ -229,7 +229,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         async_host_ms_ = 0;
         async_launch_ms_ = 0;
         async_pending_ = true;
-        launch_thr_.run([this, dev_id, gexec, ple_early, ple_table, ple_rows,
+        launch_thr_.run([this, dev_id, gexec, ple_early, ple_table, ple_rows, T,
                          post = std::move(post)]() mutable {
             const OnDevice on_device(dev_id);
             const Clock::time_point tl2 = Clock::now();
