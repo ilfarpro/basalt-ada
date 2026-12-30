@@ -119,6 +119,9 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const uint
                  int64_t T, int64_t k, void* stream, const uint16_t* peer_acc_bf16 = nullptr);
 /// (`peer_acc_bf16`, null: none: the rows the second cards computed, already weighted and summed ([T][n_embd] BF16): the sum
 /// starts from it in FP32, and a pick with a negative slot was one of theirs and is skipped.)
+void moe_combine_peer(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg,
+                      uint16_t* bo, int64_t T, int64_t k, const float* peer_acc, int32_t peer_lo, int32_t peer_hi,
+                      void* stream);
 /// bo[t, :] = routed[t, :] + shared[t, :] * sigmoid(sg[t]): the routed sum the fused down product accumulated
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,

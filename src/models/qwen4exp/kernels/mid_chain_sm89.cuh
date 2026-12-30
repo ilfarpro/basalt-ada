@@ -5,12 +5,24 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
 
 // 256-thread cooperative cp.async.cg of a 16-row pair tile (by is always a multiple of 16 bytes).
+template <bool I8R>
 __device__ __forceinline__ void m_fill_cp(const MP& p, const MPerm& P, const PSplit& ps, int k, char* sm, int ltid) {
+    const int tile = ps.tile(k);
     const uint8_t* s; int by, ty, no, r0; float* y;
-    m_tile(p, P, ps.tile(k), s, by, ty, y, no, r0);
+    m_tile(p, P, tile, s, by, ty, y, no, r0);
     char* dst = sm + (size_t) (k % P.geo.ns) * P.geo.slotb;
-    const int n16 = by >> 4;
-    for (int i = ltid; i < n16; i += 256) cp_async_16(dst + i * 16, s + i * 16);
+    if constexpr (I8R) {
+        const int rb = by / 16;
+        const int r16 = rb >> 4;
+        const int prs = tile < P_NTQ ? P.geo.prsq : P.geo.prsz;
+        for (int idx = ltid; idx < 16 * r16; idx += 256) {
+            const int r = idx / r16, c16 = idx - r * r16;
+            cp_async_16(dst + (size_t) r * prs + c16 * 16, s + (size_t) r * rb + c16 * 16);
+        }
+    } else {
+        const int n16 = by >> 4;
+        for (int i = ltid; i < n16; i += 256) cp_async_16(dst + i * 16, s + i * 16);
+    }
     cp_async_commit();
 }
 

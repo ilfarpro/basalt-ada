@@ -1,11 +1,13 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -18,7 +20,6 @@
 #include <atomic>
 #include <cstddef>
 #include <limits>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -62,6 +63,7 @@ void PeerExperts::close() {
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
+        if (h_ad_) cudaFreeHost(h_ad_);
         if (go_) cudaFreeHost(go_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
@@ -89,12 +91,17 @@ void PeerExperts::close() {
     marks_made_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
+    h_ad_ = m_ad_ = nullptr;
+    adapters_ = {};
     d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = evict_ev_ = nullptr;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
+    p2p_rows_ = nullptr;
+    p2p_join_ = nullptr;
+    p2p_device_ = -1;
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -174,13 +181,6 @@ uint64_t PeerExperts::slot_bytes(int64_t layer) {
 bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff,
                           std::string& err) {
     close();
-    // the peer path feeds q8_1 activations and has no EXL3 kernels (the load refuses these packs earlier)
-    for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
-        if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type) ||
-            basalt::kernels::cpu::stq_pair_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.d_type)) {
-            err = "peer experts: EXL3/STQ experts are not supported (use single GPU or --gpu-mode split)";
-            return false;
-        }
     int count = 0;
     if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
     if (device < 1 || device >= count) {
@@ -191,6 +191,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_embd_ = n_embd;
+    n_ff_ = n_ff;
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     hold_.assign((size_t) (n_layers * n_expert), 0);
@@ -212,6 +213,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    d_scratch_bytes_ = scratch;
     if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
@@ -255,6 +257,33 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     d_scratch_bytes_ = scratch;
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
     if (!preload_kernels(err)) { close(); return false; }
+    return true;
+}
+
+bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join) {
+    if (device_ < 0 || dst_device < 0 || dst_device == device_ || dst_rows == nullptr || go_map_ == nullptr ||
+        n_embd_ <= 0 || (n_embd_ & 3) != 0 || armed_)
+        return false;
+    if (((uintptr_t) dst_rows & 15) != 0 || (dst_join != nullptr && ((uintptr_t) dst_join & 3) != 0))
+        return false;
+    if (!can_access_peer(device_, dst_device)) return false;
+    On on(device_);
+    std::string e;
+    if (queued_ && !idle(e)) return false;
+    // Preload the scatter and signal kernels on this device before any share waits behind go_map_.
+    const int32_t* none = (const int32_t*) (go_map_ + 8);
+    const Meta dm(d_meta_, 1);
+    basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none);
+    if (dst_join != nullptr) {
+        basalt::kernels::signal_word_if_nonzero(dst_join, (const uint32_t*) none, stream_);
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    p2p_rows_ = dst_rows;
+    p2p_join_ = dst_join;
+    p2p_device_ = dst_device;
     return true;
 }
 
@@ -341,7 +370,9 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
 
 bool PeerExperts::prepare_for_copy_pump(std::string& err) {
     if (armed_) { err = "peer experts: previous share is still armed before copy pump"; return false; }
-    return !queued_ || idle(err);
+    if (queued_ && !idle(err)) return false;
+    launched_rows_ = 0;
+    return true;
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
@@ -386,8 +417,10 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
 bool PeerExperts::verify_fill(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
+    // the dealt expert's own bytes, not the layer's widest: a v8 pack mixes rates per expert and the fill copied
+    // exactly blob_size into the slot
     if (!cache_.verify_slot(res_[(size_t) (first_.first * n_expert_ + first_.second)], src_->blob(first_.first, first_.second), err,
-                            (int64_t) lay.blob_bytes(first_.first))) {
+                            (int64_t) lay.blob_size(first_.first, first_.second))) {
         err = "peer experts: " + err;
         return false;
     }
@@ -426,9 +459,9 @@ bool PeerExperts::idle(std::string& err) {
 
 bool PeerExperts::finish(float* out, std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (launched_rows_ == 0) return true;
+    if (launched_rows_ == 0 && !queued_) return true;
     if (!idle(err)) return false;
-    if (launched_direct_) { launched_rows_ = 0; return true; }
+    if (launched_direct_ || launched_rows_ == 0) { launched_rows_ = 0; return true; }
     for (size_t r = 0; r < row_of_.size(); ++r)
         std::memcpy(out + (size_t) row_of_[r] * n_embd_, h_out_ + r * n_embd_, (size_t) n_embd_ * sizeof(float));
     launched_rows_ = 0;
@@ -549,7 +582,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.lout * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
-        const size_t need = (size_t) lay.blob_bytes(s.layer);
+        const size_t need = (size_t) lay.blob_size(s.layer, s.in);
         if (slot < 0 || b == nullptr || need > (size_t) cache_.slot_capacity(slot)) continue;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, need, cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
@@ -606,7 +639,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
         if (x.layer == lout && x.in == out) { ++refill_skips_.destination_in_flight; return true; }
     }
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    const int64_t need = (int64_t) lay.blob_bytes(lout);
+    const int64_t need = (int64_t) lay.blob_size(lout, out);
     const int64_t cap = cache_.slot_capacity(slot);
     if (need > cap) {
         err = "peer experts: reassign blob (" + std::to_string(need) + " B) for layer " + std::to_string(lout) +
@@ -647,14 +680,28 @@ bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent
     if (lent.empty()) return true;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
+    LoadPlan reads;
     for (const auto& [i, slot] : lent) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
-        const int64_t need = (int64_t) lay.blob_bytes(l);
+        const int64_t need = (int64_t) lay.blob_size(l, e);
         const int64_t cap = cache_.slot_capacity(slot);
         if (need > cap) {
             err = "peer experts: give_back blob (" + std::to_string(need) + " B) for layer " + std::to_string(l) +
                   " exceeds slot " + std::to_string(slot) + " capacity (" + std::to_string(cap) + " B)";
             return false;
+        }
+        int fd = -1;
+        uint64_t off = 0;
+        if (src_->file_extent(l, e, fd, off)) {   // no RAM copy: a copy from the mapping would fault its pages in one by one
+            LoadItem it;
+            it.file = reads.file_fd(fd);
+            it.off = off;
+            it.bytes = (uint64_t) need;
+            it.dev = cache_.device_slot(slot);
+            it.device = device_;
+            it.count = 0;   // not part of a start's progress
+            reads.add(it);
+            continue;
         }
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
@@ -662,7 +709,12 @@ bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent
                 "give back", err))
             return false;
     }
-    return ck(cudaEventRecord(refill_ev_, refill_), "give back event", err);
+    if (!ck(cudaEventRecord(refill_ev_, refill_), "give back event", err)) return false;
+    if (reads.empty()) return true;
+    Loader loader;
+    if (loader.run(reads, err)) return true;
+    err = "peer experts: give back: " + err;
+    return false;
 }
 
 bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
@@ -710,7 +762,7 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
                 "place", err))
             return false;
         done.emplace_back(slot, i);
@@ -750,7 +802,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_bytes(l)});
+        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_size(l, e)});
     }
     std::sort(copies.begin(), copies.end(),
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
@@ -803,7 +855,7 @@ bool PeerExperts::issue_pending(bool wait) {
             continue;
         }
         if (b == nullptr ||
-            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
+            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_size(x.layer, x.in), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
             basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
                          (int) x.in);

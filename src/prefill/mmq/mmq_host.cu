@@ -93,7 +93,20 @@ struct CachingPool : ggml_cuda_pool {
         const basalt::core::OnDevice od(device);
         void * p = nullptr;
         const cudaError_t e = cudaMalloc(&p, size);
-        if (e != cudaSuccess) { ggml_cuda_oom(e, (long long) size, "cudaMalloc(&p, size)", __func__, __FILE__, __LINE__); }
+        if (e != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                free_b = total_b = 0;
+            }
+            basalt::log::error("basalt",
+                               "mmq: %s: cudaMalloc(%zu B / %.1f MiB) on CUDA%d (free %.1f / %.1f MiB, pool %zu bufs)\n"
+                               "  in %s at %s:%d",
+                               cudaGetErrorString(e), size, (double) size / 1048576.0, device,
+                               (double) free_b / 1048576.0, (double) total_b / 1048576.0, bufs.size(),
+                               __func__, __FILE__, __LINE__);
+            std::abort();
+        }
         bufs.push_back({p, size, true});
         *actual_size = size;
         return p;
@@ -110,8 +123,8 @@ struct CachingPool : ggml_cuda_pool {
 };
 }  // namespace
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int device) {
-    return std::unique_ptr<ggml_cuda_pool>(new CachingPool(device));
-}
+ggml_cuda_pool * ggml_backend_cuda_context::new_pool_for_device(int device) { return new CachingPool(device); }
 
-ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    for (ggml_cuda_pool * pool : pools) delete pool;
+}

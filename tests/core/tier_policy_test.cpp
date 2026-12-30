@@ -1,10 +1,11 @@
 // tests/core/tier_policy_test.cpp - the tier admission and placement rules on synthetic id streams.
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <functional>
+#include <utility>
 #include <vector>
 
 using namespace basalt::core::policy;
@@ -17,7 +18,135 @@ static int g_fail = 0;
             ++g_fail;                                                     \
         }                                                                 \
     } while (0)
+
+static void check_ram_victims() {
+    const Homes spill{30, 0, 55, 299};
+    CHECK(look_half_life(0, spill, false) == kUseHalfLife);
+    CHECK(look_half_life(0, spill, true) == 0);
+    CHECK(look_half_life(256, spill, false) == 256);
+    CHECK(look_half_life(256, spill, true) == 256);
+    CHECK(look_half_life(0, {30, 0, 354, 0}, false) == 0);
+    CHECK(look_half_life(0, {30, 0, 0, 354}, false) == 0);
+
+    const int layers = 3;
+    const uint64_t now = 100, span = recent_look_span(layers);
+    CHECK(span == 8ull * layers);
+    const int32_t idx[] = {2, 0, -1, 1};
+    const uint64_t caps[] = {200, 100, 300};
+    const auto cap = [&](int32_t p) { return caps[p]; };
+    uint64_t stamp[] = {now - span - 2, now - span - 1, 0, 0};
+    uint16_t looks[] = {5, 1, 0, 0};
+    const int ids[] = {3, 1, 0};
+    const auto uniform = [&](int busy) {
+        return pick_victim_by_use(idx, stamp, looks, 4, ids, busy, now, span);
+    };
+    const auto fitting = [&](int busy, uint64_t need) {
+        return pick_fitting_victim_by_use(idx, stamp, looks, 4, ids, busy, now, span, need, cap);
+    };
+    // Outside the boost, a more recent one-off gives way before a steady expert.
+    CHECK(pick_victim(idx, stamp, 4, ids, 1) == 0);
+    CHECK(pick_fitting_victim(idx, stamp, 4, ids, 1, 200, cap) == 0);
+    CHECK(uniform(1) == 1 && fitting(1, 200) == 1);
+    CHECK(uniform(2) == 0 && fitting(2, 200) == 0);
+    CHECK(uniform(3) == -1 && fitting(3, 200) == -1);
+    CHECK(fitting(0, 201) == 0 && fitting(0, 301) == -1);
+
+    // On the next token the new expert ties three stale looks, but still yields to four.
+    stamp[1] = now - layers;
+    looks[0] = 3;
+    CHECK(uniform(1) == 0 && fitting(1, 200) == 0);
+    looks[0] = 4;
+    CHECK(uniform(1) == 1 && fitting(1, 200) == 1);
+    looks[0] = 2;
+    stamp[1] = now - span;
+    CHECK(uniform(1) == 0 && fitting(1, 200) == 0);
+    --stamp[1];
+    CHECK(uniform(1) == 1 && fitting(1, 200) == 1);
+
+    // Age beats capacity. Only on an exact tie does the smaller fitting place win.
+    looks[0] = looks[1];
+    CHECK(uniform(1) == 0 && fitting(1, 200) == 0);
+    std::swap(stamp[0], stamp[1]);
+    CHECK(uniform(1) == 1 && fitting(1, 200) == 1);
+    stamp[0] = stamp[1];
+    CHECK(uniform(1) == 0 && fitting(1, 200) == 1);
+    CHECK(fitting(0, 200) == 1);   // the untouched place is too small
+    CHECK(fitting(0, 100) == 3);
+    CHECK(pick_victim_by_use(idx, stamp, looks, 4, nullptr, 0, now, span) == 3);
+    CHECK(pick_fitting_victim_by_use(idx, stamp, looks, 4, ids, 1, now, span, 200,
+                                     [](int32_t) { return 200ull; }) == 0);
+
+    // A returning home must skip even the best candidate if its place is still in flight.
+    const auto idle = [](int e) { return e != 1; };
+    CHECK(pick_fitting_victim_by_use(idx, stamp, looks, 4, now, span, 200, cap, idle) == 0);
+    const uint64_t visited[] = {1, 2, 0, 0};
+    for (uint64_t need : {100, 200, 300, 400}) {
+        const int wanted = pick_fitting_victim(idx, visited, 4, ids, 1, need, cap);
+        CHECK(pick_fitting_victim_by_use(idx, visited, nullptr, 4, now, span, need, cap,
+                                         [](int e) { return e != 3; }) == wanted);
+    }
+}
+
+// One layer with fixed VRAM homes. Both caches see the same distinct picks, including hits on the card.
+static void check_spill_misses() {
+    constexpr int n = 384, vram = 30, ram = 55, k = 6;
+    int32_t lru[n], by_use[n];
+    uint64_t stamp[n] = {};
+    uint16_t looks[n] = {};
+    uint32_t zipf[n], total = 0;
+    for (int e = 0; e < n; ++e) {
+        lru[e] = by_use[e] = e >= vram && e < vram + ram ? e - vram : -1;
+        total += (1u << 20) / (uint32_t) (e + 1);
+        zipf[e] = total;
+    }
+    uint64_t seed = 12345;
+    const auto next = [&] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t) (seed >> 33);
+    };
+    const auto tail = [&] { return vram + ram + (int) (next() % (n - vram - ram)); };
+    int burst = 0, lru_misses = 0, use_misses = 0;
+    for (uint64_t t = 0; t < 8192; ++t) {
+        if (use_half_life(t, 1))
+            for (uint16_t& x : looks) x >>= 1;
+        // A short burst from a randomly chosen tail expert each cycle, plus one noisy pick every token.
+        if (t % 32 == 0) burst = tail();
+        int ids[k], count = 0;
+        if (t % 32 < 4) ids[count++] = burst;
+        while (count < k) {
+            const int e = count == k - 1 ? tail() : (int) (std::upper_bound(zipf, zipf + n, next() % total) - zipf);
+            if (std::find(ids, ids + count, e) == ids + count) ids[count++] = e;
+        }
+        // As in lookup, reserve every destination before stamping the window.
+        for (int e : ids) {
+            if (e < vram) continue;
+            if (lru[e] < 0) {
+                const int v = pick_victim(lru, stamp, n, ids, k);
+                CHECK(v >= 0);
+                if (v < 0) return;
+                std::swap(lru[e], lru[v]);
+                ++lru_misses;
+            }
+            if (by_use[e] < 0) {
+                const int v = pick_victim_by_use(by_use, stamp, looks, n, ids, k, t + 1, recent_look_span(1));
+                CHECK(v >= 0);
+                if (v < 0) return;
+                std::swap(by_use[e], by_use[v]);
+                ++use_misses;
+            }
+        }
+        for (int e : ids) {
+            stamp[e] = t + 1;
+            count_look(looks[e]);
+        }
+    }
+    CHECK(use_misses < lru_misses);
+}
+
 int main() {
+    check_ram_victims();
+    check_spill_misses();
+
     // admission window: only a repeat inside the window counts, the first miss never does
     CHECK(!repeat_miss(0, 100, kPromoteWindow));
     CHECK(repeat_miss(10 + 1, 10 + kPromoteWindow, kPromoteWindow));
@@ -33,11 +162,7 @@ int main() {
         CHECK(period == 40 ? admitted > 0 : admitted == 0);
     }
     // CPU-first split: the CPU keeps half (rounded up), the file-backed misses stay with it
-    CHECK(bus_count(0, 0) == 0);
-    CHECK(bus_count(1, 0) == 0);
-    CHECK(bus_count(2, 0) == 1);
-    CHECK(bus_count(3, 0) == 1);
-    CHECK(bus_count(4, 0) == 2);
+    for (int p = 0; p <= 16; ++p) CHECK(bus_count(p, 0) == p / 2);
     CHECK(bus_count(2, 1) == 1);
     CHECK(bus_count(1, 2) == 1);
     CHECK(bus_count(3, 3) == 3);
@@ -48,15 +173,7 @@ int main() {
             CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
         }
     // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
-    CHECK(peer_bus_count(1, 0) == 0);
-    CHECK(peer_bus_count(2, 0) == 0);
-    CHECK(peer_bus_count(3, 0) == 0);
-    CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 1);
-    CHECK(peer_bus_count(6, 0) == 1);
-    CHECK(peer_bus_count(7, 0) == 1);
-    CHECK(peer_bus_count(8, 0) == 2);
-    CHECK(peer_bus_count(15, 0) == 3);
+    for (int p = 0; p <= 16; ++p) CHECK(peer_bus_count(p, 0) == p / 4);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
     for (int b = 0; b <= 24; ++b) {
@@ -133,6 +250,23 @@ int main() {
         for (uint32_t i = 0; i < kBusShareFastObs; ++i) down = update_bus_share(down, true, i);
         CHECK(down == kBusShareMin);
     }
+
+    // The warm pool only prices the cold reads. Admission-limited and unpaired splits do not train the share.
+    CHECK(cold_bus_split(1, 1, 0.4f, false).copies == 0);
+    CHECK(cold_bus_split(1, 1, 0.4f, true).copies == 1);
+    CHECK(cold_bus_split(1, 1, 0.4f, true).observe);
+    CHECK(!cold_bus_split(1, 5, 0.4f, true).observe);
+    CHECK(cold_bus_split(1, 5, 0.4f, true).copies == 1);
+    CHECK(cold_bus_split(3, 0, kBusShareMax, true).copies == 2);
+    for (int p = 0; p <= 16; ++p)
+        for (int f = 0; f <= 16; ++f)
+            for (float share : {kBusShareMin, kBusShareInit, kBusShareMax})
+                for (bool probe : {false, true}) {
+                    const auto split = cold_bus_split(p, f, share, probe);
+                    CHECK(split.copies >= 0 && split.copies <= p);
+                    CHECK(!split.observe || (probe && split.copies > 0 && split.copies < p + f));
+                }
+
     // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
     CHECK(bus_regime(1) == 0);
     CHECK(bus_regime(kBusSmallMaxTokens) == 0);
@@ -266,6 +400,15 @@ int main() {
     {
         constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
         constexpr int64_t n = 128;
+        CHECK(!staging_possible(n * per_off - 1, one, per_off, n));
+        CHECK(staging_possible(n * per_off, one, per_off, n));
+        CHECK(staging_possible(n * per_off, per_off, one, n));
+        CHECK(staging_possible(0, one, 0, n));
+        // With no room even for staging, the decode budget still holds ten homes per layer.
+        const auto h_decode = homes_beside(2199, 1200, 92, 0, 512);
+        CHECK(!staging_possible(2199, 92, 6, 512) && h_decode == 10);
+        CHECK(plan_homes(512, (int) h_decode, 0, 66, -1).file == 436);
+        CHECK(plan_homes(512, (int) h_decode, 0, 512, -1).main == 0);
         CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
         CHECK(homes_beside(1000000, keep, one, one, n) == 0);
         CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);
@@ -322,6 +465,22 @@ int main() {
         uint16_t looks = 0;
         for (int i = 0; i < 3 * kLookCap; ++i) count_look(looks);
         CHECK(looks == kLookCap);
+        CHECK(look_score(0, 0, 5, 8) == 0);
+        CHECK(look_score(4, 9, 10, 0) == 4);
+        CHECK(look_score(4, 1, 10, 8) == 4);
+        CHECK(look_score(4, 2, 10, 8) == 6);
+        CHECK(look_score(kLookCap, 9, 10, 8) == kLookCap + 2);
+        std::vector<uint8_t> hits;
+        const auto mark = [&](const std::vector<int>& rows, uint64_t now) {
+            hits.resize(rows.size());
+            return mark_prompt_hits(rows, 2, now, hits.data());
+        };
+        CHECK(mark({2, 0, 1, 3}, 17) == 20);
+        CHECK(hits == std::vector<uint8_t>({1, 0, 1, 1}));
+        CHECK(mark({0, 1, 0, 1}, 20) == 21);
+        CHECK(hits == std::vector<uint8_t>({0, 1, 0, 1}));
+        CHECK(mark({0, 0, 0, 0}, 22) == 22);
+        CHECK(hits == std::vector<uint8_t>({0, 0, 0, 0}));
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
         CHECK(halvings == 10);
@@ -979,6 +1138,26 @@ int main() {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
         CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
+    }
+    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
+        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
+        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
+        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
+        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
+        CHECK(b0 == 2150 * MiB);
+        CHECK(b1 == base_peer);
+        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
+        // while keeping acc_keep intact, and growth above base_peer stays blocked.
+        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
+        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
+        // Prefill keep adds to both acc_keep and grow_keep without double counting.
+        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
+        CHECK(b_pf == 1950 * MiB);
+        // Extreme shortage yields 0.
+        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
 
     if (g_fail) return 1;

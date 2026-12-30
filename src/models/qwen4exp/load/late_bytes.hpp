@@ -18,11 +18,13 @@ struct LateAsk {
     int64_t k = 0;               ///< the routed experts a token reads
     int64_t max_cells = 0;       ///< the main session's cells (its first QSA state's)
     bool serve = false;
+    bool slot0_is_solo = false;
     bool one_card = true;        ///< the card holds the head and captures one solo window graph set
     bool elastic_kv = false;     ///< elastic KV can shrink the cache tail on demand (wide sampler via graph_room)
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
+    bool gdn_fold = false;       ///< the batch windows fold the GDN commit (Verifier::fold_rule)
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
     uint64_t pinned = 0;         ///< the host bytes locked after the cache (pinned_after_cache)
@@ -65,5 +67,9 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
 /// and the other slots' block-drafter rings of `ring_set` bytes each (0: no block drafter on the batch windows), in whole
 /// granules of `gran`. Counted beside `LateBytes::first`.
 uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran);
+
+/// TP start and first use together. Room is what remains after the reserve and all aligned expert slots.
+uint64_t tensor_runtime_bytes(const LateAsk& a, int rows, uint64_t graphs, int batch, uint64_t ring_set,
+                              uint64_t gran, int64_t room);
 
 }  // namespace basalt::models::qwen4exp::generate

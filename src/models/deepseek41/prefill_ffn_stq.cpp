@@ -482,6 +482,19 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
             return false;
     }
+    struct PromptFill {
+        core::ExpertTier* tier;
+        cudaStream_t stream;
+        ~PromptFill() { if (tier) tier->finish_retained(stream, false); }
+    } fill{nullptr, copy_};
+    std::vector<uint8_t*> retained;
+    if (file_stride_ && tier_ && m_.cards() == 1 && m_.sessions() == 1) {
+        std::vector<int> counts(NE);
+        for (int e = 0; e < NE; ++e) counts[e] = (int) by[e].size();
+        fill.tier = tier_;
+        const auto& host = m_.prompt_host();
+        retained = tier_->retain_prompt(tl, counts, host.ring, host.slot * (size_t) host.ring_pieces, m_.batch_rows() * K);
+    }
     size_t issued = 0, ready = 0, consumed = 0;
     std::vector<core::FileReads::Blob> reads;
     auto issue = [&]() {
@@ -730,11 +743,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
             }
             gstart[(size_t) ng] = row_cur;
-            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
+            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[(size_t) g0]) {
-                    if (n_gu >= 32) {
+                    if (n_gu >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
                         return false;
                     }
@@ -748,7 +762,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
                 }
                 if (!ddone[(size_t) g0]) {
-                    if (n_d >= 32) {
+                    if (n_d >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ down rates in prefill batch";
                         return false;
                     }
@@ -841,6 +855,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         } else if (ae.pre_slot >= 0 && (size_t) ae.pre_slot < stq_pre_blobs_.size()) {
             blob_dev = stq_pre_blobs_[(size_t) ae.pre_slot];
         } else {
+            if (!retained.empty() && retained[e] && !ae.file_blob) {
+                err = "deepseek41: retained expert has no file input";
+                return false;
+            }
             Stage& B = stage_[stq_stage_seq_++ & 1];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
@@ -861,7 +879,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     ready = issued;
                     if (!issue()) return false;
                 }
-                cudaError_t rc = cudaMemcpyAsync(B.blobs, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                auto* destination = !retained.empty() && retained[e] ? retained[e] : B.blobs;
+                cudaError_t rc = cudaMemcpyAsync(destination, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                blob_dev = destination;
                 if (ae.early) {
                     if (--early == 0) for (size_t b = 0; b < reserved && rc == cudaSuccess; ++b)
                         if (file_free_[b]) rc = cudaEventRecord(file_free_[b], copy_);
@@ -882,7 +902,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             }
             cudaEventRecord(B.copied, copy_);
-            blob_dev = B.blobs;
+            if (!blob_dev) blob_dev = B.blobs;
         }
         if (ne <= kStqFusedRows) {
             if (ae.pre_slot >= 0 && (size_t) ae.pre_slot < stq_pre_ready_.size())

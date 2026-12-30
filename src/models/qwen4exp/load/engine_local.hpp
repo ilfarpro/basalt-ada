@@ -67,8 +67,6 @@ struct Drive {
     basalt::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
-    /// The routing trace: written once per layer from the calling thread, so it needs no lock.
-    std::FILE* routing = nullptr;
 };
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
 /// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.
@@ -167,14 +165,7 @@ struct TpPeer {
     // Persistent worker thread for Rank 1 prefill
     JobRunner pf_runner;
 
-    ~TpPeer() {
-        if (sync_ready) {
-            basalt::kernels::tp_sync_free(dec_sync);
-            basalt::kernels::tp_sync_free(pf_sync);
-            sync_ready = false;
-        }
-        if (head_xfer != nullptr) cudaFreeHost(head_xfer);
-    }
+    ~TpPeer();
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the
