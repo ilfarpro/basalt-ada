@@ -917,4 +917,77 @@ void native_mxfp8_mmvq_pair(const void* w0, const void* w1, const void* x_q8_1, 
     launch<46>(w1, x_q8_1, y1, n_in, n_out, ncols, stream);
 }
 
+namespace {
+/// Listed MXFP8 rows: 16 warps, 16 rows/block, reproducing the exact (c0+c2)+(c1+c3) / 8-warp-group reduction tree.
+__global__ void __launch_bounds__(512) mx_mxfp8_rows_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                            int n_in, const int* __restrict__ list,
+                                                            const int* __restrict__ count, int cap, float* __restrict__ Y) {
+    __shared__ float s_part[8 * 16 * 17];
+    pdl_launch_dependents();
+    pdl_wait();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int c = (int) blockIdx.y, row0 = (int) blockIdx.x * 16;
+    if (row0 >= count[c]) return;
+    const int tid = (int) threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wp_lo = wp & 7, wp_hi = wp >> 3, nb = n_in / 32;
+    const int64_t rb = row_bytes<46>(n_in), xw = (int64_t) nb * 9;
+    const int* row_list = list + (int64_t) c * cap;
+    const uint8_t* wra = W + (int64_t) row_list[row0 + g] * rb;
+    const uint8_t* wrb = W + (int64_t) row_list[row0 + 8 + g] * rb;
+    const uint32_t* xc = X + (int64_t) c * xw;
+    float acc[2][4] = {};
+    constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto ld_nc = [](const void* p) -> uint32_t { uint32_t v; asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p)); return v; };
+#pragma unroll 4
+    for (int m = 0; m < (nb + 15) / 16; ++m) {
+        const int u = wp + 16 * m;
+        if (u >= nb) break;
+        const int s = m & 1;
+        const uint8_t *ba = wra + (u >> 2) * kMxBlock, *bb = wrb + (u >> 2) * kMxBlock;
+        const uint8_t *qa = ba + 4 + 32 * (u & 3) + 4 * t, *qb = bb + 4 + 32 * (u & 3) + 4 * t;
+        const uint32_t wa0 = ld_nc(qa), wa1 = ld_nc(qa + 16), wb0 = ld_nc(qb), wb1 = ld_nc(qb + 16);
+        const uint32_t a0[4] = {mxmma::e4m3x2_half2(wa0), mxmma::e4m3x2_half2(wb0), mxmma::e4m3x2_half2(wa0 >> 16), mxmma::e4m3x2_half2(wb0 >> 16)};
+        const uint32_t a1[4] = {mxmma::e4m3x2_half2(wa1), mxmma::e4m3x2_half2(wb1), mxmma::e4m3x2_half2(wa1 >> 16), mxmma::e4m3x2_half2(wb1 >> 16)};
+        const float dwa = mxmma::ue8m0_f32(__ldg(ba + (u & 3))), dwb = mxmma::ue8m0_f32(__ldg(bb + (u & 3)));
+        const uint32_t q0 = g == 0 ? __ldg(xc + 9 * u + 1 + t) : 0u;
+        const uint32_t q1 = g == 0 ? __ldg(xc + 9 * u + 5 + t) : 0u;
+        const float d0 = t == 0 ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(xc + 9 * u)))) : 0.0f;
+        uint32_t b00, b01, b10, b11;
+        mxmma::s8x4_half2(q0, b00, b01);
+        mxmma::s8x4_half2(q1, b10, b11);
+        float c0[4];
+        mxmma::mma_f16_k16(c0, a0, b00, b01, kZero);
+        mxmma::mma_f16_k16(c0, a1, b10, b11, c0);
+        acc[s][0] = __fmaf_rn(__fmul_rn(d0, dwa), c0[0], acc[s][0]);
+        acc[s][2] = __fmaf_rn(__fmul_rn(d0, dwb), c0[2], acc[s][2]);
+    }
+    if (t == 0) {
+        s_part[g * 17 + wp_hi * 8 + wp_lo] = __fadd_rn(acc[0][0], acc[1][0]);
+        s_part[(8 + g) * 17 + wp_hi * 8 + wp_lo] = __fadd_rn(acc[0][2], acc[1][2]);
+    }
+    __syncthreads();
+    if (tid < 16) {
+        const float* p = s_part + tid * 17;
+        float wv[8];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) wv[w] = __fadd_rn(p[w], p[8 + w]);
+        const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
+        const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
+        Y[(int64_t) c * cap + row0 + tid] = __fadd_rn(r0, r1);
+    }
+#else
+    (void) W; (void) X; (void) n_in; (void) list; (void) count; (void) cap; (void) Y;
+    __trap();
+#endif
+}
+}  // namespace
+
+void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
+                            int ncols, float* y, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || cap <= 0 || cap % 16 != 0 || ncols <= 0)
+        throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
+    launch_pdl(mx_mxfp8_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (cudaStream_t) stream,
+               (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+}
+
 }  // namespace basalt::kernels

@@ -370,7 +370,8 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
 #if BASALT_CUDA_CC < 90
-    if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows >= 2048 || ncols > 32)) {
+    // The MMA path copies q8_1 blocks with cp16z. The smaller tiles need only four-byte alignment.
+    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows >= 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
@@ -385,7 +386,8 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
         return;
     }
 #else
-    if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+    // The MMA path copies q8_1 blocks with cp16z. The smaller tiles need only four-byte alignment.
+    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);

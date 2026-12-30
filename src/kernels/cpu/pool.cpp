@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
@@ -180,6 +181,15 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
+    if (!topo_.is_hybrid && n_ > 1) {
+        std::vector<int> allowed = topo_.worker_cores;
+        if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
+        const int hcpu = basalt::platform::current_cpu();
+        const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
+                                                basalt::platform::cpu_l3_groups(), allowed);
+        for (size_t i = 0; i < plan.size(); ++i)
+            (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
+    }
 }
 
 ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
@@ -314,8 +324,9 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(parked_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again",
@@ -329,10 +340,11 @@ void ExpertPool::wait_done(int n) {
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(d)) {                                       // progress restarts the clock
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
@@ -344,8 +356,9 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::wait_ready(int e) {
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
@@ -415,7 +428,7 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
         int flo = 0, fhi = 0, dlo = 0, dhi = 0;
         group_rows(g, n_groups_, (int) f.n_ff, flo, fhi);
         group_rows(g, n_groups_, (int) f.n_embd, dlo, dhi);
-        add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);
+        if (f.relu2_cap <= 0.f) add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);   // gateless: no gate rows
         add(g, blob + f.up_off + (size_t) flo * f.up_row, (uint64_t) (fhi - flo) * f.up_row);
         add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
     }
@@ -508,6 +521,7 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
 
 void ExpertPool::help_until_ready(int e, int mine, uint32_t epoch, const uint8_t* down, size_t down_bytes) {
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     const uint32_t gu_tasks = (uint32_t) (fused_n_ * group_gu_parts_);
     bool loaded = false;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
@@ -526,7 +540,7 @@ void ExpertPool::help_until_ready(int e, int mine, uint32_t epoch, const uint8_t
             loaded = true;
             continue;
         }
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the grouped batch did "
                                  "not finish (%u of %d tasks done) - stopping the engine so the server can start it again",
@@ -678,6 +692,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         }
         int help_e = e + 1;
         for (int t = 0; t < j.nt; ++t) {
+            YieldSpin spin(kYieldEvery);
             while (eb.g_state[t].load(std::memory_order_acquire) != 2 ||
                    eb.u_state[t].load(std::memory_order_acquire) != 2) {
                 bool helped = false;
@@ -687,7 +702,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                         helped = prep_one(help_e, false, ht) || prep_one(help_e, true, ht);
                     if (!helped) ++help_e;
                 }
-                if (!helped) basalt::platform::cpu_relax();
+                if (!helped) spin();
             }
         }
         if (stq_pair_supported(jf.gu_type))

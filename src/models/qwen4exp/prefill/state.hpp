@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/cpu_rows.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <atomic>
@@ -94,17 +95,14 @@ struct Prefill::Impl {
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, pair_host, cnt, off;
-    // The CPU share of a small chunk's experts: the layer's normalized activations and the pool's output rows (pinned),
-    // the pool's per-token activations and jobs, the stream and events that bring the activations to the host, and the
-    // running per-expert costs the share is balanced from.
-    float *cpu_x = nullptr, *cpu_rows = nullptr;
-    size_t cpu_x_n = 0, cpu_rows_n = 0;
+    // The pinned inputs are free for CPU results once every selected row has been quantized.
+    float* cpu_rows = nullptr;
+    size_t cpu_rows_n = 0;
+    CpuInputRows cpu_inputs;
     std::vector<uint8_t> cpu_nact;
     std::vector<kernels::cpu::ActQ> cpu_actq;
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
-    std::vector<char> cpu_need;
     cudaStream_t cpu_s = nullptr;
-    cudaEvent_t cpu_ev_in = nullptr, cpu_ev_x = nullptr, cpu_gev[2] = {};
     // The share of the routed (layer, expert) pairs the CPU computes: a pair is on the CPU when a fixed hash of
     // it is under share * 2^64 (cpu_experts.cpp). Fixed, not timing-driven, and keyed on the pair alone, not on
     // any chunk's row counts: the CPU and the GPU round differently, so a share that moved with timing would

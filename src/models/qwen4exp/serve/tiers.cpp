@@ -462,7 +462,7 @@ bool Engine::xq_round() {
     ahead_ready_ = false;
     const auto& swaps = ranked_swaps_;
     xq.clear();
-    size_t n_noplace = 0;
+    size_t n_noplace = 0, n_novictim = 0, n_nomargin = 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (peer_excl) {
         xq_taken_.assign(host_res.size(), 0);
@@ -485,9 +485,11 @@ bool Engine::xq_round() {
                 if (host_res[k] < 0 || src.has_resident(s.lout, e) || xq_taken_[k]) continue;
                 if (best < 0 || u_out[e] < u_out[best]) best = e;
             }
-            const bool gain_ok = best >= 0 && (s.lag_promo ? (u_out[best] < u_in)
-                                                           : (u_in - kPromoteMargin >= u_out[best] + 1.5f));
-            if (!gain_ok) return true;
+            if (best < 0) { ++n_novictim; return true; }
+            if (!(s.lag_promo ? (u_out[best] < u_in) : (u_in - kPromoteMargin >= u_out[best] + 1.5f))) {
+                ++n_nomargin;
+                return true;
+            }
             xq_taken_[(size_t) s.lout * (size_t) g.n_expert + (size_t) best] = 1;
             s.out = best;
         }
@@ -559,6 +561,11 @@ bool Engine::xq_round() {
     }
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
+    if ((n_noplace || n_novictim || n_nomargin) && basalt::core::diagnostics().decode_timing)
+        basalt::log::info("basalt serve", "adaptive round: %lld swaps queued, %lld deferred (no free RAM place), "
+                                         "%lld skipped (no eligible victim), %lld rejected (victim margin)",
+                          (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
+                          (long long) n_nomargin);
     if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;

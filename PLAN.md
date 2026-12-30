@@ -11,7 +11,7 @@ Scheduled work for `basalt-ada`. Keep short and concise; completed work and ever
 
 ## Baseline
 
-- **Upstream:** `v0.8.0` (`bb70ebecd`, 598 commits since `v0.7.3`) merged into `main` (`84df8253e`, PR #4); the `sm_89` suites are green on it (see Tests below). `upstream/main` is `233` commits ahead of `HEAD` on local refs (no fetch) — next sync due.
+- **Upstream:** `v0.8.0` (`bb70ebecd`, 598 commits since `v0.7.3`) merged into `main` (`84df8253e`, PR #4); the `sm_89` suites are green on it (see Tests below). Clean sync branch `sync/v0.9.0-clean` merges upstream tag `v0.9.0` (`e013a79b3`) onto `origin/main` (`a232dbb77`, including PR #14 and PR #15), preserving fork optimizations and resolving all audited `--ours` / kernel / STQ / `sm_89` issues; not pushed/merged yet (needs `nvcc` build + `ctest` on an `sm_89` box). `upstream/main` has moved on — next sync after validating `v0.9.0`.
 - **2-GPU baseline (`5e27805f6`, EPYC 7443 8-ch `109.3 GB/s` RAM, 4080 SUPER `320 W` + 5060 Ti `180 W`, `--kv int8 --max-context 204800`, `-p 16384 -t conv,struct,prose -r 2 --seed 7`):**
   - `UD-Q4_K_XL` (`3061` main + `5117` peer = `8178` GPU / `33%`, `0` SSD): `pp16384` `4739 tok/s` (`4510 / 4957`), `conv` `134.3 tok/s` (`18.31 ms/w`), `struct` `277.1 tok/s` (`27.97 ms/w`, `T8 24.02 ms`), `prose` `127.9 tok/s` (`17.37 ms/w`).
   - `UD-Q6_K_XL` (`2134` main + `3582` peer = `5716` GPU / `23%`, `0` SSD): `pp16384` `3526 tok/s` (`3422 / 3630`), `conv` `103.6 tok/s` (`22.39 ms/w`), `struct` `184.3 tok/s` (`42.00 ms/w`, `T8 38.17 ms`), `prose` `103.3 tok/s` (`20.85 ms/w`).

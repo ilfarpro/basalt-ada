@@ -296,12 +296,12 @@ void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStrea
 
 bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
     if (type == 46) {
-        if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
+        if (n_tokens < 1) throw std::invalid_argument("wo_a_grouped: tokens");
         kernels::native_mxfp8_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);
         return true;
     }
     if (type == 30) {
-        if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
+        if (n_tokens < 1) throw std::invalid_argument("wo_a_grouped: tokens");
         kernels::native_bf16_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);
         return true;
     }

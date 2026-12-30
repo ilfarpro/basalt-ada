@@ -76,9 +76,12 @@ PeerShare::Layer build_peer_layer(int64_t l, const basalt::kernels::cpu::ExpertL
         cudaMemsetAsync(grp + blobs.size() * mmq_gub, 0, MMQ_TAIL, s);
         cudaMemsetAsync(grp_d + blobs.size() * mmq_db, 0, MMQ_TAIL, s);
     };
-    L.act = [native, tail, down_at](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
+    mmq::SwigluForm form;
+    form.scale_gu = mmq_gt == GGML_TYPE_NVFP4;
+    form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
+    L.act = [native, tail, down_at, form](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
         const float* sc = native && tail ? peer_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
-        mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
+        mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n, form);
     };
     return L;
 }
@@ -124,7 +127,9 @@ bool Prefill::Run::Chunk::start_peer_bcast(int64_t l) {
     const bool fused_nat_l = use_mmq_l && lay0.native &&
                              fused::native_supported(lay0.fmt[(size_t) l].gu_type,
                                                      lay0.fmt[(size_t) l].d_type,
-                                                     lay0.fmt[(size_t) l].up_type);
+                                                     lay0.fmt[(size_t) l].up_type,
+                                                     lay0.fmt[(size_t) l].n_embd,
+                                                     lay0.fmt[(size_t) l].n_ff);
     const bool mx8_l = mp_plan.mx8_any && mp_plan.mx8[(size_t) l];
     if (!use_mmq_l || fp4_l || fused_nat_l || mx8_l) return true;
 
