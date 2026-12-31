@@ -566,6 +566,7 @@ private:
     bool any_peer_has(int64_t layer, int64_t expert) const { return peer_owner(layer, expert) >= 0; }
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
+    void drain_peer_pending();
     SwapRankInput rank_input();
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);

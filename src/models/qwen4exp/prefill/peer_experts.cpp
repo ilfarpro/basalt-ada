@@ -89,7 +89,7 @@ PeerShare::Layer build_peer_layer(int64_t l, const basalt::kernels::cpu::ExpertL
 }  // namespace
 
 void Prefill::Run::Chunk::prepare_peers(int64_t layer) {
-    if (!mpp || peer_order.empty() || layer < LB || layer >= LE) return;
+    if (!mpp || peer_order.empty() || layer < c_lb || layer >= c_le) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const int gt = lay.native ? lay.fmt[(size_t) layer].gu_type : 42;
     const int dt = lay.native ? lay.fmt[(size_t) layer].d_type : 42;
@@ -243,7 +243,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         peer_active[p] = 1;
     }
 
-    if (stream_all && l + 1 < LE) chunk.prepare_peers(l + 1);
+    if (stream_all && l + 1 < chunk.c_le) chunk.prepare_peers(l + 1);
     return true;
 }
 

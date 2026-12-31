@@ -132,8 +132,12 @@ public:
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
     void release_reduce();
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
-    /// their copies go on while the main card reads the layer's attention. `run` then takes the same experts, in order.
+    /// their copies go on while the main card reads the layer's attention. `run` reuses matching prepared groups and
+    /// re-stages any differing group.
     void prepare(const Layer& L, const std::vector<Expert>& experts);
+    /// Discards any prepared groups not consumed by `run` and waits for their staging copies to finish,
+    /// so subsequent runs or peer residency changes start from a clean staging state.
+    void discard_prepared();
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream` (or on `input_ready_event` when
     /// provided, allowing overlap with subsequent work on `main_stream` that does not modify x, w_main, or dst); the
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row), or in

@@ -116,7 +116,7 @@ bool Prefill::Run::Chunk::start_stream() {
         peer_owner.assign((size_t) g.n_layers, std::vector<int8_t>((size_t) NE_l, -1));
         peer_order.assign((size_t) g.n_layers, std::vector<std::vector<int32_t>>(P));
         const MmqPlan& mp_plan = mmq_plan();
-        for (int64_t l = LB; l < LE; ++l) {
+        for (int64_t l = c_lb; l < c_le; ++l) {
             const bool use_mmq_l = mp_plan.any && mp_plan.layer[(size_t) l];
             const bool fp4_l = use_mmq_l && lay0.native && lay0.fmt[(size_t) l].gu_type == GGML_TYPE_NVFP4 &&
                                lay0.fmt[(size_t) l].d_type == GGML_TYPE_NVFP4 && lay0.fmt[(size_t) l].tail != 0 &&
@@ -124,7 +124,9 @@ bool Prefill::Run::Chunk::start_stream() {
             const bool fused_nat_l = use_mmq_l && lay0.native &&
                                      fused::native_supported(lay0.fmt[(size_t) l].gu_type,
                                                              lay0.fmt[(size_t) l].d_type,
-                                                             lay0.fmt[(size_t) l].up_type);
+                                                             lay0.fmt[(size_t) l].up_type,
+                                                             lay0.fmt[(size_t) l].n_embd,
+                                                             lay0.fmt[(size_t) l].n_ff);
             const bool mx8_l = mp_plan.mx8_any && mp_plan.mx8[(size_t) l];
             if (!use_mmq_l || fp4_l || fused_nat_l || mx8_l) continue;
 
@@ -273,7 +275,7 @@ bool Prefill::Run::Chunk::start_stream() {
             }
         });
     }
-    if (stream_all && mpp != nullptr && LB < LE) prepare_peers(LB);
+    if (stream_all && mpp != nullptr && c_lb < c_le) prepare_peers(c_lb);
     return true;
 }
 

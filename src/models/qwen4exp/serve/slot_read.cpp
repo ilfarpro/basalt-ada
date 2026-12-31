@@ -72,6 +72,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    drain_peer_pending();
     // The residency invariant, log-only and one host pass per chunk (a split read re-enters slot_read per chunk):
     // every entry is home (a slot below its card's live count) or kNotResident, each side's rows checked against
     // its own card's live count (host_res is one table; a side holds rows [lb, le) x n_expert).  Below
@@ -490,6 +491,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         (void) cudaGetLastError();
         apply_pending(true);
         if (!xq_drain()) { e = "an adaptive refill failed"; ok = false; return; }
+        drain_peer_pending();
         read_no_split_ = false;
         make_view(view, b);
         viewed = true;

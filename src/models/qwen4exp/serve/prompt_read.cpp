@@ -582,6 +582,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 // the adaptive tier's copies in flight land before the read starts, as on the loan path
                 rt_.ba_join();
                 if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
+                rt_.drain_peer_pending();
                 // an earlier part of this prompt was read alone with a loan out: it goes back, table and all
                 if (!p.lent.empty()) {
                     if (!refill_one(p, e)) return false;
@@ -639,6 +640,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
             rt_.ba_join();   // no adaptive copy lands in a slot it moves
             if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
+            rt_.drain_peer_pending();
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }

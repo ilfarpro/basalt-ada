@@ -185,6 +185,14 @@ struct Prefill::Run::Chunk {
     MultiPeerPrefill* const mpp = (m.mp && m.peer_share && !expert_steps && T <= m.mp->T_max && mmq_plan().any &&
                                    !fused_layout((size_t) T, m.src != nullptr) && !fp4_every_layer() &&
                                    !mmq_plan().mx8_any) ? m.mp.get() : nullptr;
+    struct PeerPrepareGuard {
+        MultiPeerPrefill* mp;
+        ~PeerPrepareGuard() noexcept {
+            if (!mp) return;
+            for (auto& c : mp->cards)
+                if (c.share) c.share->discard_prepared();
+        }
+    } peer_prepare_guard{mpp};
     std::vector<std::vector<int8_t>> peer_owner;                // [n_layers][n_expert]: -1 main, 0..P-1 peer
     std::vector<std::vector<std::vector<int32_t>>> peer_order;  // [n_layers][P]: ordered expert ids for PeerShare
     bool peer_bcast_started = false;

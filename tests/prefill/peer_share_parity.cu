@@ -346,6 +346,7 @@ int main() {
                                 dd.stage_bufs, deep.stage_capacity(), (int) deep_active, cpu_copy_same ? "exact" : "DIFFER", dmax_abs, dmax_rel);
                     if (!deep_active || !cpu_copy_same || dmax_rel > 1e-5) ++fail;
                 }
+                check_prepare_recovery(dd, Lz, ex, blobs, g.bytes, g.stride, dx, dw, ddst, dacc, got_acc, st, fail);
                 cudaFreeHost(h_cpu_in);
                 cudaFree(dscratch_q8);
                 cudaStreamDestroy(st_cpu);
