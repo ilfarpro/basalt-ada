@@ -123,10 +123,18 @@ struct PeerShare::Impl {
     uint64_t launch = 0;
     int next_sb = 0;
     cudaError_t err = cudaSuccess;          // the worker's last error, read after `drain`
-    // groups of the next run staged by `prepare`: how many, their staging buffer indices, their blobs
+    // groups of the next run staged by `prepare`: their staging buffer indices, blobs, and layer format
+    struct PreparedGroup {
+        int sb = 0;
+        std::vector<std::pair<const uint8_t*, bool>> blobs;
+    };
     int prepared = 0;
-    std::vector<int> prepared_sb;
-    std::vector<const uint8_t*> prepared_blobs;
+    int prepared_gu_type = -1, prepared_up_type = -1, prepared_d_type = -1;
+    size_t prepared_up_at = 0, prepared_gu_stride = 0, prepared_down_off = 0, prepared_d_stride = 0;
+    size_t prepared_blob_bytes = 0, prepared_stride = 0;
+    bool prepared_zero_copy = false;
+    bool prepared_custom_stage = false;
+    std::vector<PreparedGroup> prepared_groups;
     std::vector<uint32_t> tok_stamp;
     uint32_t tok_gen = 0;
 

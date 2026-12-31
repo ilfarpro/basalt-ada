@@ -57,6 +57,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             run.m.history_busy = false;
             if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
             if (run.m.dq_s != nullptr) drain(run.m.dq_s);
+            if (run.m.mp != nullptr) {
+                if (run.m.mp->s_bcast != nullptr) drain(run.m.mp->s_bcast);
+                if (run.m.mp->s_upload != nullptr) drain(run.m.mp->s_upload);
+                for (auto& c : run.m.mp->cards)
+                    if (c.share) c.share->discard_prepared();
+            }
             if (const cudaError_t last = cudaGetLastError(); last != cudaSuccess) {
                 try {
                     if (run.err.empty()) run.err = std::string("prefill: ") + cudaGetErrorString(last);

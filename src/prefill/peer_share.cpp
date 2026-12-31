@@ -259,24 +259,44 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
 void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
     Impl& m = *m_;
     m.prepared = 0;
-    m.prepared_sb.clear();
-    m.prepared_blobs.clear();
+    m.prepared_groups.clear();
     const bool zc = m.use_zero_copy(L, (size_t) m.d.launch_experts);
+    m.prepared_gu_type = L.gu_type;
+    m.prepared_up_type = L.up_type;
+    m.prepared_d_type = L.d_type;
+    m.prepared_up_at = L.up_at;
+    m.prepared_gu_stride = L.gu_stride;
+    m.prepared_down_off = L.down_off;
+    m.prepared_d_stride = L.d_stride;
+    m.prepared_blob_bytes = L.blob_bytes;
+    m.prepared_stride = L.stride;
+    m.prepared_zero_copy = zc;
+    m.prepared_custom_stage = static_cast<bool>(L.stage);
     const std::vector<std::pair<size_t, size_t>> cut = cut_groups(experts, m.d.launch_experts, ram_per_buf(m.d), zc);
     const int n_sb = m.active_stage_bufs();
     for (size_t k = 0; k < cut.size() && m.prepared < n_sb; ++k, ++m.prepared) {
         const auto [i0, i1] = cut[k];
         std::vector<std::pair<const uint8_t*, bool>> blobs;
-        for (size_t i = i0; i < i1; ++i) {
+        for (size_t i = i0; i < i1; ++i)
             blobs.emplace_back(experts[i].blob, experts[i].on_peer);
-            m.prepared_blobs.push_back(experts[i].blob);
-        }
         const int sb = m.next_sb;
         m.next_sb = (m.next_sb + 1) % n_sb;
-        m.prepared_sb.push_back(sb);
+        m.prepared_groups.push_back(Impl::PreparedGroup{sb, blobs});
         Impl* w = &m;
         m.post([w, L, blobs = std::move(blobs), sb] { w->stage_group(L, blobs, sb); });
     }
+}
+
+void PeerShare::discard_prepared() {
+    if (!m_) return;
+    Impl& m = *m_;
+    const bool had = m.prepared > 0 || !m.prepared_groups.empty();
+    m.prepared = 0;
+    m.prepared_groups.clear();
+    if (!had) return;
+    m.drain();
+    const core::OnDevice od(m.peer);
+    if (m.s_stage) (void) cudaStreamSynchronize(m.s_stage);
 }
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
@@ -284,8 +304,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                     void* input_ready_event) {
     Impl& m = *m_;
     const Dims& d = m.d;
+    std::vector<Impl::PreparedGroup> prep_groups = std::move(m.prepared_groups);
+    m.prepared_groups.clear();
     int prepared = m.prepared;
     m.prepared = 0;
+    const int orig_stage_count = m.stage_count;
     m.last_host_reduce = false;
     if (reduce) reduce->active = false;
     if (d.shared_input != (shared_in != nullptr)) {
@@ -299,11 +322,6 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         err = "peer share: a layer does not fit the share's buffers";
         return false;
     }
-    for (size_t i = 0; i < m.prepared_blobs.size() && prepared > 0; ++i)
-        if (i >= experts.size() || experts[i].blob != m.prepared_blobs[i]) {
-            err = "peer share: the experts differ from the prepared ones";
-            return false;
-        }
     // the groups and their launches: this layer's table set, rows launch by launch in expert order
     const int s = m.set;
     m.set ^= 1;
@@ -332,6 +350,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
          (all_pairs && m.d_acc_bytes < acc_bytes))) {
         m.free_extra_stage();
         prepared = 0;
+        prep_groups.clear();
     }
     int64_t launch_cap = d.launch_rows;
     if (d.reduce_primary && n_tokens > 0 && !gcuts.empty()) {
@@ -411,6 +430,45 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     }
     const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes);
     const int nonreduce_bufs = (!use_reduce && r > 0) ? m.ensure_nonreduce_out() : d.bufs;
+    if (m.stage_count < orig_stage_count) {
+        prepared = 0;
+        prep_groups.clear();
+    }
+    const bool layer_matches = prepared > 0 && !prep_groups.empty() &&
+                               L.gu_type == m.prepared_gu_type && L.up_type == m.prepared_up_type &&
+                               L.d_type == m.prepared_d_type && L.up_at == m.prepared_up_at &&
+                               L.gu_stride == m.prepared_gu_stride && L.down_off == m.prepared_down_off &&
+                               L.d_stride == m.prepared_d_stride && L.blob_bytes == m.prepared_blob_bytes &&
+                               L.stride == m.prepared_stride && zc == m.prepared_zero_copy &&
+                               static_cast<bool>(L.stage) == m.prepared_custom_stage;
+    std::vector<uint8_t> group_reused(groups.size(), 0);
+    bool any_reused = false;
+    if (layer_matches) {
+        const size_t limit = std::min(groups.size(), prep_groups.size());
+        for (size_t gi = 0; gi < limit; ++gi) {
+            const auto& pg = prep_groups[gi];
+            const Group& g = groups[gi];
+            if (pg.sb < 0 || pg.sb >= m.stage_count || g.i1 - g.i0 != pg.blobs.size()) continue;
+            bool same = true;
+            for (size_t q = 0; q < pg.blobs.size(); ++q) {
+                if (experts[g.i0 + q].blob != pg.blobs[q].first ||
+                    experts[g.i0 + q].on_peer != pg.blobs[q].second) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                group_reused[gi] = 1;
+                any_reused = true;
+            }
+        }
+    }
+    if (!any_reused) {
+        prepared = 0;
+        prep_groups.clear();
+    } else {
+        prepared = (int) prep_groups.size();
+    }
     if (use_reduce) {
         reduce->active = true;
         m.ensure_extra_stage(prepared);
@@ -477,18 +535,22 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     std::vector<std::vector<std::pair<const uint8_t*, bool>>> blobs(groups.size());
     const int n_sb = m.active_stage_bufs();
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-        if ((int) gi < prepared) {
-            sbs[gi] = m.prepared_sb[gi];
+        if (gi < prep_groups.size()) {
+            sbs[gi] = prep_groups[gi].sb;
         } else {
             sbs[gi] = m.next_sb;
             m.next_sb = (m.next_sb + 1) % n_sb;
-            for (size_t i = groups[gi].i0; i < groups[gi].i1; ++i) blobs[gi].emplace_back(experts[i].blob, experts[i].on_peer);
+        }
+        if (!group_reused[gi]) {
+            for (size_t i = groups[gi].i0; i < groups[gi].i1; ++i)
+                blobs[gi].emplace_back(experts[i].blob, experts[i].on_peer);
         }
     }
     Impl* w = &m;
     m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, nonreduce_bufs, w_count, acc_dst, host_acc, host_acc_bf16,
             host_slice_rows, host_slice_events, host_slice_count, hxq_src, hw_src, ev_xq_use, dst, r, nb, tok, pair,
-            bounds, prepared, groups = std::move(groups), sbs = std::move(sbs), blobs = std::move(blobs)] {
+            bounds, group_reused = std::move(group_reused), groups = std::move(groups), sbs = std::move(sbs),
+            blobs = std::move(blobs)] {
         Impl& m = *w;
         const Dims& d = m.d;
         const cudaStream_t mr = m.s_rows, ps = m.s_prod, so = m.s_out;
@@ -513,7 +575,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const Group& g = groups[gi];
             const int sb = sbs[gi];
-            if ((int) gi >= prepared) m.stage_group(L, blobs[gi], sb);
+            if (!group_reused[gi]) m.stage_group(L, blobs[gi], sb);
             const core::OnDevice od(m.peer);
             if (!g.launches.empty()) m.note_err(cudaStreamWaitEvent(ps, m.ev_staged[sb], 0));
             for (const Cut& l : g.launches) {

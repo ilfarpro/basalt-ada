@@ -171,3 +171,64 @@ Err compare(const std::vector<float>& a, const std::vector<float>& b, const Rout
         }
     return r;
 }
+
+void check_prepare_recovery(const basalt::prefill::PeerShare::Dims& base_d, const basalt::prefill::PeerShare::Layer& Lz,
+                            const std::vector<basalt::prefill::PeerShare::Expert>& ex,
+                            const std::vector<std::vector<uint8_t>>& blobs, size_t blob_bytes, size_t blob_stride,
+                            const float* dx, const float* dw, float* ddst, float* dacc,
+                            const std::vector<float>& got_acc, cudaStream_t st, int& fail) {
+    basalt::prefill::PeerShare::Dims dd = base_d;
+    dd.stage_bufs = 3;
+    basalt::prefill::PeerShare rec;
+    std::string err;
+    if (!rec.open(0, 1, dd, err)) throw std::runtime_error(err);
+    auto check_acc = [&](const char* label) {
+        std::vector<float> got_r((size_t) T * N);
+        ck(cudaStreamSynchronize(st), label);
+        cudaMemcpy(got_r.data(), dacc, got_r.size() * 4, cudaMemcpyDeviceToHost);
+        double rmax = 0;
+        for (int t = 0; t < T; ++t) {
+            double nrm = 0;
+            for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+            for (int c = 0; c < N; ++c)
+                rmax = std::max(rmax, std::fabs((double) got_r[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]) /
+                                          std::max(nrm, 1e-30));
+        }
+        std::printf("peer share %s: max rel %.3g\n", label, rmax);
+        if (rmax > 1e-5) ++fail;
+    };
+    auto run_full = [&](const char* label) {
+        cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+        basalt::prefill::PeerShare::Reduce red_r{dw, (int64_t) T * K, dacc, false};
+        if (!rec.run(Lz, dx, T, ex, ddst, st, err, &red_r)) throw std::runtime_error(err);
+        if (!rec.join(st, err)) throw std::runtime_error(err);
+        check_acc(label);
+    };
+    // 1. Stale prepare with reversed expert order followed by run().
+    std::vector<basalt::prefill::PeerShare::Expert> ex_rev(ex.rbegin(), ex.rend());
+    rec.prepare(Lz, ex_rev);
+    run_full("stale-prepare");
+    // 2. Partial per-group mismatch: flip one expert in group 1 from peer to pinned host copy.
+    std::vector<basalt::prefill::PeerShare::Expert> ex_diff = ex;
+    const size_t flip = std::min<size_t>((size_t) dd.launch_experts, ex_diff.size() - 1);
+    uint8_t* h_flip = nullptr;
+    ck(cudaHostAlloc((void**) &h_flip, blob_stride, cudaHostAllocPortable), "h_flip");
+    std::memcpy(h_flip, blobs[flip].data(), blob_bytes);
+    ex_diff[flip].blob = h_flip;
+    ex_diff[flip].on_peer = false;
+    rec.prepare(Lz, ex_diff);
+    run_full("partial-diff");
+    cudaFreeHost(h_flip);
+    // 3. Explicit discard_prepared() before run().
+    rec.prepare(Lz, ex_rev);
+    rec.discard_prepared();
+    run_full("discard-prepared");
+    // 4. Fewer groups in run() than prepare(), followed by a full run().
+    rec.prepare(Lz, ex);
+    std::vector<basalt::prefill::PeerShare::Expert> ex_one(
+        ex.begin(), ex.begin() + std::min<size_t>((size_t) dd.launch_experts, ex.size()));
+    if (!rec.run(Lz, dx, T, ex_one, ddst, st, err)) throw std::runtime_error(err);
+    if (!rec.join(st, err)) throw std::runtime_error(err);
+    run_full("short-then-full");
+    rec.release_reduce();
+}

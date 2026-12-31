@@ -281,6 +281,19 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
+void Engine::drain_peer_pending() {
+    if (peer.valid()) {
+        peer.apply_pending(true);
+        peer_landing = false;
+    }
+    for (size_t q = 0; q < xpeers.size(); ++q) {
+        if (xpeers[q] && xpeers[q]->valid()) {
+            xpeers[q]->apply_pending(true);
+            xlanding[q] = 0;
+        }
+    }
+}
+
 SwapRankInput Engine::rank_input() {
     std::span<const int32_t> peers;
     if (peer.valid()) {

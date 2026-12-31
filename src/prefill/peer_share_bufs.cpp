@@ -75,6 +75,8 @@ void PeerShare::Impl::free_extra_stage() {
     }
     stage_count = d.stage_bufs;
     next_sb = 0;
+    prepared = 0;
+    prepared_groups.clear();
 }
 
 int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
