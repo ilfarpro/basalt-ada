@@ -16,6 +16,17 @@ bool sync_event(cudaEvent_t ev, const char* what) {
     return true;
 }
 
+enum class EventQuery { Ready, Pending, Error };
+
+EventQuery query_event(cudaEvent_t ev, const char* what) {
+    const cudaError_t e = cudaEventQuery(ev);
+    if (e == cudaSuccess) return EventQuery::Ready;
+    if (e == cudaErrorNotReady) return EventQuery::Pending;
+    basalt::log::error("basalt serve", "%s: %s", what, cudaGetErrorString(e));
+    (void) cudaGetLastError();
+    return EventQuery::Error;
+}
+
 }  // namespace
 
 // Seeds the adaptive tier's usage counts from the routing of the prompt just read, so the first adaptation rounds
@@ -603,13 +614,25 @@ bool Engine::xq_round() {
     return true;
 }
 
-// `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
+// `wait`: block until in-flight worker/DMA copies complete (--reproducible, xq_drain); otherwise poll
+// non-blockingly and return true without advancing xq_stage while copies are still in flight.
 bool Engine::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
-    ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
+    if (ba_job) {
+        if (!wait && !ba_thr.finished()) return true;
+        ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
+    }
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
-    if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
+    if (!nowait) {
+        if (wait) {
+            if (!sync_event(adapt_ev, "adaptive advance sync")) return false;
+        } else {
+            const EventQuery q = query_event(adapt_ev, "adaptive advance query");
+            if (q == EventQuery::Pending) return true;
+            if (q == EventQuery::Error) return false;
+        }
+    }
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
         // A failure after the eviction landings below must drop the round: re-entering stage 1 would

@@ -111,18 +111,17 @@ bool Engine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        // each step lands at its window count, whether or not the copies are done (the window waits for them): which
-        // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
-        // finish would change a row's bits from run to run
-        if (ba_job) {
+        // Under --reproducible each step lands at its fixed window count (waiting for copies); otherwise
+        // poll non-blockingly so in-flight DMA copies never stall the decode window loop.
+        if (ba_job && (o.reproducible || ba_thr.finished())) {
             Host::mark(-1);
             ba_join();
             Host::mark(Host::kAdaptJoin);
         }
-        {
+        if (!ba_job) {
             if (xq_stage != 0) {
                 const int was = xq_stage;
-                ok = xq_advance(true);
+                ok = xq_advance(o.reproducible);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                 // for them while the worker runs them
                 if (ok && was == 1 && xq_stage == 2) {
@@ -140,7 +139,7 @@ bool Engine::round_begin(int running, std::string& e) {
                         ba_job = true;
                     }
                 }
-                acted = true;
+                acted = xq_stage != was;
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
