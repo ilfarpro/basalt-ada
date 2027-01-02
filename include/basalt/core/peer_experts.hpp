@@ -102,6 +102,8 @@ public:
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
+    bool prepare_raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
+    bool submit_raise(std::string& err);
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
@@ -317,6 +319,11 @@ private:
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     bool dma_out_ = false;                            ///< opt-in contiguous DMA D2H into h_out_ instead of SM scatter
     int32_t dma_rows_ = 0;                            ///< rows already queued into h_out_ for the current arm cycle
+    int32_t dma_res_off_ = 0;                         ///< pre-assigned resident row offset in h_out_
+    int32_t dma_fetch_off_ = 0;                       ///< pre-assigned fetched row offset in h_out_
+    int prepared_groups_ = 0;
+    int prepared_rows_ = 0;
+    uint32_t prepared_signal_ = 0;
     std::vector<int32_t> dma_row_map_;                ///< [entry] -> row index in h_out_, or -1
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
@@ -340,7 +347,7 @@ private:
     bool ensure_stq_scratch(std::string& err);
     bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
-                       float* out_override = nullptr);
+                       float* out_override = nullptr, int32_t dma_off = -1);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
     uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
     uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)

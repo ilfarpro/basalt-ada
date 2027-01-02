@@ -620,7 +620,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
     // the room back and a text-only start plans what it always planned minus the room.
     const uint64_t vision_term = vision_room(card, pack_.vision.bytes, tiers_.vision);
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + vision_term;
+    const uint64_t long_margin = d.stq_dq_bytes > 0 ? prefillp::kStqMargin : prefillp::kMargin;
+    r.homes = prompt_room + prefillp::ahead_bytes(d) + long_margin + mod_room + vision_term;
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
     return r;

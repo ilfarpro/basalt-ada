@@ -436,7 +436,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // Ensure all peer shares have finished raising (so dma_row_of is populated) and fetched experts are queued.
     if (multi_peer_async) {
         for (int p = 0; p < n_peers; ++p)
-            if (!sc_->peer_launcher.wait_launched(p, peer_guard.seqs[p], err)) return false;
+            if (!sc_->peer_launcher.wait_planned(p, peer_guard.seqs[p], err)) return false;
     } else if (n_peers == 1) {
         if (!active_peers[0]->run_fetched(err)) return false;
     }
@@ -965,7 +965,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // Ensure all peer shares have finished raising (so dma_row_of is populated) and fetched experts are queued.
     if (multi_peer_async) {
         for (int p = 0; p < n_peers; ++p)
-            if (!sc_->peer_launcher.wait_launched(p, peer_guard.seqs[p], err)) return false;
+            if (!sc_->peer_launcher.wait_planned(p, peer_guard.seqs[p], err)) return false;
     } else if (n_peers == 1) {
         if (!active_peers[0]->run_fetched(err)) return false;
     }
