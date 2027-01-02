@@ -1,5 +1,6 @@
 // src/core/peer_experts_run.cpp - peer experts: planning, launching and the fetched-expert path.
 #include "peer_experts_internal.hpp"
+#include "peer_out_route.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -310,7 +311,9 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
         return false;
     }
     const uint32_t* dw = (const uint32_t*) d_meta;
-    const bool direct_out = is_fitq && use_dma && h_out_map_ != nullptr && rows <= 2;
+    const bool direct_eligible = is_fitq && h_out_map_ != nullptr && rows <= 2;
+    const bool direct_out = use_dma && direct_eligible;
+    const PeerOutRoute route = peer_out_route(out_override != nullptr, use_dma, direct_eligible);
     if (is_fitq) {
         const float* x_src = x_override != nullptr ? x_override : d_x_;
         float* y_dst = direct_out ? (h_out_map_ + (size_t) dma_dst_off * (size_t) n_embd_) : d_out_;
@@ -328,14 +331,16 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
             d_b, n_d, rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit, armed_L_.gate_softcap,
             armed_L_.up_softcap);
     }
-    if (out_override != nullptr) {
+    if (route == PeerOutRoute::Override) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out_override, (const int32_t*) (dw + off_out_row), rows, n_embd_, s);
         } catch (const std::exception& e) {
             err = std::string("peer experts: scatter: ") + e.what();
             return false;
         }
-    } else if (use_dma && !direct_out) {
+    } else if (route == PeerOutRoute::DirectOut) {
+        // fitq_expert_grouped_v8 wrote the rows straight into mapped h_out_; no copy or scatter belongs here.
+    } else if (route == PeerOutRoute::DmaCopy) {
         if (!ck(cudaMemcpyAsync(h_out_ + (size_t) dma_dst_off * (size_t) n_embd_, d_out_,
                                 (size_t) rows * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
                 "stq dma rows", err))
