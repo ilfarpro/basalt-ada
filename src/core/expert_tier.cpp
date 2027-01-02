@@ -349,7 +349,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         core::FileCache cache;
         for (int l = 0; l < n_layers_; ++l) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, layer_bytes(l));
         // A resident budget caps the RAM tier, but need not leave enough room for the cache.
-        if (s_.diag_tier_ram < 0 && (!p.unified || !ram_given)) {
+        if (s_.diag_tier_ram < 0 && (!p.unified || !ram_given) &&
+            core::policy::reserve_file_cache(ram_given, split_stage() || !peers_.empty())) {
             const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
             const int dev_h = std::min(n_expert_, p.main_homes + p.peer_slots);
             const uint64_t want_bytes = p.any_per_expert ? (dev_h > 0 ? cold_ram_bytes(dev_h) : p.compact_ram_total)

@@ -128,6 +128,13 @@ inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint
     return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
 }
 
+/// Whether automatic RAM sizing needs to reserve an OS file-cache floor (`file_cache_keep`) beside the tier:
+/// when `refill_cache` unconditionally bypasses the OS page cache (`several_cards && !ram_given`, O_DIRECT on all
+/// platforms), reserving 4+ GiB for an unused page cache only pushes extra experts onto SSD.
+inline bool reserve_file_cache(bool ram_given, bool several_cards) {
+    return !(several_cards && !ram_given);
+}
+
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
 /// needs for its off-GPU experts (0 when all experts fit on its GPU), and `one_each_ram` is one RAM place per layer.
 struct SplitRamStage {

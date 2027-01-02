@@ -1235,6 +1235,13 @@ int main() {
         const PeerSplit s_one = compact_split_peer_homes(rb, off, {40 * MiB}, {0}, {0}, E);
         CHECK(!s_one.on());
     }
+    // reserve_file_cache: skip OS file-cache floor only when refill_cache unconditionally bypasses the page cache.
+    {
+        CHECK(!reserve_file_cache(false, true));
+        CHECK(reserve_file_cache(false, false));
+        CHECK(reserve_file_cache(true, true));
+        CHECK(reserve_file_cache(true, false));
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

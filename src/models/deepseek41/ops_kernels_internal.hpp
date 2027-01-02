@@ -100,7 +100,7 @@ struct PeerLauncher {
         std::mutex mu;
         std::condition_variable cv;
         std::atomic<uint64_t> req_seq{0};
-        std::atomic<uint64_t> launch_seq{0};
+        std::atomic<uint64_t> plan_seq{0};
         std::atomic<uint64_t> done_seq{0};
         std::atomic<bool> sleeping{false};
         std::atomic<bool> stop{false};
@@ -170,20 +170,23 @@ struct PeerLauncher {
                     raw->ok = true;
                     raw->err.clear();
                     if (raw->peer) {
-                        if (raw->bound_dev != raw->peer->device()) {
+                        if (raw->has_work) {
+                            raw->ok = raw->peer->prepare_raise(raw->tl, raw->ids, raw->kind, raw->err, raw->signal_val);
+                        } else {
+                            raw->ok = raw->peer->prepare_raise(raw->tl, nullptr, nullptr, raw->err, 0u);
+                        }
+                    }
+                    raw->plan_seq.store(seen, std::memory_order_release);
+                    if (raw->ok && raw->peer) {
+                        if (raw->has_work && raw->bound_dev != raw->peer->device()) {
                             cudaSetDevice(raw->peer->device());
                             raw->bound_dev = raw->peer->device();
                         }
-                        if (raw->has_work) {
-                            raw->ok = raw->peer->raise(raw->tl, raw->ids, raw->kind, raw->err, raw->signal_val);
-                            if (raw->ok) raw->ok = raw->peer->run_fetched(raw->err);
-                        } else {
-                            raw->ok = raw->peer->raise(raw->tl, nullptr, nullptr, raw->err, 0u);
+                        raw->ok = raw->peer->submit_raise(raw->err);
+                        if (raw->ok && raw->has_work) {
+                            raw->ok = raw->peer->run_fetched(raw->err);
+                            if (raw->ok && raw->do_finish) raw->ok = raw->peer->finish(nullptr, raw->err);
                         }
-                    }
-                    raw->launch_seq.store(seen, std::memory_order_release);
-                    if (raw->ok && raw->peer && raw->do_finish && raw->has_work) {
-                        raw->ok = raw->peer->finish(nullptr, raw->err);
                     }
                     raw->done_seq.store(seen, std::memory_order_release);
                 }
@@ -214,9 +217,9 @@ struct PeerLauncher {
         return next;
     }
 
-    bool wait_launched(int p, uint64_t seq, std::string& err) {
+    bool wait_planned(int p, uint64_t seq, std::string& err) {
         Worker* w = workers[(size_t) p].get();
-        while (w->launch_seq.load(std::memory_order_acquire) < seq) platform::cpu_relax();
+        while (w->plan_seq.load(std::memory_order_acquire) < seq) platform::cpu_relax();
         if (!w->ok) {
             err = w->err;
             return false;

@@ -155,7 +155,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
 
 bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
-                                std::string& err, float* out_override) {
+                                std::string& err, float* out_override, int32_t dma_off) {
     if (groups <= 0 || rows <= 0) return true;
     if (armed_L_.gelu) {
         err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
@@ -251,19 +251,23 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     const bool use_dma = out_override == nullptr && dma_out_ && h_out_ != nullptr;
     int32_t dma_dst_off = 0;
     if (use_dma) {
-        if (dma_rows_ + rows > (int32_t) g_cap) {
-            err = "peer experts: STQ DMA row buffer overflow";
-            return false;
-        }
-        dma_dst_off = dma_rows_;
-        dma_rows_ += rows;
-        for (int r = 0; r < rows; ++r) {
-            const int32_t er = hm.out_row[r];
-            if (er < 0 || er >= (int) dma_row_map_.size()) {
-                err = "peer experts: STQ DMA entry row out of range";
+        if (dma_off >= 0) {
+            dma_dst_off = dma_off;
+        } else {
+            if (dma_rows_ + rows > (int32_t) g_cap) {
+                err = "peer experts: STQ DMA row buffer overflow";
                 return false;
             }
-            dma_row_map_[(size_t) er] = dma_dst_off + r;
+            dma_dst_off = dma_rows_;
+            dma_rows_ += rows;
+            for (int r = 0; r < rows; ++r) {
+                const int32_t er = hm.out_row[r];
+                if (er < 0 || er >= (int) dma_row_map_.size()) {
+                    err = "peer experts: STQ DMA entry row out of range";
+                    return false;
+                }
+                dma_row_map_[(size_t) er] = dma_dst_off + r;
+            }
         }
     }
     // Pack active words forward in place so Meta upload moves only live entries instead of all 41 KiB.
@@ -487,8 +491,13 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     return true;
 }
 
-bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val) {
-    if (!armed_) return true;
+bool PeerExperts::prepare_raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err,
+                                uint32_t signal_val) {
+    if (!armed_) {
+        prepared_groups_ = prepared_rows_ = 0;
+        prepared_signal_ = 0;
+        return true;
+    }
     int groups = 0, rows = 0;
     const int64_t cap = armed_tok_ * armed_k_;
     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
@@ -507,12 +516,47 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
     armed_layer_ = layer;
     launched_rows_ = rows;
     launched_direct_ = true;
+    prepared_groups_ = groups;
+    prepared_rows_ = rows;
+    prepared_signal_ = signal_val;
+    if (ok && armed_stq_ && dma_out_ && h_out_ != nullptr) {
+        if (rows + fetched_rows_ > (int) g_cap) {
+            err = "peer experts: STQ DMA row buffer overflow";
+            return false;
+        }
+        dma_res_off_ = 0;
+        dma_fetch_off_ = rows;
+        dma_rows_ = rows + fetched_rows_;
+        const Meta hm(h_meta_, cap);
+        for (int r = 0; r < rows; ++r) {
+            const int32_t er = hm.out_row[r];
+            if (er < 0 || er >= (int) dma_row_map_.size()) {
+                err = "peer experts: STQ DMA entry row out of range";
+                return false;
+            }
+            dma_row_map_[(size_t) er] = r;
+        }
+        if (fetched_rows_ > 0) {
+            const Meta fm(h_fplan_, cap);
+            for (int r = 0; r < fetched_rows_; ++r) {
+                const int32_t er = fm.out_row[r];
+                if (er < 0 || er >= (int) dma_row_map_.size()) {
+                    err = "peer experts: STQ DMA entry row out of range";
+                    return false;
+                }
+                dma_row_map_[(size_t) er] = rows + r;
+            }
+        }
+    }
+    return ok;
+}
+
+bool PeerExperts::submit_raise(std::string& err) {
     if (armed_stq_) {
-        if (!ok) return false;
-        if (groups == 0 && fetched_rows_ == 0) {
-            if (p2p_join_ != nullptr && signal_val != 0u) {
+        if (prepared_groups_ == 0 && fetched_rows_ == 0) {
+            if (p2p_join_ != nullptr && prepared_signal_ != 0u) {
                 On on(device_);
-                basalt::kernels::signal_flag(p2p_join_, signal_val, stream_);
+                basalt::kernels::signal_flag(p2p_join_, prepared_signal_, stream_);
                 queued_ = true;
             }
             return true;
@@ -520,14 +564,22 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
         On on(device_);
         basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
         queued_ = true;
-        if (groups > 0 && !launch_stq_v8(layer, armed_tok_ * armed_k_, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err))
+        if (prepared_groups_ > 0 &&
+            !launch_stq_v8(armed_layer_, armed_tok_ * armed_k_, h_meta_, meta_map_, d_meta_, plan_experts_,
+                           prepared_groups_, prepared_rows_, stream_, err, nullptr, dma_out_ ? dma_res_off_ : -1))
             return false;
         (void) cudaStreamQuery(stream_);
         return true;
     }
     std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
     *(volatile uint32_t*) go_ = go_seq_;
-    return ok;
+    return true;
+}
+
+bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val) {
+    if (!armed_) return true;
+    if (!prepare_raise(layer, ids, kind, err, signal_val)) return false;
+    return submit_raise(err);
 }
 
 bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
@@ -676,8 +728,10 @@ bool PeerExperts::run_fetched(std::string& err) {
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
     if (armed_stq_) {
         if (!launch_stq_v8(armed_layer_, armed_tok_ * armed_k_, h_fplan_, fplan_map_, d_fplan_,
-                           fplan_experts_, fetched_groups_, fetched_rows_, s, err))
+                           fplan_experts_, fetched_groups_, fetched_rows_, s, err, nullptr,
+                           dma_out_ ? dma_fetch_off_ : -1))
             return false;
+        (void) cudaStreamQuery(s);
     } else {
         const Meta dm(d_fplan_, armed_tok_ * armed_k_);
         // the plan alone (no rows to quantize: the share left its activations on the card), read where it is
