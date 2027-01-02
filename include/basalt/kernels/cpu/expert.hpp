@@ -97,4 +97,8 @@ void q2_0_gguf_rows_multi_avx2_vnni(const uint8_t* w, size_t row_bytes, int nblo
                                     float* const* out, int r0, int r1);
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a);
 
+/// Computes dst[0..n) = sum_{k=0..count-1} w[k] * src[k][0..n) in FP32 (count >= 1, n >= 0).
+void weighted_sum_rows_f32(float* dst, const float* const* src, const float* w, int count, int n) noexcept;
+void weighted_sum_rows_f32_avx2(float* dst, const float* const* src, const float* w, int count, int n) noexcept;
+
 }  // namespace basalt::kernels::cpu
