@@ -601,6 +601,46 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
     }
 
+    // Precompute non-P2P return slices and promote peers to peer-side reduction if raw rows would exceed stq_ret_rows.
+    std::vector<int64_t> p_rows_all(np, 0), p_reduce_min(np, (int64_t) T);
+    std::vector<uint8_t> p_force_red(np, 0), p_will_red(np, 0);
+    int64_t non_p2p_ret_sum = 0;
+    for (size_t p = 0; p < np; ++p) {
+        if (peer_lists[p].empty()) continue;
+        StqPeerPrefill* sp = peer_of(p);
+        int64_t p_rows = 0;
+        for (const ActiveExp& ae : peer_lists[p]) p_rows += ae.ne;
+        p_rows_all[p] = p_rows;
+        p_force_red[p] = sp->can_p2p() ? 1 : 0;
+        const prefill::ShareRates* sr = peer_rates(p);
+        int64_t reduce_min = (int64_t) T;
+        if (!sp->can_p2p() && sr && sr->link0 > 0.0 && sr->link1 > 0.0) {
+            reduce_min = (int64_t) std::ceil((double) T * (1.0 + sr->link0 / sr->link1));
+        }
+        p_reduce_min[p] = reduce_min;
+        const bool will_reduce = sp->can_reduce() && (p_rows > reduce_min || p_force_red[p] != 0);
+        p_will_red[p] = will_reduce ? 1 : 0;
+        if (!sp->can_p2p()) non_p2p_ret_sum += will_reduce ? (int64_t) T : p_rows;
+    }
+    const int64_t ret_cap = m_.prompt_host().stq_ret_rows;
+    if (ret_cap >= (int64_t) T && non_p2p_ret_sum > ret_cap) {
+        std::vector<size_t> cand;
+        for (size_t p = 0; p < np; ++p) {
+            StqPeerPrefill* sp = peer_of(p);
+            if (!peer_lists[p].empty() && !sp->can_p2p() && sp->can_reduce() && !p_will_red[p] &&
+                p_rows_all[p] > (int64_t) T) {
+                cand.push_back(p);
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) { return p_rows_all[a] > p_rows_all[b]; });
+        for (size_t p : cand) {
+            if (non_p2p_ret_sum <= ret_cap) break;
+            p_force_red[p] = 1;
+            p_will_red[p] = 1;
+            non_p2p_ret_sum -= (p_rows_all[p] - (int64_t) T);
+        }
+    }
+
     // Launch all active peers asynchronously before main GPU 0 starts its own phases.
     MultiPeerGuard pj;
     pj.stream = st;
@@ -634,21 +674,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         StqPeerPrefill::RunOptions opts;
         opts.w_rows = w_h + peer_pos[p];
-        opts.force_reduce = sp->can_p2p();
-        const prefill::ShareRates* sr = peer_rates(p);
-        int64_t reduce_min = (int64_t) T;
-        if (!sp->can_p2p() && sr && sr->link0 > 0.0 && sr->link1 > 0.0) {
-            reduce_min = (int64_t) std::ceil((double) T * (1.0 + sr->link0 / sr->link1));
-        }
-        opts.reduce_min_rows = reduce_min;
+        opts.force_reduce = (p_force_red[p] != 0);
+        opts.reduce_min_rows = p_reduce_min[p];
         if (!sp->can_p2p() && stq_ret_free_ev_ != nullptr &&
             m_.prompt_host().stq_peer_ret != nullptr &&
-            m_.prompt_host().stq_ret_rows >= (int64_t) cap_ * (int64_t) K) {
-            int64_t p_rows = 0;
-            for (const ActiveExp& ae : peer_lists[p]) p_rows += ae.ne;
-            const bool will_reduce = sp->can_reduce() && (p_rows > reduce_min || opts.force_reduce);
+            ret_cap >= (int64_t) T) {
             opts.host_ret_off = host_ret_cursor;
-            host_ret_cursor += will_reduce ? (int64_t) T : p_rows;
+            host_ret_cursor += p_will_red[p] ? (int64_t) T : p_rows_all[p];
         }
         const bool use_f16 = (peer_f16_ok[p] != 0);
         if (!sp->can_p2p() && d2h_st_ != nullptr) {

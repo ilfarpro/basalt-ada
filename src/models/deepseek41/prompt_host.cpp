@@ -150,41 +150,49 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             }
         }
         if (any_non_p2p) {
-            const int pre_cap = std::min(prefillp::kMaxChunk, 8192);
-            const int64_t pre_ret = (int64_t) pre_cap * (int64_t) g.n_used;
-            const uint64_t need = (uint64_t) pre_cap * n * 6ull + (uint64_t) pre_ret * n * 4ull;
+            const int pre_f32 = std::min(prefillp::kMaxChunk, 8192);
+            const int pre_f16 = pre_f32;
+            const int64_t pre_ret = (int64_t) pre_f32 * (int64_t) g.n_used;
+            const uint64_t need = (uint64_t) pre_f32 * n * 4ull + (uint64_t) pre_f16 * n * 2ull +
+                                  (uint64_t) pre_ret * n * 4ull;
             const uint64_t budget = platform::ram_budget(nullptr, /*pinned=*/true);
             if (budget == 0 || budget >= need + (4ull << 30)) {
-                ensure_stq_peer_host(pre_cap, pre_ret, g.n_embd);
+                ensure_stq_peer_host(pre_f32, pre_ret, g.n_embd, pre_f16);
             }
         }
     }
     return true;
 }
 
-void PromptHost::ensure_stq_peer_host(int tokens, int64_t ret_rows, int n_embd) {
-    if (tokens <= 0 || n_embd <= 0) return;
+void PromptHost::ensure_stq_peer_host(int f32_tokens, int64_t ret_rows, int n_embd, int f16_tokens) {
+    if (n_embd <= 0) return;
     const size_t n = (size_t) n_embd;
-    if (tokens > stq_x_cap) {
-        const size_t new_f32 = (size_t) tokens * n * sizeof(float);
-        const size_t new_f16 = (size_t) tokens * n * sizeof(uint16_t);
+    const int want_f16 = f16_tokens < 0 ? f32_tokens : f16_tokens;
+    if (f32_tokens > stq_x_f32_cap) {
+        const size_t new_f32 = (size_t) f32_tokens * n * sizeof(float);
         void* hx = nullptr;
-        void* hxf = nullptr;
-        const bool ok_f32 = cudaHostAlloc(&hx, new_f32, cudaHostAllocPortable) == cudaSuccess;
-        const bool ok_f16 = ok_f32 && cudaHostAlloc(&hxf, new_f16, cudaHostAllocPortable) == cudaSuccess;
-        if (ok_f32 && ok_f16) {
-            const uint64_t old_bytes = (uint64_t) stq_x_cap * n * (sizeof(float) + sizeof(uint16_t));
-            const uint64_t new_bytes = (uint64_t) new_f32 + (uint64_t) new_f16;
+        if (cudaHostAlloc(&hx, new_f32, cudaHostAllocPortable) == cudaSuccess) {
+            const uint64_t old_bytes = (uint64_t) stq_x_f32_cap * n * sizeof(float);
             if (stq_h_x) cudaFreeHost(stq_h_x);
-            if (stq_h_x_f16) cudaFreeHost(stq_h_x_f16);
-            pinned_ = pinned_ - old_bytes + new_bytes;
-            bytes_ = bytes_ - old_bytes + new_bytes;
+            pinned_ = pinned_ - old_bytes + (uint64_t) new_f32;
+            bytes_ = bytes_ - old_bytes + (uint64_t) new_f32;
             stq_h_x = (float*) hx;
-            stq_h_x_f16 = (uint16_t*) hxf;
-            stq_x_cap = tokens;
+            stq_x_f32_cap = f32_tokens;
         } else {
-            if (hx) cudaFreeHost(hx);
-            if (hxf) cudaFreeHost(hxf);
+            cudaGetLastError();
+        }
+    }
+    if (want_f16 > stq_x_f16_cap) {
+        const size_t new_f16 = (size_t) want_f16 * n * sizeof(uint16_t);
+        void* hxf = nullptr;
+        if (cudaHostAlloc(&hxf, new_f16, cudaHostAllocPortable) == cudaSuccess) {
+            const uint64_t old_bytes = (uint64_t) stq_x_f16_cap * n * sizeof(uint16_t);
+            if (stq_h_x_f16) cudaFreeHost(stq_h_x_f16);
+            pinned_ = pinned_ - old_bytes + (uint64_t) new_f16;
+            bytes_ = bytes_ - old_bytes + (uint64_t) new_f16;
+            stq_h_x_f16 = (uint16_t*) hxf;
+            stq_x_f16_cap = want_f16;
+        } else {
             cudaGetLastError();
         }
     }
