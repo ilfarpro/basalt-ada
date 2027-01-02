@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdlib>
+#include <cstring>
 
 namespace basalt::kernels {
 namespace {
@@ -27,6 +28,54 @@ void launch_expert_rows(int type, const FitqExpertRowsArgs& a, void* stream) {
     if (fitq_launch_rows_lo(type, a, stream) || fitq_launch_rows_hi(type, a, stream)) return;
     basalt::log::error("basalt", "fitq_expert_rows: unsupported type %d", type);
     std::exit(1);
+}
+
+struct FitqInlineMeta {
+    alignas(8) uint32_t w[kFitqInlineMetaWords];
+};
+
+// Fused inline metadata upload + FITQ input rotation/quantization (reads meta directly from constant cache).
+// Grid: (n_embd / 128, cap_entries), 128 threads.
+__global__ void __launch_bounds__(kHad) fitq_in_meta_kernel(FitqInlineMeta meta,
+                                                             uint32_t* __restrict__ dst_meta,
+                                                             int meta_words,
+                                                             int off_start,
+                                                             int off_count,
+                                                             int off_tok,
+                                                             int off_vec,
+                                                             const float* __restrict__ x,
+                                                             int8_t* __restrict__ out_a,
+                                                             float* __restrict__ out_scale,
+                                                             int32_t* __restrict__ out_sum,
+                                                             int n_embd, int n_ff) {
+    pdl_wait();
+    if (blockIdx.x == 0 && blockIdx.y == 0) {
+        for (int i = (int) threadIdx.x; i < meta_words; i += kHad) dst_meta[i] = meta.w[i];
+    }
+    __shared__ float sm[kHad];
+    __shared__ float red4[4];
+    const unsigned long long* grp_ptr = reinterpret_cast<const unsigned long long*>(meta.w);
+    const int32_t* grp_start = reinterpret_cast<const int32_t*>(meta.w + off_start);
+    const int32_t* n_groups = reinterpret_cast<const int32_t*>(meta.w + off_count);
+    const int32_t* ent_tok = reinterpret_cast<const int32_t*>(meta.w + off_tok);
+    const uint32_t* grp_vec_off = meta.w + off_vec;
+    const int e = (int) blockIdx.y;
+    const int g = fitq_dev::group_of_entry(grp_start, *n_groups, e);
+    if (g < 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int blk = (int) blockIdx.x;
+    const int n_blocks = n_embd / kHad;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    const size_t vo = (size_t) grp_vec_off[g];
+    const fitq_dev::FitqExpertTailDev tl = fitq_dev::fitq_expert_tail_dev(blob + vo, n_embd, n_ff);
+    const int tok = ent_tok[e];
+    fitq_dev::fitq_in_block_stage(x + (size_t) tok * (size_t) n_embd, tl.gu_sign_in, true, blk, (int) threadIdx.x,
+                                  sm, red4, out_a + (size_t) e * (size_t) n_embd,
+                                  out_scale + (size_t) e * (size_t) n_blocks,
+                                  out_sum + (size_t) e * (size_t) n_blocks);
+    pdl_launch_dependents();
 }
 
 // Grid: (n_embd / 128, cap_entries), 128 threads.
@@ -227,7 +276,8 @@ void fitq_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const FitqRateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const FitqRateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit, float gate_softcap, float up_softcap) {
+                            float swiglu_limit, float gate_softcap, float up_softcap,
+                            const FitqInlineMetaUpload* inline_meta) {
     if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
         basalt::log::error("basalt", "fitq_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
@@ -244,8 +294,17 @@ void fitq_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     const FitqActBuf ha = alloc_act(p, c, nf);
     float* dn = (float*) p;
 
-    launch_pdl(fitq_in_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
-               grp_ptr, grp_start, n_groups, ent_tok, x, xa.a, xa.scale, xa.sum_a, 0, grp_vec_off, ne, nf);
+    if (inline_meta != nullptr && inline_meta->src != nullptr && inline_meta->dst != nullptr &&
+        inline_meta->words > 0 && inline_meta->words <= kFitqInlineMetaWords) {
+        FitqInlineMeta m{};
+        std::memcpy(m.w, inline_meta->src, (size_t) inline_meta->words * sizeof(uint32_t));
+        launch_pdl(fitq_in_meta_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+                   m, inline_meta->dst, inline_meta->words, inline_meta->off_start, inline_meta->off_count,
+                   inline_meta->off_tok, inline_meta->off_vec, x, xa.a, xa.scale, xa.sum_a, ne, nf);
+    } else {
+        launch_pdl(fitq_in_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
+                   grp_ptr, grp_start, n_groups, ent_tok, x, xa.a, xa.scale, xa.sum_a, 0, grp_vec_off, ne, nf);
+    }
 
     for (int bi = 0; bi < n_gu_buckets; ++bi) {
         const FitqRateBucket& b = gu_buckets[bi];
