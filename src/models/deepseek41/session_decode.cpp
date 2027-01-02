@@ -152,7 +152,8 @@ bool Session::can_use_vhead(int ncols, bool want_logits) const {
     if (m_.vhead_plain8()) {
         const DevTensor* head = m_.tensor("output.weight");
         e.has_proxy = true;
-        e.shape_supported = head && kernels::fitq_plain8_vhead_supported(head->fitq_hdr, (int) g_.n_embd, g_.n_vocab, ncols);
+        e.shape_supported = head && ncols <= kFitqPlain8VheadMaxCols &&
+                            kernels::fitq_plain8_vhead_supported(head->fitq_hdr, (int) g_.n_embd, g_.n_vocab, ncols);
     } else {
         e.has_proxy = m_.vhead_proxy() != nullptr;
         e.shape_supported = kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols);

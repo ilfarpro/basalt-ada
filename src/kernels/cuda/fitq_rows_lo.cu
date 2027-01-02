@@ -11,38 +11,22 @@ namespace {
 
 using fitq_dev::kRowsWarps;
 using fitq_dev::KSplitRedSmem;
-using fitq_dev::WarpTileSmem;
 
 template <int CodeIdx>
 __global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_expert_lo_kernel(FitqExpertRowsArgs a) {
     __shared__ KSplitRedSmem red;
-    if constexpr (CodeIdx < 5) {
-        __shared__ WarpTileSmem smem[kRowsWarps];
-        fitq_dev::fitq_expert_rows_stage<CodeIdx>(blockIdx.x, blockIdx.y, threadIdx.x, red, smem, a);
-    } else {
-        fitq_dev::fitq_expert_rows_stage<CodeIdx>(blockIdx.x, blockIdx.y, threadIdx.x, red, nullptr, a);
-    }
+    fitq_dev::fitq_expert_rows_stage<CodeIdx>(blockIdx.x, blockIdx.y, threadIdx.x, red, a);
 }
 
 template <int CodeIdx, bool SplitK>
 __global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_dense_lo_dec_kernel(FitqDenseRowsArgs a) {
     __shared__ KSplitRedSmem red;
-    if constexpr (CodeIdx < 5) {
-        __shared__ WarpTileSmem smem[kRowsWarps];
-        fitq_dev::fitq_dense_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z, threadIdx.x, red, smem, a);
-    } else {
-        fitq_dev::fitq_dense_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z, threadIdx.x, red, nullptr, a);
-    }
+    fitq_dev::fitq_dense_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z, threadIdx.x, red, a);
 }
 
 template <int CodeIdx, int NT>
 __global__ void __launch_bounds__(kRowsWarps * 32, 2) fitq_dense_lo_ws_kernel(FitqDenseRowsArgs a) {
-    if constexpr (CodeIdx < 5) {
-        __shared__ WarpTileSmem smem[kRowsWarps];
-        fitq_dev::fitq_dense_ws_stage<CodeIdx, NT>(blockIdx.x, blockIdx.y, threadIdx.x, smem, a);
-    } else {
-        fitq_dev::fitq_dense_ws_stage<CodeIdx, NT>(blockIdx.x, blockIdx.y, threadIdx.x, nullptr, a);
-    }
+    fitq_dev::fitq_dense_ws_stage<CodeIdx, NT>(blockIdx.x, blockIdx.y, threadIdx.x, a);
 }
 
 template <int CodeIdx>
@@ -52,16 +36,10 @@ void launch_expert_lo(const FitqExpertRowsArgs& a, cudaStream_t s) {
 }
 
 template <int CodeIdx, bool SplitK>
-__global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_pair_lo_dec_kernel(FitqDensePairArgs a) {
+__global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_dense_pair_lo_dec_kernel(FitqDensePairArgs a) {
     __shared__ KSplitRedSmem red;
-    if constexpr (CodeIdx < 5) {
-        __shared__ WarpTileSmem smem[kRowsWarps];
-        fitq_dev::fitq_dense_pair_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z,
-                                                                threadIdx.x, red, smem, a);
-    } else {
-        fitq_dev::fitq_dense_pair_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z,
-                                                                threadIdx.x, red, nullptr, a);
-    }
+    fitq_dev::fitq_dense_pair_decode_stage<CodeIdx, SplitK>(blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z,
+                                                            threadIdx.x, red, a);
 }
 
 template <int CodeIdx>

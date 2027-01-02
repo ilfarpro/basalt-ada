@@ -7,6 +7,9 @@
 
 namespace basalt::models::deepseek41 {
 
+/// Max token width where FITQ_PLAIN8 two-stage verify head beats exact full-vocab gemv under decode memory pressure.
+constexpr int kFitqPlain8VheadMaxCols = 4;
+
 struct VheadEligibility {
     bool want_logits = false;
     bool has_proxy = false;
