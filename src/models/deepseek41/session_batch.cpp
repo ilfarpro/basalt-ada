@@ -391,7 +391,9 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
         const bool use_vhead =
             v.n <= kMaxRows &&
             vhead_batch_eligible(true, m_.vhead_ws() != nullptr, q8_ != nullptr,
-                                 kernels::fitq_plain8_vhead_supported(head->fitq_hdr, n, g_.n_vocab, R), slots, ns);
+                                 R <= kFitqPlain8VheadMaxCols &&
+                                     kernels::fitq_plain8_vhead_supported(head->fitq_hdr, n, g_.n_vocab, R),
+                                 slots, ns);
         if (use_vhead) {
             kernels::fitq_plain8_vhead(head->fitq_hdr, head->ptr, normed_, blogits_, n, g_.n_vocab, R, q8_,
                                        m_.vhead_ws(), st);

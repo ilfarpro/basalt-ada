@@ -673,6 +673,11 @@ void run_bench() {
     bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 1, "wo_b_fq4", 40);
     bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 1, "wo_b_fq6", 40);
     bench_experts(kFitqTypeBase + 10, 5120, 2304, 10, 15, "dspark_fq4", 30);
+    bench_experts(kFitqTypeBase + 1,  5120, 2304, 1, 1, "main_fq0p75", 60);
+    bench_experts(kFitqTypeBase + 2,  5120, 2304, 1, 1, "main_fq1", 60);
+    bench_experts(kFitqTypeBase + 3,  5120, 2304, 1, 1, "main_fq1p25", 60);
+    bench_experts(kFitqTypeBase + 4,  5120, 2304, 1, 1, "main_fq1p5", 60);
+    bench_experts(kFitqTypeBase + 7,  5120, 2304, 1, 1, "main_fq2p5", 60);
     bench_experts(kFitqTypeBase + 8,  5120, 2304, 1, 1, "main_fq3", 60);
     bench_experts(kFitqTypeBase + 9,  5120, 2304, 1, 1, "main_fq3p5", 60);
 }

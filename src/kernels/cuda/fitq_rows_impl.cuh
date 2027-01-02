@@ -15,34 +15,19 @@ namespace basalt::kernels::fitq_dev {
 
 constexpr int kRowsWarps = 4;
 
-struct WarpTileSmem {
-    alignas(16) uint32_t words[48];
-    alignas(16) uint8_t q[2][256];
-};
-
 struct KSplitRedSmem {
     float acc[kRowsWarps - 1][32][4];
     float b[kRowsWarps - 1][8];
 };
 
-__device__ __forceinline__ void load_a_frag_16x32(const uint8_t* q0, const uint8_t* q1, int lane, uint32_t (&a)[4]) {
-    const int gid = lane >> 2, tid = lane & 3;
-    a[0] = *reinterpret_cast<const uint32_t*>(q0 + gid * 16 + tid * 4);
-    a[1] = *reinterpret_cast<const uint32_t*>(q0 + (gid + 8) * 16 + tid * 4);
-    a[2] = *reinterpret_cast<const uint32_t*>(q1 + gid * 16 + tid * 4);
-    a[3] = *reinterpret_cast<const uint32_t*>(q1 + (gid + 8) * 16 + tid * 4);
-}
-
 template <int CodeIdx>
 __device__ __forceinline__ void decode_a_pair(const uint32_t* w_kt0, int lane,
-                                              const FitqV4Lane<CodeIdx>* v4, WarpTileSmem* ws, uint32_t (&a)[4]) {
-    using T = FitqTraits<CodeIdx>;
+                                              const FitqV4Lane<CodeIdx>* v4, const FitqLoLane<CodeIdx>* lo,
+                                              uint32_t (&a)[4]) {
     if constexpr (CodeIdx >= 5) {
         v4->decode_pair(w_kt0, lane, a);
     } else {
-        decode_tile_s8_warp<CodeIdx>(w_kt0, ws->words, ws->q[0], lane);
-        decode_tile_s8_warp<CodeIdx>(w_kt0 + T::W, ws->words, ws->q[1], lane);
-        load_a_frag_16x32(ws->q[0], ws->q[1], lane, a);
+        lo->decode_pair(w_kt0, lane, a);
     }
 }
 
@@ -114,7 +99,7 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
                                                      const int8_t* a_base, const float* sc_base,
                                                      const int32_t* sa_base, int n_in, int act_stride_k, int t0,
                                                      int n_tok, float* y_base, int ld_y, int r_base,
-                                                     KSplitRedSmem& red, WarpTileSmem* ws, int warp, int lane,
+                                                     KSplitRedSmem& red, int warp, int lane,
                                                      int ks = 0, int n_ks = 1) {
     using T = FitqTraits<CodeIdx>;
     const int n_blocks = n_in / kHad;
@@ -125,6 +110,7 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
     const bool c0_ok = (tid * 2 + 0 < valid_tok);
     const bool c1_ok = (tid * 2 + 1 < valid_tok);
     const FitqV4Lane<CodeIdx> v4(lane);
+    const FitqLoLane<CodeIdx> lo(lane);
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float b0 = 0.0f, b1 = 0.0f;
@@ -132,7 +118,35 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
     const int blk_step = SplitK ? (kRowsWarps * n_ks) : kRowsWarps;
     for (int blk = blk0; blk < n_blocks; blk += blk_step) {
         int32_t isum[4] = {0, 0, 0, 0};
-        if constexpr (CodeIdx >= 5 && T::W > 16 && T::W <= 32) {
+        if constexpr (T::W <= 16) {
+            const uint32_t* wb = w_band + (size_t) (blk * 8) * (size_t) T::W + lane;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t wr[2];
+                wr[0] = (T::W == 16 || lane < 2 * T::W) ? __ldcs(wb + (h * 2 + 0) * 2 * T::W) : 0u;
+                wr[1] = (T::W == 16 || lane < 2 * T::W) ? __ldcs(wb + (h * 2 + 1) * 2 * T::W) : 0u;
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int p = h * 2 + q;
+                    const int kt0 = blk * 8 + p * 2;
+                    uint32_t af[4];
+                    if constexpr (CodeIdx < 5) {
+                        lo.decode_from_reg(wr[q], 0, af[0], af[1]);
+                        lo.decode_from_reg(wr[q], T::W, af[2], af[3]);
+                    } else {
+                        v4.decode_from_reg(wr[q], wr[q], lane, 0, T::wc, af[0], af[1]);
+                        v4.decode_from_reg(wr[q], wr[q], lane, T::W, T::W + T::wc, af[2], af[3]);
+                    }
+                    uint32_t bx0 = 0u, bx1 = 0u;
+                    if (tok_ok) {
+                        const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
+                        bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                        bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
+                    }
+                    mma_s8_m16n8k32(isum, af, bx0, bx1);
+                }
+            }
+        } else if constexpr (CodeIdx >= 5 && T::W <= 32) {
             const uint32_t* wb = w_band + (size_t) (blk * 8) * (size_t) T::W + lane;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -161,7 +175,7 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
             for (int p = 0; p < 4; ++p) {
                 const int kt0 = blk * 8 + p * 2;
                 uint32_t af[4];
-                decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, ws, af);
+                decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, &lo, af);
                 uint32_t bx0 = 0u, bx1 = 0u;
                 if (tok_ok) {
                     const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
@@ -205,12 +219,13 @@ template <int CodeIdx, int NT>
 __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const float* s_row_band, float unit,
                                                   const int8_t* a_base, const float* sc_base, const int32_t* sa_base,
                                                   int n_in, int act_stride_k, int t_base, int n_tok_total,
-                                                  float* y_base, int ld_y, int r_base, WarpTileSmem* ws, int lane) {
+                                                  float* y_base, int ld_y, int r_base, int lane) {
     using T = FitqTraits<CodeIdx>;
     const int n_blocks = n_in / kHad;
     const int n_sc_blocks = act_stride_k / kHad;
     const int gid = lane >> 2, tid = lane & 3;
     const FitqV4Lane<CodeIdx> v4(lane);
+    const FitqLoLane<CodeIdx> lo(lane);
 
     float acc[NT][4];
 #pragma unroll
@@ -225,7 +240,7 @@ __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const 
         for (int p = 0; p < 4; ++p) {
             const int kt0 = blk * 8 + p * 2;
             uint32_t af[4];
-            decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, ws, af);
+            decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, &lo, af);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const int vt = max(0, min(8, n_tok_total - nt * 8));
@@ -379,7 +394,7 @@ __device__ __forceinline__ void plain8_band_ws_warp(const uint8_t* w_band, const
 
 template <int CodeIdx>
 __device__ __forceinline__ void fitq_expert_rows_stage(unsigned bx, unsigned by, unsigned tx, KSplitRedSmem& red,
-                                                       WarpTileSmem* smem, FitqExpertRowsArgs a) {
+                                                       FitqExpertRowsArgs a) {
     pdl_wait();
     using T = FitqTraits<CodeIdx>;
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
@@ -405,16 +420,14 @@ __device__ __forceinline__ void fitq_expert_rows_stage(unsigned bx, unsigned by,
     float* y_base = a.out + (size_t) m * (size_t) a.cap_entries * (size_t) a.n_out;
     for (int t0 = e0; t0 < e1; t0 += 8) {
         fitq_band_ksplit_cta<CodeIdx>(w_band, s_row + band * 16, unit, a.act.a, a.act.scale, a.act.sum_a,
-                                      a.n_in, a.n_in, t0, e1 - t0, y_base, a.n_out, band * 16, red,
-                                      smem ? &smem[warp] : nullptr, warp, lane);
+                                      a.n_in, a.n_in, t0, e1 - t0, y_base, a.n_out, band * 16, red, warp, lane);
         if (t0 + 8 < e1) __syncthreads();
     }
 }
 
 template <int CodeIdx, bool SplitK = false>
 __device__ __forceinline__ void fitq_dense_decode_stage(unsigned bx, unsigned by, unsigned bz, unsigned gz,
-                                                        unsigned tx, KSplitRedSmem& red, WarpTileSmem* smem,
-                                                        FitqDenseRowsArgs a) {
+                                                        unsigned tx, KSplitRedSmem& red, FitqDenseRowsArgs a) {
     pdl_wait();
     using T = FitqTraits<CodeIdx>;
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
@@ -431,13 +444,12 @@ __device__ __forceinline__ void fitq_dense_decode_stage(unsigned bx, unsigned by
                                           a.act.scale + (size_t) (grp * a.n_in / kHad),
                                           a.act.sum_a + (size_t) (grp * a.n_in / kHad),
                                           a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
-                                          grp * a.n_out + band_in_g * 16, red, smem ? &smem[warp] : nullptr, warp, lane,
+                                          grp * a.n_out + band_in_g * 16, red, warp, lane,
                                           SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
 }
 
 template <int CodeIdx, int NT>
-__device__ __forceinline__ void fitq_dense_ws_stage(unsigned bx, unsigned by, unsigned tx, WarpTileSmem* smem,
-                                                    FitqDenseRowsArgs a) {
+__device__ __forceinline__ void fitq_dense_ws_stage(unsigned bx, unsigned by, unsigned tx, FitqDenseRowsArgs a) {
     pdl_wait();
     using T = FitqTraits<CodeIdx>;
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
@@ -454,7 +466,7 @@ __device__ __forceinline__ void fitq_dense_ws_stage(unsigned bx, unsigned by, un
                                    a.act.scale + (size_t) (grp * a.n_in / kHad),
                                    a.act.sum_a + (size_t) (grp * a.n_in / kHad),
                                    a.n_in, a.act_stride_k, t_base, a.T - t_base, a.y, a.n_groups * a.n_out,
-                                   grp * a.n_out + band_in_g * 16, smem ? &smem[warp] : nullptr, lane);
+                                   grp * a.n_out + band_in_g * 16, lane);
 }
 
 template <bool SplitK = false>
@@ -495,8 +507,7 @@ __device__ __forceinline__ void plain8_dense_ws_stage(unsigned bx, unsigned by, 
 
 template <int CodeIdx, bool SplitK = false>
 __device__ __forceinline__ void fitq_dense_pair_decode_stage(unsigned bx, unsigned by, unsigned bz, unsigned gz,
-                                                             unsigned tx, KSplitRedSmem& red, WarpTileSmem* smem,
-                                                             FitqDensePairArgs a) {
+                                                             unsigned tx, KSplitRedSmem& red, FitqDensePairArgs a) {
     pdl_wait();
     using T = FitqTraits<CodeIdx>;
     const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
@@ -511,7 +522,7 @@ __device__ __forceinline__ void fitq_dense_pair_decode_stage(unsigned bx, unsign
     fitq_band_ksplit_cta<CodeIdx, SplitK>(w_band, (second ? a.s_row1 : a.s_row0) + band * 16,
                                           second ? a.unit1 : a.unit0, a.act.a, a.act.scale, a.act.sum_a,
                                           a.n_in, a.n_in, t0, a.T - t0, second ? a.y1 : a.y0, a.n_out,
-                                          band * 16, red, smem ? &smem[warp] : nullptr, warp, lane,
+                                          band * 16, red, warp, lane,
                                           SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
 }
 
