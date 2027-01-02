@@ -950,33 +950,41 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     float* sg = gu_;
     float* su = gu_ + (size_t) kSharedRows * nf;
+    const size_t dq_gu_bytes = dq_gu_[0] ? (size_t) 2 * (size_t) g_.n_ff_exp * (size_t) g_.n_embd * sizeof(uint16_t) : 0;
     const bool gu_dn_fused = gt_fq && up_fq && dn_fq && gt->type == up->type && m_.sh_gu_same_sign_in(il) &&
                              !(ops_ && (ops_->adapts_chunk(il, At::Gate) || ops_->adapts_chunk(il, At::Up) ||
                                         ops_->adapts_chunk(il, At::Down)));
+    bool used_dq_gu = false;
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
         const float* xt = x + (size_t) t0 * n;
         float* yt = out + (size_t) t0 * n;
         if (gu_dn_fused) {
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
             kernels::fitq_dense_pair_swiglu_down(gt->type, gt->fitq_hdr, gt->ptr,
                                                  up->fitq_hdr, up->ptr,
                                                  dn->type, dn->fitq_hdr, dn->ptr,
                                                  xt, sg, su, yt, n, nf, nc,
-                                                 g_.clamp_shexp[(size_t) il], xq1_, xq2_, stream);
+                                                 g_.clamp_shexp[(size_t) il], xq1_, xq2_, stream,
+                                                 dq_gu_[0], dq_gu_bytes);
             if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
             continue;
         }
         const int32_t b[2] = {0, nc};
         if (!gt_fq || !up_fq || !dn_fq) put_words(b, sbnd_, 2, stream);
         if (gt_fq) {
-            kernels::fitq_dense_gemm(gt->type, gt->fitq_hdr, gt->ptr, xt, sg, n, nf, nc, xq1_, stream);
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
+            kernels::fitq_dense_gemm(gt->type, gt->fitq_hdr, gt->ptr, xt, sg, n, nf, nc, xq1_, stream,
+                                     dq_gu_[0], dq_gu_bytes);
         } else {
             mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
             dense(gt, nf, n, xq1_, nc, sg, stream);
         }
         if (up_fq) {
-            kernels::fitq_dense_gemm(up->type, up->fitq_hdr, up->ptr, xt, su, n, nf, nc, xq1_, stream);
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
+            kernels::fitq_dense_gemm(up->type, up->fitq_hdr, up->ptr, xt, su, n, nf, nc, xq1_, stream,
+                                     dq_gu_[0], dq_gu_bytes);
         } else {
             if (gt_fq || up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
             dense(up, nf, n, xq1_, nc, su, stream);
@@ -987,8 +995,10 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         }
         float* h = su + (size_t) kSharedRows * nf;
         if (dn_fq) {
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
-            kernels::fitq_dense_gemm(dn->type, dn->fitq_hdr, dn->ptr, h, yt, nf, n, nc, xq2_, stream);
+            kernels::fitq_dense_gemm(dn->type, dn->fitq_hdr, dn->ptr, h, yt, nf, n, nc, xq2_, stream,
+                                     dq_gu_[0], dq_gu_bytes);
             if (ops_ && ops_->adapts_chunk(il, At::Down)) ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
         } else {
             mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
@@ -1000,6 +1010,7 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         }
         if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
     }
+    if (used_dq_gu && dq_free_[0]) cudaEventRecord(dq_free_[0], (cudaStream_t) stream);
     return true;
 }
 

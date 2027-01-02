@@ -678,15 +678,20 @@ void bench_dense(int type, int n_in, int n_out, int groups, int T, const char* l
         const float* sr0 = reinterpret_cast<const float*>(d_blobs[0] + fitq_dense_srow_off(type, n_in, (int64_t) groups * n_out));
         const float unit = fitq_default_unit(type);
         FitqDenseRowsArgs ka{w0, sr0, unit, act, d_y, n_in, n_out, groups, T, total_in};
+        const size_t s8_bytes = (size_t) groups * (size_t) n_in * (size_t) n_out;
+        void* d_ws8 = nullptr;
+        if (type != kFitqPlain8) ck(cudaMalloc(&d_ws8, s8_bytes), "bd ws8");
         for (int i = 0; i < 4; ++i) {
             ka.w = d_blobs[i % n_buf] + sizeof(hdr);
-            fitq_launch_dense_tiled(type, ka, nullptr);
+            if (d_ws8) fitq_launch_dense_tiled_s8(type, ka, d_ws8, s8_bytes, nullptr);
+            else fitq_launch_dense_tiled(type, ka, nullptr);
         }
         ck(cudaDeviceSynchronize(), "bd kwarm");
         ck(cudaEventRecord(e0), "bd kr0");
         for (int i = 0; i < reps; ++i) {
             ka.w = d_blobs[i % n_buf] + sizeof(hdr);
-            fitq_launch_dense_tiled(type, ka, nullptr);
+            if (d_ws8) fitq_launch_dense_tiled_s8(type, ka, d_ws8, s8_bytes, nullptr);
+            else fitq_launch_dense_tiled(type, ka, nullptr);
         }
         ck(cudaEventRecord(e1), "bd kr1");
         ck(cudaEventSynchronize(e1), "bd ksync");
@@ -694,8 +699,9 @@ void bench_dense(int type, int n_in, int n_out, int groups, int T, const char* l
         ck(cudaEventElapsedTime(&kms, e0, e1), "bd kelap");
         const double kus = 1000.0 * (double) kms / (double) reps;
         const double ktops = (2.0 * (double) T * (double) groups * (double) n_in * (double) n_out) / (kus * 1e6);
-        std::printf("bench dense %-16s type=%d T=%4d: e2e=%7.2fus (%5.1f TOPS)  kern=%7.2fus (%5.1f TOPS, %5.1f GB/s)\n",
-                    label, type, T, us, tops, kus, ktops, (double) wbytes / (kus * 1e3));
+        std::printf("bench dense %-16s type=%d T=%4d: e2e=%7.2fus (%5.1f TOPS)  %s=%7.2fus (%5.1f TOPS, %5.1f GB/s)\n",
+                    label, type, T, us, tops, d_ws8 ? "s8+k" : "kern", kus, ktops, (double) wbytes / (kus * 1e3));
+        if (d_ws8) cudaFree(d_ws8);
     } else {
         std::printf("bench dense %-22s type=%d T=%d: %7.2f us  (%6.1f GB/s, w=%.1f MB, bufs=%d)\n",
                     label, type, T, us, gbps, (double) wbytes / 1e6, n_buf);
@@ -1081,6 +1087,47 @@ int main(int argc, char** argv) {
     // Large-K (n_blocks >= 32) tests exercising the double-buffered 128_kernel
     ok = check_dense(kFitqTypeBase + 14, 4096, 128,  2, 128, 1, true, 256) && ok;
     ok = check_dense(kFitqPlain8,        4096, 128,  2, 128, 1, true, 256) && ok;
+    // Decode-once-to-INT8 bitwise parity against direct tiled kernel & T=33 WS kernel
+    auto check_dense_s8 = [&](int type, int n_in, int n_out, int groups, int rot_in, int rot_out, int T) {
+        uint64_t rng = 0x5851F42D4C957F2DULL ^ (uint64_t) type * 131u ^ (uint64_t) (n_in * 7 + n_out * 13 + groups * 97);
+        auto blob = make_dense_blob(rng, type, n_in, n_out, groups, rot_in, rot_out);
+        FitqMatHeader hdr{};
+        std::memcpy(&hdr, blob.data(), sizeof(hdr));
+        const int total_in = groups * n_in, total_out = groups * n_out;
+        std::vector<float> x((size_t) T * total_in);
+        for (float& v : x) v = rand_f32(rng, 0.5f);
+        uint8_t* d_blob = nullptr;
+        float *d_x = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+        void *d_scr = nullptr, *d_ws8 = nullptr;
+        const size_t s8_bytes = (size_t) groups * (size_t) n_in * (size_t) n_out;
+        ck(cudaMalloc(&d_blob, blob.size()), "s8 blob");
+        ck(cudaMalloc(&d_x, x.size() * 4), "s8 x");
+        ck(cudaMalloc(&d_y0, (size_t) T * total_out * 4), "s8 y0");
+        ck(cudaMalloc(&d_y1, (size_t) T * total_out * 4), "s8 y1");
+        ck(cudaMalloc(&d_scr, fitq_dense_scratch_bytes(total_in, T)), "s8 scr");
+        ck(cudaMalloc(&d_ws8, s8_bytes), "s8 ws8");
+        ck(cudaMemcpy(d_blob, blob.data(), blob.size(), cudaMemcpyHostToDevice), "s8 cb");
+        ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "s8 cx");
+        if (groups == 1) {
+            fitq_dense_gemm(type, hdr, d_blob, d_x, d_y0, n_in, n_out, T, d_scr, nullptr, nullptr, 0);
+            fitq_dense_gemm(type, hdr, d_blob, d_x, d_y1, n_in, n_out, T, d_scr, nullptr, d_ws8, s8_bytes);
+        } else {
+            fitq_dense_grouped_gemm(type, hdr, d_blob, d_x, d_y0, n_in, n_out, groups, T, d_scr, nullptr, nullptr, 0);
+            fitq_dense_grouped_gemm(type, hdr, d_blob, d_x, d_y1, n_in, n_out, groups, T, d_scr, nullptr, d_ws8, s8_bytes);
+        }
+        std::vector<float> y0((size_t) T * total_out), y1((size_t) T * total_out);
+        ck(cudaMemcpy(y0.data(), d_y0, y0.size() * 4, cudaMemcpyDeviceToHost), "s8 cy0");
+        ck(cudaMemcpy(y1.data(), d_y1, y1.size() * 4, cudaMemcpyDeviceToHost), "s8 cy1");
+        const bool bw = (std::memcmp(y0.data(), y1.data(), y0.size() * 4) == 0);
+        cudaFree(d_blob); cudaFree(d_x); cudaFree(d_y0); cudaFree(d_y1); cudaFree(d_scr); cudaFree(d_ws8);
+        std::printf("%s dense_s8 type=%d (%dx%d g=%d ro=%d T=%d) bitwise=%d\n",
+                    bw ? "PASS" : "FAIL", type, n_out, n_in, groups, rot_out, T, bw ? 1 : 0);
+        return bw;
+    };
+    ok = check_dense_s8(kFitqTypeBase + 10, 256, 128, 8, 128, 1, 256) && ok;
+    ok = check_dense_s8(kFitqTypeBase + 12, 256, 128, 1, 128, 128, 256) && ok;
+    ok = check_dense_s8(kFitqTypeBase + 14, 256, 144, 1, 128, 1, 256) && ok;
+    ok = check_dense_s8(kFitqTypeBase + 14, 4096, 128, 2, 128, 1, 256) && ok;
     // WPB decode path (bands >= 512, n_in/128 <= 16)
     ok = check_dense(kFitqTypeBase + 10, 1280, 8192, 1, 128, 128, true, 5) && ok;
     ok = check_dense(kFitqTypeBase + 12, 1280, 8192, 1, 128, 128, true, 5) && ok;
