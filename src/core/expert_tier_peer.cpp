@@ -1,6 +1,7 @@
 // src/core/expert_tier_peer.cpp - peer placement at startup and exchanges during decode.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
@@ -47,7 +48,10 @@ int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_of
 
 // Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.
 bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
-    auto is_exl3_or_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    auto is_exl3_or_stq = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t) ||
+               kernels::cpu::fitq_supported(t);
+    };
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
     p->set_lead_quantizer(s_.lead_quantizer);
@@ -171,6 +175,12 @@ void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps
     peer_gbps = card_gbps(p->device());
 }
 
+bool ExpertTier::peer_slot_busy(int layer, int card, int32_t local_slot) const {
+    for (const PeerMove& m : peer_moves_)
+        if (m.layer == layer && m.card == card && m.slot == local_slot) return true;
+    return false;
+}
+
 int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks, uint64_t need_bytes,
                                      bool exact_bytes) const {
     const size_t base = (size_t) layer * n_expert_;
@@ -181,6 +191,9 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     best_looks = std::numeric_limits<uint16_t>::max();
     for (int64_t s = lo; s < hi; ++s) {
         const int32_t po = peer_owner_[(size_t) s];
+        if (po < 0) continue;
+        const int rank = (int) (s - lo);
+        if (peer_slot_busy(layer, peer_card_of(layer, rank), peer_local_of(layer, rank))) continue;
         if (peer_compact_ && need_bytes > 0) {
             if (exact_bytes) {
                 if (peer_slot_cap(layer, s) != need_bytes || blob_bytes_at(layer, po) != need_bytes) continue;
@@ -208,7 +221,8 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int ph = peer_n(layer);
     const bool allow_compact_swap = peer_compact_ && (home_swaps_ || tiered_ram(layer) || !exact_places(layer));
-    if (ph == 0 || (exact_places(layer) && !allow_compact_swap) || (peer_compact_ && has_per_expert(layer) && !allow_compact_swap) ||
+    if (ph == 0 || ram_in_flight(layer, e) || (exact_places(layer) && !allow_compact_swap) ||
+        (peer_compact_ && has_per_expert(layer) && !allow_compact_swap) ||
         (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_places_[(size_t) layer].empty()))
         return false;
     uint64_t oldest = ~0ull;
@@ -231,8 +245,9 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
         return false;
     const int32_t out_e = peer_owner_[(size_t) slot];
+    if (out_e < 0) return false;
     const uint64_t in_bytes = blob_bytes_at(layer, e);
-    const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : s_.layers[(size_t) layer].blob_bytes;
+    const uint64_t out_bytes = blob_bytes_at(layer, out_e);
     const int32_t place = take_home_place(layer, e, out_bytes);
     if (place < 0) return false;   // nowhere for the peer's home to go: it stays
     // `slot` is global (peer_owner_'s); the card is told its own number for it

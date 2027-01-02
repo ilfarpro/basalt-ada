@@ -9,9 +9,11 @@
 #include "basalt/platform/clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -33,7 +35,8 @@ namespace basalt::core {
 namespace {
 
 bool is_exl3_family(int t) {
-    return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+    return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t) ||
+           basalt::kernels::cpu::fitq_supported(t);
 }
 
 /// Whether the current device runs the tile products for L: the tiles are built for Blackwell (an Ada peer keeps q8_1).
@@ -164,7 +167,12 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     }
     const Meta hm(h_meta, cap);
     const bool has_layer_types = layer >= 0 && (size_t) layer < stq_gu_types_.size() && !stq_gu_types_[(size_t) layer].empty();
-    const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
+    const bool is_fitq = basalt::kernels::cpu::fitq_supported(armed_L_.gu_type) ||
+                         (has_layer_types && !experts.empty() && experts[0] >= 0 &&
+                          (size_t) experts[0] < stq_gu_types_[(size_t) layer].size() &&
+                          basalt::kernels::cpu::fitq_supported(stq_gu_types_[(size_t) layer][(size_t) experts[0]]));
+    const size_t vec_bytes = is_fitq ? basalt::kernels::cpu::fitq_expert_tail_bytes(n_embd_, n_ff_)
+                                     : basalt::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
     int gu_t_of[kMetaMax], d_t_of[kMetaMax];
     size_t up_off_of[kMetaMax];
     for (int g = 0; g < groups; ++g) {
@@ -180,19 +188,28 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
             gt = stq_gu_types_[(size_t) layer][(size_t) e];
             dt = stq_d_types_[(size_t) layer][(size_t) e];
         }
-        if (!basalt::kernels::exl3_expert_supported(gt, dt, n_embd_, n_ff_)) {
-            err = "peer experts: unsupported STQ/EXL3 expert type";
+        const bool ok_t = is_fitq ? basalt::kernels::fitq_expert_supported(gt, dt, n_embd_, n_ff_)
+                                  : basalt::kernels::exl3_expert_supported(gt, dt, n_embd_, n_ff_);
+        if (!ok_t) {
+            err = is_fitq ? "peer experts: unsupported FITQ2 expert type"
+                          : "peer experts: unsupported STQ/EXL3 expert type";
             return false;
         }
-        const basalt::kernels::NativeExpertLayout lb = basalt::kernels::exl3_expert_layout(gt, dt, n_embd_, n_ff_);
+        const basalt::kernels::NativeExpertLayout lb =
+            is_fitq ? basalt::kernels::fitq_expert_layout(gt, dt, n_embd_, n_ff_)
+                    : basalt::kernels::exl3_expert_layout(gt, dt, n_embd_, n_ff_);
         hm.vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
         hm.dn_off[g] = (uint32_t) lb.down_off;
         gu_t_of[g] = gt;
         d_t_of[g] = dt;
         up_off_of[g] = lb.up_off;
     }
-    constexpr int kMaxRateBuckets = basalt::kernels::cpu::kExl3MaxRateBuckets;
+    constexpr int kMaxRateBuckets =
+        basalt::kernels::cpu::kExl3MaxRateBuckets > basalt::kernels::cpu::kFitqCodeCount
+            ? basalt::kernels::cpu::kExl3MaxRateBuckets
+            : basalt::kernels::cpu::kFitqCodeCount;
     basalt::kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
+    basalt::kernels::FitqRateBucket fgu_b[kMaxRateBuckets], fd_b[kMaxRateBuckets];
     int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
     uint8_t gdone[kMetaMax], ddone[kMetaMax];
     std::fill_n(gdone, groups, (uint8_t) 0);
@@ -210,7 +227,9 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
                     gdone[g] = 1;
                     hm.gu_idx[gpos++] = g;
                 }
-            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+            if (is_fitq) fgu_b[n_gu] = {t, off, gpos - off, up_off_of[g0]};
+            else gu_b[n_gu] = {t, off, gpos - off, up_off_of[g0]};
+            ++n_gu;
         }
         if (!ddone[g0]) {
             if (n_d >= kMaxRateBuckets) {
@@ -224,7 +243,9 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
                     ddone[g] = 1;
                     hm.d_idx[dpos++] = g;
                 }
-            d_b[n_d++] = {t, off, dpos - off, 0};
+            if (is_fitq) fd_b[n_d] = {t, off, dpos - off, 0};
+            else d_b[n_d] = {t, off, dpos - off, 0};
+            ++n_d;
         }
     }
     const bool use_dma = out_override == nullptr && dma_out_ && h_out_ != nullptr;
@@ -274,11 +295,21 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
         return false;
     }
     const uint32_t* dw = (const uint32_t*) d_meta;
-    basalt::kernels::exl3_expert_grouped_v8(
-        n_embd_, n_ff_, (const unsigned long long*) dw, (const int32_t*) (dw + off_start),
-        (const int32_t*) (dw + off_count), (const int32_t*) (dw + off_dst), (const int32_t*) (dw + off_tok),
-        dw + off_vec, dw + off_dn, (const int32_t*) (dw + off_gui), gu_b, n_gu, (const int32_t*) (dw + off_di), d_b, n_d,
-        rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit, armed_L_.gate_softcap, armed_L_.up_softcap);
+    if (is_fitq) {
+        basalt::kernels::fitq_expert_grouped_v8(
+            n_embd_, n_ff_, (const unsigned long long*) dw, (const int32_t*) (dw + off_start),
+            (const int32_t*) (dw + off_count), (const int32_t*) (dw + off_dst), (const int32_t*) (dw + off_tok),
+            dw + off_vec, dw + off_dn, (const int32_t*) (dw + off_gui), fgu_b, n_gu, (const int32_t*) (dw + off_di),
+            fd_b, n_d, rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit, armed_L_.gate_softcap,
+            armed_L_.up_softcap);
+    } else {
+        basalt::kernels::exl3_expert_grouped_v8(
+            n_embd_, n_ff_, (const unsigned long long*) dw, (const int32_t*) (dw + off_start),
+            (const int32_t*) (dw + off_count), (const int32_t*) (dw + off_dst), (const int32_t*) (dw + off_tok),
+            dw + off_vec, dw + off_dn, (const int32_t*) (dw + off_gui), gu_b, n_gu, (const int32_t*) (dw + off_di),
+            d_b, n_d, rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit, armed_L_.gate_softcap,
+            armed_L_.up_softcap);
+    }
     if (out_override != nullptr) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out_override, (const int32_t*) (dw + off_out_row), rows, n_embd_, s);
