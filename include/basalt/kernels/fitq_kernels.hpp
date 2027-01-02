@@ -132,6 +132,21 @@ struct FitqExpertRowsArgs {
     int n_groups_launch;
 };
 
+inline constexpr int kFitqMixedMaxBuckets = 4;
+
+struct FitqMixedBucketDesc {
+    int32_t code_idx;   // 6..9
+    int32_t grp_off;    // offset in grp_idx
+    int32_t slot_end;   // exclusive cumulative blockIdx.y end
+    size_t up_off;      // gate->up byte stride (0 for down)
+};
+
+struct FitqExpertMixedArgs {
+    FitqExpertRowsArgs base;
+    int32_t n_buckets;
+    FitqMixedBucketDesc b[kFitqMixedMaxBuckets];
+};
+
 struct FitqDenseRowsArgs {
     const uint8_t* w;
     const float* s_row;
@@ -195,6 +210,7 @@ inline bool fitq_dense_decode_warp_per_band(int bands, int n_in, int T) {
 
 bool fitq_launch_rows_lo(int type, const FitqExpertRowsArgs& a, void* stream);
 bool fitq_launch_rows_hi(int type, const FitqExpertRowsArgs& a, void* stream);
+bool fitq_launch_rows_mixed_v8(const FitqExpertMixedArgs& a, void* stream);
 bool fitq_launch_dense_lo(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_hi(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_pair_lo(int type, const FitqDensePairArgs& a, void* stream);

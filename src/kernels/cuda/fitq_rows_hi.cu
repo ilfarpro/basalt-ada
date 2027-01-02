@@ -18,6 +18,30 @@ __global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_expert_hi_kernel(Fitq
     fitq_dev::fitq_expert_rows_stage<CodeIdx>(blockIdx.x, blockIdx.y, threadIdx.x, red, a);
 }
 
+__global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_expert_mixed_v8_kernel(FitqExpertMixedArgs ma) {
+    __shared__ KSplitRedSmem red;
+    const int g_slot = (int) blockIdx.y;
+    int prev_end = 0;
+    int bi = 0;
+    for (; bi < ma.n_buckets; ++bi) {
+        if (g_slot < ma.b[bi].slot_end) break;
+        prev_end = ma.b[bi].slot_end;
+    }
+    if (bi >= ma.n_buckets) return;
+    FitqExpertRowsArgs a = ma.base;
+    a.grp_idx = ma.base.grp_idx + ma.b[bi].grp_off;
+    a.up_off = ma.b[bi].up_off;
+    a.n_groups_launch = ma.b[bi].slot_end - prev_end;
+    const unsigned local_slot = (unsigned) (g_slot - prev_end);
+    switch (ma.b[bi].code_idx) {
+        case 6: fitq_dev::fitq_expert_rows_stage<6>(blockIdx.x, local_slot, threadIdx.x, red, a); break;
+        case 7: fitq_dev::fitq_expert_rows_stage<7>(blockIdx.x, local_slot, threadIdx.x, red, a); break;
+        case 8: fitq_dev::fitq_expert_rows_stage<8>(blockIdx.x, local_slot, threadIdx.x, red, a); break;
+        case 9: fitq_dev::fitq_expert_rows_stage<9>(blockIdx.x, local_slot, threadIdx.x, red, a); break;
+        default: break;
+    }
+}
+
 template <int CodeIdx, bool SplitK>
 __global__ void __launch_bounds__(kRowsWarps * 32, 8) fitq_dense_hi_dec_kernel(FitqDenseRowsArgs a) {
     __shared__ KSplitRedSmem red;
@@ -122,6 +146,13 @@ bool fitq_launch_rows_hi(int type, const FitqExpertRowsArgs& a, void* stream) {
         case 14: launch_expert_hi<14>(a, s); return true;
         default: return false;
     }
+}
+
+bool fitq_launch_rows_mixed_v8(const FitqExpertMixedArgs& a, void* stream) {
+    if (a.n_buckets <= 0 || a.base.n_groups_launch <= 0) return true;
+    const dim3 grid((unsigned) (a.base.n_mats * (a.base.n_out / 16)), (unsigned) a.base.n_groups_launch);
+    launch_pdl(fitq_expert_mixed_v8_kernel, grid, dim3(kRowsWarps * 32), 0, (cudaStream_t) stream, a);
+    return true;
 }
 
 bool fitq_launch_dense_hi(int type, const FitqDenseRowsArgs& a, void* stream) {
