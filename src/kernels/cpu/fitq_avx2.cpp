@@ -295,21 +295,14 @@ BASALT_FORCEINLINE __m256i quad_sum_i32(__m256i a, __m256i b) noexcept {
 }
 
 template<int Mode, int FBits, int Kind, int Pos>
-BASALT_FORCEINLINE __m256i v4_decode_one(const uint32_t* p, int wc, int g, const Shuf4Group& sg,
+BASALT_FORCEINLINE __m256i v4_decode_one(const uint32_t* p, int wc, int g, int base,
+                                         __m256i sh_hi, __m256i sh_lo, __m256i shl, __m256i shr,
                                          __m256i k0, __m256i k1) noexcept {
     __m256i st;
     if constexpr (Kind == kExtByte32) {
         st = extract_byte8<Pos>(p, g);
     } else {
-        const __m256i sh_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_hi));
-        const __m256i sh_lo = (Kind == kExtShift32)
-            ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_lo))
-            : _mm256_setzero_si256();
-        const __m256i shl = _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shl));
-        const __m256i shr = (Kind == kExtShift32)
-            ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shr))
-            : _mm256_setzero_si256();
-        st = extract_st<Kind, Pos == kB8First>(p, wc, sg.base, sh_hi, sh_lo, shl, shr);
+        st = extract_st<Kind, Pos == kB8First>(p, wc, base, sh_hi, sh_lo, shl, shr);
     }
     return pack_v4_state<Mode, FBits>(p, (Kind == kExtByte32) ? 16 : wc, g, st, k0, k1);
 }
@@ -320,6 +313,18 @@ template<int NT, int Mode, int FBits, int Kind, bool XorS8, int TileGroup, int P
 BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g, const Shuf4Group& sg,
                                        __m256i k0, __m256i k1, __m256i kOnes,
                                        const int8_t* const (&ap)[NT], __m256i (&sum)[NT]) noexcept {
+    const __m256i sh_hi = (Kind == kExtByte32)
+        ? _mm256_setzero_si256()
+        : _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_hi));
+    const __m256i sh_lo = (Kind == kExtShift32)
+        ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shuf_lo))
+        : _mm256_setzero_si256();
+    const __m256i shl = (Kind == kExtByte32)
+        ? _mm256_setzero_si256()
+        : _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shl));
+    const __m256i shr = (Kind == kExtShift32)
+        ? _mm256_load_si256(reinterpret_cast<const __m256i*>(sg.shr))
+        : _mm256_setzero_si256();
     const uint32_t* tp = bp;
     if constexpr (!XorS8 && TileGroup == 4) {
         // Unsigned max weight <= 30 (fq1p75): 4 * (2 * 30 * 127) = 30,480 < 32,767.
@@ -327,7 +332,7 @@ BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g,
             __m256i p[NT];
             for (int t = 0; t < NT; ++t) p[t] = _mm256_setzero_si256();
             for (int s = 0; s < 4; ++s, tp += W) {
-                const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+                const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg.base, sh_hi, sh_lo, shl, shr, k0, k1);
                 for (int t = 0; t < NT; ++t) {
                     const __m256i av = _mm256_broadcastsi128_si256(
                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + s) * 16)));
@@ -339,7 +344,7 @@ BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g,
     } else if constexpr (!XorS8 && NT >= 4) {
         // At NT>=4 keep zero p[NT] live across decode so the inner loop stays register-resident on AVX2.
         for (int tk = 0; tk < 8; ++tk, tp += W) {
-            const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+            const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg.base, sh_hi, sh_lo, shl, shr, k0, k1);
             for (int t = 0; t < NT; ++t) {
                 const __m256i av = _mm256_broadcastsi128_si256(
                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
@@ -349,9 +354,9 @@ BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g,
     } else if constexpr (!XorS8) {
         // Unsigned max weight <= 57 (fq2..fq4p5): 2 * (2 * 57 * 127) = 28,956 < 32,767.
         for (int tk = 0; tk < 8; tk += 2, tp += 2 * W) {
-            const __m256i qv0 = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+            const __m256i qv0 = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg.base, sh_hi, sh_lo, shl, shr, k0, k1);
             if constexpr (NT == 1) {
-                const __m256i qv1 = v4_decode_one<Mode, FBits, Kind, Pos>(tp + W, wc, g, sg, k0, k1);
+                const __m256i qv1 = v4_decode_one<Mode, FBits, Kind, Pos>(tp + W, wc, g, sg.base, sh_hi, sh_lo, shl, shr, k0, k1);
                 const __m256i av0 = _mm256_broadcastsi128_si256(
                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[0] + tk * 16)));
                 const __m256i av1 = _mm256_broadcastsi128_si256(
@@ -366,7 +371,7 @@ BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g,
                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + tk * 16)));
                     p[t] = _mm256_maddubs_epi16(qv0, av0);
                 }
-                const __m256i qv1 = v4_decode_one<Mode, FBits, Kind, Pos>(tp + W, wc, g, sg, k0, k1);
+                const __m256i qv1 = v4_decode_one<Mode, FBits, Kind, Pos>(tp + W, wc, g, sg.base, sh_hi, sh_lo, shl, shr, k0, k1);
                 for (int t = 0; t < NT; ++t) {
                     const __m256i av1 = _mm256_broadcastsi128_si256(
                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[t] + (tk + 1) * 16)));
@@ -377,7 +382,7 @@ BASALT_FORCEINLINE void v4_group_tiles(const uint32_t* bp, int W, int wc, int g,
         }
     } else {
         for (int tk = 0; tk < 8; ++tk, tp += W) {
-            const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg, k0, k1);
+            const __m256i qv = v4_decode_one<Mode, FBits, Kind, Pos>(tp, wc, g, sg.base, sh_hi, sh_lo, shl, shr, k0, k1);
             const __m256i qa = _mm256_abs_epi8(qv);
             for (int t = 0; t < NT; ++t) {
                 const __m256i av = _mm256_broadcastsi128_si256(
@@ -434,66 +439,39 @@ void run_v4_nt(int W, const uint32_t* w, const float* s_row, float unit, float c
             const int b_off = b * kFitqHad;
             const int8_t* ap[NT];
             for (int t = 0; t < NT; ++t) ap[t] = a[t]->a + b_off;
-            if constexpr (NT >= 4) {
-                // Keep code compact at NT>=4 to avoid register spills and uop-cache pressure.
-                alignas(32) __m256i blk[NT][8];
-                for (int g = 0; g < 8; ++g) {
-                    __m256i s[NT];
-                    v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, g, k0, k1, kOnes, ap, s);
-                    for (int t = 0; t < NT; ++t) blk[t][g] = s[t];
-                }
-                for (int t = 0; t < NT; ++t) {
-                    const __m256i q0 = quad_sum_i32(pair_sum_i32(blk[t][0], blk[t][1]),
-                                                    pair_sum_i32(blk[t][2], blk[t][3]));
-                    const __m256i q1 = quad_sum_i32(pair_sum_i32(blk[t][4], blk[t][5]),
-                                                    pair_sum_i32(blk[t][6], blk[t][7]));
-                    const __m256i ev = _mm256_permute2x128_si256(q0, q1, 0x20);
-                    const __m256i od = _mm256_permute2x128_si256(q0, q1, 0x31);
-                    const __m256i p0 = _mm256_unpacklo_epi32(ev, od);
-                    const __m256i p1 = _mm256_unpackhi_epi32(ev, od);
-                    const __m256i lo = _mm256_permute2x128_si256(p0, p1, 0x20);
-                    const __m256i hi = _mm256_permute2x128_si256(p0, p1, 0x31);
-                    const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
-                    const __m256 f0 = _mm256_load_ps(facc_mem[t][0]);
-                    const __m256 f1 = _mm256_load_ps(facc_mem[t][1]);
-                    _mm256_store_ps(facc_mem[t][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), sb, f0));
-                    _mm256_store_ps(facc_mem[t][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), sb, f1));
-                }
-            } else {
-                // Unroll 4 pairs explicitly: zero branches and zero uninitialized-variable warnings.
-                alignas(32) __m256i q0_buf[NT];
-                alignas(32) __m256i b_buf[NT];
-                __m256i s0[NT], s1[NT];
-                // Pair 0 (g=0, 1)
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 0, k0, k1, kOnes, ap, s0);
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 1, k0, k1, kOnes, ap, s1);
-                for (int t = 0; t < NT; ++t) b_buf[t] = pair_sum_i32(s0[t], s1[t]);
-                // Pair 1 (g=2, 3)
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 2, k0, k1, kOnes, ap, s0);
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 3, k0, k1, kOnes, ap, s1);
-                for (int t = 0; t < NT; ++t) q0_buf[t] = quad_sum_i32(b_buf[t], pair_sum_i32(s0[t], s1[t]));
-                // Pair 2 (g=4, 5)
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 4, k0, k1, kOnes, ap, s0);
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 5, k0, k1, kOnes, ap, s1);
-                for (int t = 0; t < NT; ++t) b_buf[t] = pair_sum_i32(s0[t], s1[t]);
-                // Pair 3 (g=6, 7)
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 6, k0, k1, kOnes, ap, s0);
-                v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 7, k0, k1, kOnes, ap, s1);
-                for (int t = 0; t < NT; ++t) {
-                    const __m256i q0 = q0_buf[t];
-                    const __m256i q1 = quad_sum_i32(b_buf[t], pair_sum_i32(s0[t], s1[t]));
-                    const __m256i ev = _mm256_permute2x128_si256(q0, q1, 0x20);
-                    const __m256i od = _mm256_permute2x128_si256(q0, q1, 0x31);
-                    const __m256i p0 = _mm256_unpacklo_epi32(ev, od);
-                    const __m256i p1 = _mm256_unpackhi_epi32(ev, od);
-                    const __m256i lo = _mm256_permute2x128_si256(p0, p1, 0x20);
-                    const __m256i hi = _mm256_permute2x128_si256(p0, p1, 0x31);
-                    const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
-                    const __m256 f0 = _mm256_load_ps(facc_mem[t][0]);
-                    const __m256 f1 = _mm256_load_ps(facc_mem[t][1]);
-                    _mm256_store_ps(facc_mem[t][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), sb, f0));
-                    _mm256_store_ps(facc_mem[t][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), sb, f1));
-                }
+            // Unroll 4 pairs explicitly: zero branches, no blk[NT][8] stack buffer, zero warnings.
+            alignas(32) __m256i q0_buf[NT];
+            alignas(32) __m256i b_buf[NT];
+            __m256i s0[NT], s1[NT];
+            // Pair 0 (g=0, 1)
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 0, k0, k1, kOnes, ap, s0);
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 1, k0, k1, kOnes, ap, s1);
+            for (int t = 0; t < NT; ++t) b_buf[t] = pair_sum_i32(s0[t], s1[t]);
+            // Pair 1 (g=2, 3)
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 2, k0, k1, kOnes, ap, s0);
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 3, k0, k1, kOnes, ap, s1);
+            for (int t = 0; t < NT; ++t) q0_buf[t] = quad_sum_i32(b_buf[t], pair_sum_i32(s0[t], s1[t]));
+            // Pair 2 (g=4, 5)
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 4, k0, k1, kOnes, ap, s0);
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 5, k0, k1, kOnes, ap, s1);
+            for (int t = 0; t < NT; ++t) b_buf[t] = pair_sum_i32(s0[t], s1[t]);
+            // Pair 3 (g=6, 7)
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 6, k0, k1, kOnes, ap, s0);
+            v4_run_group<NT, Mode, FBits, Kind, XorS8, TileGroup>(bp, W, tab, 7, k0, k1, kOnes, ap, s1);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i q0 = q0_buf[t];
+                const __m256i q1 = quad_sum_i32(b_buf[t], pair_sum_i32(s0[t], s1[t]));
+                const __m256i ev = _mm256_permute2x128_si256(q0, q1, 0x20);
+                const __m256i od = _mm256_permute2x128_si256(q0, q1, 0x31);
+                const __m256i p0 = _mm256_unpacklo_epi32(ev, od);
+                const __m256i p1 = _mm256_unpackhi_epi32(ev, od);
+                const __m256i lo = _mm256_permute2x128_si256(p0, p1, 0x20);
+                const __m256i hi = _mm256_permute2x128_si256(p0, p1, 0x31);
+                const __m256 sb = _mm256_set1_ps(a[t]->scale[b]);
+                const __m256 f0 = _mm256_load_ps(facc_mem[t][0]);
+                const __m256 f1 = _mm256_load_ps(facc_mem[t][1]);
+                _mm256_store_ps(facc_mem[t][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), sb, f0));
+                _mm256_store_ps(facc_mem[t][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), sb, f1));
             }
         }
         const int r_base = band * 16;
