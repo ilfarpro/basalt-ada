@@ -831,7 +831,8 @@ struct BusSplit {
 /// If the admission rule prevents that split, an early bus finish does not say to increase the share.
 inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
     const int n = copyable + cpu_only;
-    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    if (probe && copyable > 0 && n >= 2 && want == 0) want = 1;
     const bool observe = probe && want > 0 && want <= copyable && n >= 2;
     const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
     return {copies, observe};

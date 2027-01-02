@@ -724,6 +724,13 @@ int main(int argc, char** argv) {
     // split_k = 2 for bands=320, n_in/128 >= 16
     ok = check_dense(kFitqTypeBase + 10, 2048, 5120, 1, 128, 128, true, 5) && ok;
     ok = check_dense(kFitqTypeBase + 14, 2048, 5120, 1, 128, 128, true, 5) && ok;
+    // Decode-vs-prefill invariance (T=17) for fq4p5..fq6 including WPB and sk=2 shapes
+    ok = check_dense(kFitqTypeBase + 11, 256, 128, 1, 128, 128, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 12, 256, 128, 1, 128, 128, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 13, 256, 128, 1, 128, 128, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 13, 1280, 8192, 1, 128, 128, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 1280, 8192, 1, 128, 128, true, 17) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 2048, 5120, 1, 128, 128, true, 17) && ok;
     ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 1) && ok;
     ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 5) && ok;
     ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 17) && ok;
