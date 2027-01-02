@@ -128,6 +128,7 @@ public:
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    bool dense_rows_fitq(const DevTensor& w, int rows, int cols, const float* x, int T, float* out, void* stream) override;
     void detach() override;
     bool rebind(LayerOps& ops, std::string& err) override;
 private:

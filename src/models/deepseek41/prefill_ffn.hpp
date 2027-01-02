@@ -17,6 +17,7 @@ struct ShareRates;
 
 namespace basalt::models::deepseek41 {
 
+struct DevTensor;
 class DsModel;
 class LayerOps;
 class StqPeerPrefill;
@@ -106,6 +107,9 @@ public:
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
                             void* stream) = 0;
+    /// FITQ 2.0 counterpart of `dense_rows`: processes `n_tokens` in sub-chunks of `kSharedRows` (1024) reusing `xq1_`.
+    virtual bool dense_rows_fitq(const DevTensor& w, int rows, int cols, const float* x, int n_tokens, float* out,
+                                 void* stream) = 0;
     /// Detaches from the current session's LayerOps, stopping prefetch and draining internal streams.
     virtual void detach() = 0;
     /// Rebinds to another session's LayerOps without reallocating GPU workspaces.
