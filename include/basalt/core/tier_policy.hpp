@@ -1029,4 +1029,25 @@ inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, 
     return std::min(acc_budget, std::max(base_peer, grow_budget));
 }
 
+/// Whether a partial VMM reclaim (`!ok || !all`) should emit a warning, updating `last_warn_mapped`.
+/// Always warns on VMM failure (`!ok`), on the first partial reclaim after being full, or whenever the
+/// reclaimed mapped ceiling drops further (`now_mapped < last_warn_mapped`). Silent when reclaiming back
+/// to the same or higher partial ceiling across repeated lend/reclaim cycles; resets on full reclaim.
+inline bool should_warn_partial_reclaim(bool ok, bool all, int64_t now_mapped, int64_t& last_warn_mapped) {
+    if (ok && all) {
+        last_warn_mapped = -1;
+        return false;
+    }
+    if (!ok) {
+        last_warn_mapped = now_mapped;
+        return true;
+    }
+    if (last_warn_mapped >= 0 && now_mapped >= last_warn_mapped) {
+        last_warn_mapped = now_mapped;
+        return false;
+    }
+    last_warn_mapped = now_mapped;
+    return true;
+}
+
 }  // namespace basalt::core::policy

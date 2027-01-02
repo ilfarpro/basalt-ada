@@ -668,6 +668,8 @@ private:
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
     uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
+    int64_t base_reclaim_warn_mapped_ = -1; ///< last partial-reclaim mapped ceiling warned for cache_ (-1: full/unwarned)
+    int64_t ext_reclaim_warn_mapped_ = -1;  ///< last partial-reclaim mapped ceiling warned for ext_ (-1: full/unwarned)
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1

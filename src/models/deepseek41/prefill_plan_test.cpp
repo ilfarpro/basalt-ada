@@ -309,6 +309,11 @@ int main() {
         CHECK(plan_chunk_tokens(0, 0, 404, false) == 404);
         CHECK(plan_chunk_tokens(0, 0, 4096, true) == 4096);
         CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
+        CHECK(plan_chunk_tokens(0, 34450, 4096, true, true) == 4096);
+        CHECK(plan_chunk_tokens(8192, 34450, 4096, true, true) == 4096);
+        CHECK(plan_chunk_tokens(8192, 10000, 1096, true, true) == 1096);
+        CHECK(plan_chunk_tokens(8192, 0, 4096, true, true) == 4096);
+        CHECK(plan_chunk_tokens(8192, 1808, 1808, false, true) == 1808);
     }
 
     // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;

@@ -22,7 +22,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
-        const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
+        const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more, r.between);
         reopen_plan_ = 0;
         // a final short tail after a yield boundary (or on STQ packs even while prefill_ is open) runs decode
         // windows on the whole tier instead of reading a handful of tokens through the chunked prompt path
