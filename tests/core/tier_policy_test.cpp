@@ -460,6 +460,11 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+        CHECK(!light_spill(0, 384));
+        CHECK(light_spill(35, 384));
+        CHECK(light_spill(95, 384));
+        CHECK(!light_spill(96, 384));
+        CHECK(!light_spill(200, 384));
     }
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
     {

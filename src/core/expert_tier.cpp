@@ -833,6 +833,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const platform::FileCache cache =
             core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
         if (!reads_.open(s_.path, s_.fd, err, cache)) return false;
+        const program::ExpertSpill sp = spill();
+        light_spill_ = !direct_vram_ssd_ && core::policy::light_spill(sp.experts, (int64_t) n_layers_ * (int64_t) n_expert_);
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
         // would only read it again.

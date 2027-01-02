@@ -25,6 +25,14 @@ inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
     return true;
 }
 
+/// True when only a minority of experts spill to the file (< 25% of total experts, so GPU + pinned RAM hold > 75%
+/// of the model and almost all misses come from pinned RAM). Light-spill tiers promote pinned RAM misses with the
+/// same repeat-miss / direct copy-slot admission rules as non-spilling tiers instead of throttling behind
+/// kPromoteUses=12 (which is reserved for heavy SSD-backed tiers).
+inline bool light_spill(int64_t file_experts, int64_t total_experts) {
+    return file_experts > 0 && total_experts > 0 && file_experts * 4 < total_experts;
+}
+
 /// Whether the tokens from `token` to `token + n` cross a multiple of `period` (0: never).
 inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
     return period > 0 && token / period != (token + n) / period;

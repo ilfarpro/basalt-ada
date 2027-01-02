@@ -184,5 +184,63 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         std::remove(mpath.c_str());
     }
+    // Light spill (< 25% of experts on SSD): pinned RAM misses promote on repeat miss (2 uses) instead of kPromoteUses.
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-light-spill";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts - kSlots - 6;   // 6/48 = 12.5% file (< 25%)
+        spec.diag_tier_vram = kSlots;
+        spec.fetch_scratch = 4;
+        spec.fetch_spill_hits = true;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "light spill test setup: %s\n", err.c_str());
+            return 1;
+        }
+        CHECK(tier.spill().experts == kLayers * 6);
+        CHECK(tier.light_spill());
+        int32_t e = kSlots;
+        while (e < kExperts && !tier.locate(0, e).pinned) ++e;
+        int32_t e2 = e + 1;
+        while (e2 < kExperts && !tier.locate(0, e2).pinned) ++e2;
+        if (e >= kExperts || e2 >= kExperts) return 1;
+        const int32_t pair[] = {e, e2};
+        const int start[] = {0, 2, 3};
+        for (int use = 0; use < 2; ++use) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, pair, 2, lk, err));
+            (void) tier.fetch_rows(0, lk, start);
+            if (lk.fetched[0] || lk.fetched[1]) {
+                CHECK(tier.await_fetch(nullptr, err));
+                tier.release_fetch(nullptr);
+            }
+            tier.promote(0, lk);
+            tier.mark_gap(nullptr);
+            tier.pump(-1, core::ExpertTier::kAllPieces);
+            tier.settle();
+        }
+        const auto hot = tier.locate(0, e);
+        CHECK(hot.dev != nullptr);
+        if (hot.dev) {
+            std::vector<uint8_t> back(blob);
+            CHECK(cudaMemcpy(back.data(), hot.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), data.data() + (size_t) e * blob, blob) == 0);
+        }
+    }
     return 0;
 }
