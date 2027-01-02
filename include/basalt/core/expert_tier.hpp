@@ -315,6 +315,7 @@ public:
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
+    bool light_spill() const { return light_spill_; }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -835,6 +836,7 @@ private:
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
+    bool light_spill_ = false;
     std::vector<uint32_t> slot_prefix_;
     bool shared_base() const;
     uint64_t direct_capacity(uint64_t bytes) const;

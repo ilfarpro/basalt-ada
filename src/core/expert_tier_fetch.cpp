@@ -432,13 +432,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const int bank = fetch_scratch_bank_;
     uint64_t scratch_off = 0;
     bool waited_scratch = false;
+    const bool heavy_spill = spilling && !light_spill_;
     for (int idx = 0; idx < n_ord && left > 0; ++idx) {
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool admit = !use_scratch
                                ? true
-                               : ((spilling || defer_home_promo)
+                               : ((heavy_spill || defer_home_promo)
                                       ? false
                                       : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
                                                              : (!protect_lru || earns_slot(i))));
