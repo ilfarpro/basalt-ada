@@ -661,8 +661,45 @@ void bench_dense(int type, int n_in, int n_out, int groups, int T, const char* l
     ck(cudaEventElapsedTime(&ms, e0, e1), "bd elap");
     const double us = 1000.0 * (double) ms / (double) reps;
     const double gbps = (double) wbytes / (us * 1e3);
-    std::printf("bench dense %-22s type=%d T=%d: %7.2f us  (%6.1f GB/s, w=%.1f MB, bufs=%d)\n",
-                label, type, T, us, gbps, (double) wbytes / 1e6, n_buf);
+    if (T >= 64) {
+        const double tops = (2.0 * (double) T * (double) groups * (double) n_in * (double) n_out) / (us * 1e6);
+        fitq_dense_quantize_act(type, hdr, d_blobs[0], d_x, (int64_t) groups * n_in, (int64_t) groups * n_out, T, d_scr, nullptr);
+        ck(cudaDeviceSynchronize(), "bd qact");
+        const int blocks_per_grp = n_in / 128;
+        const int total_in = groups * n_in;
+        const int total_blocks = groups * blocks_per_grp;
+        const auto al256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+        FitqActBuf act{};
+        act.a = reinterpret_cast<int8_t*>(d_scr);
+        act.scale = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_scr) + al256((size_t) T * (size_t) total_in));
+        act.sum_a = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(act.scale) +
+                                               al256((size_t) T * (size_t) total_blocks * sizeof(float)));
+        const uint8_t* w0 = d_blobs[0] + sizeof(hdr);
+        const float* sr0 = reinterpret_cast<const float*>(d_blobs[0] + fitq_dense_srow_off(type, n_in, (int64_t) groups * n_out));
+        const float unit = fitq_default_unit(type);
+        FitqDenseRowsArgs ka{w0, sr0, unit, act, d_y, n_in, n_out, groups, T, total_in};
+        for (int i = 0; i < 4; ++i) {
+            ka.w = d_blobs[i % n_buf] + sizeof(hdr);
+            fitq_launch_dense_tiled(type, ka, nullptr);
+        }
+        ck(cudaDeviceSynchronize(), "bd kwarm");
+        ck(cudaEventRecord(e0), "bd kr0");
+        for (int i = 0; i < reps; ++i) {
+            ka.w = d_blobs[i % n_buf] + sizeof(hdr);
+            fitq_launch_dense_tiled(type, ka, nullptr);
+        }
+        ck(cudaEventRecord(e1), "bd kr1");
+        ck(cudaEventSynchronize(e1), "bd ksync");
+        float kms = 0.0f;
+        ck(cudaEventElapsedTime(&kms, e0, e1), "bd kelap");
+        const double kus = 1000.0 * (double) kms / (double) reps;
+        const double ktops = (2.0 * (double) T * (double) groups * (double) n_in * (double) n_out) / (kus * 1e6);
+        std::printf("bench dense %-16s type=%d T=%4d: e2e=%7.2fus (%5.1f TOPS)  kern=%7.2fus (%5.1f TOPS, %5.1f GB/s)\n",
+                    label, type, T, us, tops, kus, ktops, (double) wbytes / (kus * 1e3));
+    } else {
+        std::printf("bench dense %-22s type=%d T=%d: %7.2f us  (%6.1f GB/s, w=%.1f MB, bufs=%d)\n",
+                    label, type, T, us, gbps, (double) wbytes / 1e6, n_buf);
+    }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     for (int i = 1; i < n_buf; ++i) cudaFree(d_blobs[i]);
     cudaFree(d_blob); cudaFree(d_x); cudaFree(d_y); cudaFree(d_scr);
@@ -984,6 +1021,12 @@ void run_bench() {
     bench_dense(kFitqTypeBase + 6,  5120, 4608,  1, 5, "gu_fq2", 40);
     bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 1, "wo_b_fq4", 40);
     bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 1, "wo_b_fq6", 40);
+    bench_dense(kFitqTypeBase + 14, 1280, 32768, 1, 1024, "wq_b_fq6", 20);
+    bench_dense(kFitqTypeBase + 14, 8192, 5120,  1, 1024, "wo_b_fq6", 20);
+    bench_dense(kFitqPlain8,        4096, 1024,  8, 1024, "wo_a_plain8", 20);
+    bench_dense(kFitqTypeBase + 10, 4096, 1024,  8, 1024, "wo_a_fq4", 20);
+    bench_dense(kFitqTypeBase + 12, 5120, 2304,  1, 1024, "sh_gate_fq5", 20);
+    bench_dense(kFitqPlain8,        1024, 25600, 1, 1024, "engram_kv_p8", 20);
     bench_experts(kFitqTypeBase + 10, 5120, 2304, 10, 15, "dspark_fq4", 30);
     bench_experts(kFitqTypeBase + 1,  5120, 2304, 1, 1, "main_fq0p75", 60);
     bench_experts(kFitqTypeBase + 2,  5120, 2304, 1, 1, "main_fq1", 60);
@@ -1025,6 +1068,19 @@ int main(int argc, char** argv) {
     ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 128, true, 70) && ok;
     ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 5) && ok;
     ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 70) && ok;
+    // Block-tiled INT8 MMA prefill (T >= 64) parity & invariance vs T=1 and T=33
+    ok = check_dense(kFitqTypeBase + 4,  256, 128, 1, 128, 1, true, 64) && ok;
+    ok = check_dense(kFitqTypeBase + 10, 256, 128, 1, 128, 1, true, 64) && ok;
+    ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 256) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 256, 128, 1, 128, 128, true, 64) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 256, 144, 1, 128, 1, true, 70) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 1280, 1024, 1, 128, 128, true, 256) && ok;
+    ok = check_dense(kFitqPlain8,        256, 128, 1, 128, 1, true, 64) && ok;
+    ok = check_dense(kFitqPlain8,        256, 128, 8, 128, 1, true, 256) && ok;
+    ok = check_dense(kFitqPlain8,        1280, 1024, 1, 128, 128, true, 256) && ok;
+    // Large-K (n_blocks >= 32) tests exercising the double-buffered 128_kernel
+    ok = check_dense(kFitqTypeBase + 14, 4096, 128,  2, 128, 1, true, 256) && ok;
+    ok = check_dense(kFitqPlain8,        4096, 128,  2, 128, 1, true, 256) && ok;
     // WPB decode path (bands >= 512, n_in/128 <= 16)
     ok = check_dense(kFitqTypeBase + 10, 1280, 8192, 1, 128, 128, true, 5) && ok;
     ok = check_dense(kFitqTypeBase + 12, 1280, 8192, 1, 128, 128, true, 5) && ok;

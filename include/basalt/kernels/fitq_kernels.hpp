@@ -213,6 +213,7 @@ bool fitq_launch_rows_hi(int type, const FitqExpertRowsArgs& a, void* stream);
 bool fitq_launch_rows_mixed_v8(const FitqExpertMixedArgs& a, void* stream);
 bool fitq_launch_dense_lo(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_hi(int type, const FitqDenseRowsArgs& a, void* stream);
+bool fitq_launch_dense_tiled(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_pair_lo(int type, const FitqDensePairArgs& a, void* stream);
 bool fitq_launch_dense_pair_hi(int type, const FitqDensePairArgs& a, void* stream);
 

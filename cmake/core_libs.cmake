@@ -120,6 +120,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/exl3_pair_w8.cu
     src/kernels/cuda/fitq_rows_lo.cu
     src/kernels/cuda/fitq_rows_hi.cu
+    src/kernels/cuda/fitq_dense_tiled.cu
     src/kernels/cuda/fitq_experts.cu
     src/kernels/cuda/fitq_dequant.cu
     src/kernels/cuda/quantize_act.cu
@@ -176,6 +177,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/fitq_rows_lo.cu
                         src/kernels/cuda/fitq_rows_hi.cu
+                        src/kernels/cuda/fitq_dense_tiled.cu
                         src/kernels/cuda/fitq_experts.cu
                         src/kernels/cuda/fitq_dense.cu
                         src/kernels/cuda/fitq_vhead.cu

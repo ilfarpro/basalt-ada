@@ -229,7 +229,8 @@ void run_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, c
                split_k > 1 ? y : nullptr, nullptr, (int) total_out);
 
     FitqDenseRowsArgs a{bv.w, bv.s_row, bv.unit, act, y, (int) group_in, (int) group_out, n_groups, T, (int) total_in};
-    if (!fitq_launch_dense_lo(type, a, stream) && !fitq_launch_dense_hi(type, a, stream)) {
+    if (!fitq_launch_dense_tiled(type, a, stream) &&
+        !fitq_launch_dense_lo(type, a, stream) && !fitq_launch_dense_hi(type, a, stream)) {
         basalt::log::error("basalt", "fitq_dense_gemm: unsupported type %d", type);
         std::exit(1);
     }
@@ -331,11 +332,20 @@ void fitq_dense_pair_swiglu_down(int gu_type, const cpu::FitqMatHeader& g_hdr, c
                x, gv.sign_in, g_hdr.rot_in > 1, act_in.a, act_in.scale, act_in.sum_a, (int) n_in, 1,
                gu_sk > 1 ? sh_g : nullptr, gu_sk > 1 ? sh_u : nullptr, (int) n_ff);
 
-    FitqDensePairArgs pa{gv.w, uv.w, gv.s_row, uv.s_row, gv.unit, uv.unit, act_in, sh_g, sh_u,
-                         (int) n_in, (int) n_ff, T};
-    if (!fitq_launch_dense_pair_lo(gu_type, pa, stream) && !fitq_launch_dense_pair_hi(gu_type, pa, stream)) {
-        basalt::log::error("basalt", "fitq_dense_pair_swiglu_down: unsupported gu type %d", gu_type);
-        std::exit(1);
+    if (T >= 64) {
+        FitqDenseRowsArgs g_args{gv.w, gv.s_row, gv.unit, act_in, sh_g, (int) n_in, (int) n_ff, 1, T, (int) n_in};
+        FitqDenseRowsArgs u_args{uv.w, uv.s_row, uv.unit, act_in, sh_u, (int) n_in, (int) n_ff, 1, T, (int) n_in};
+        if (!fitq_launch_dense_tiled(gu_type, g_args, stream) || !fitq_launch_dense_tiled(gu_type, u_args, stream)) {
+            basalt::log::error("basalt", "fitq_dense_pair_swiglu_down: unsupported gu type %d", gu_type);
+            std::exit(1);
+        }
+    } else {
+        FitqDensePairArgs pa{gv.w, uv.w, gv.s_row, uv.s_row, gv.unit, uv.unit, act_in, sh_g, sh_u,
+                             (int) n_in, (int) n_ff, T};
+        if (!fitq_launch_dense_pair_lo(gu_type, pa, stream) && !fitq_launch_dense_pair_hi(gu_type, pa, stream)) {
+            basalt::log::error("basalt", "fitq_dense_pair_swiglu_down: unsupported gu type %d", gu_type);
+            std::exit(1);
+        }
     }
 
     const int dn_sk = fitq_dense_decode_split_k((int) (n_in / 16), (int) n_ff, T);
@@ -346,7 +356,8 @@ void fitq_dense_pair_swiglu_down(int gu_type, const cpu::FitqMatHeader& g_hdr, c
                dn_sk > 1 ? out : nullptr, (int) n_in);
 
     FitqDenseRowsArgs da{dv.w, dv.s_row, dv.unit, act_mid, out, (int) n_ff, (int) n_in, 1, T, (int) n_ff};
-    if (!fitq_launch_dense_lo(dn_type, da, stream) && !fitq_launch_dense_hi(dn_type, da, stream)) {
+    if (!fitq_launch_dense_tiled(dn_type, da, stream) &&
+        !fitq_launch_dense_lo(dn_type, da, stream) && !fitq_launch_dense_hi(dn_type, da, stream)) {
         basalt::log::error("basalt", "fitq_dense_pair_swiglu_down: unsupported dn type %d", dn_type);
         std::exit(1);
     }
@@ -391,7 +402,8 @@ void fitq_dense_grouped_then_dense(int a_type, const cpu::FitqMatHeader& a_hdr, 
                a_sk > 1 ? mid : nullptr, nullptr, (int) total_mid);
 
     FitqDenseRowsArgs aa{av.w, av.s_row, av.unit, act_a, mid, (int) group_in, (int) group_out, n_groups, T, (int) total_in};
-    if (!fitq_launch_dense_lo(a_type, aa, stream) && !fitq_launch_dense_hi(a_type, aa, stream)) {
+    if (!fitq_launch_dense_tiled(a_type, aa, stream) &&
+        !fitq_launch_dense_lo(a_type, aa, stream) && !fitq_launch_dense_hi(a_type, aa, stream)) {
         basalt::log::error("basalt", "fitq_dense_grouped_then_dense: unsupported a type %d", a_type);
         std::exit(1);
     }
@@ -403,7 +415,8 @@ void fitq_dense_grouped_then_dense(int a_type, const cpu::FitqMatHeader& a_hdr, 
                b_sk > 1 ? y : nullptr, (int) final_out);
 
     FitqDenseRowsArgs ba{bv.w, bv.s_row, bv.unit, act_b, y, (int) total_mid, (int) final_out, 1, T, (int) total_mid};
-    if (!fitq_launch_dense_lo(b_type, ba, stream) && !fitq_launch_dense_hi(b_type, ba, stream)) {
+    if (!fitq_launch_dense_tiled(b_type, ba, stream) &&
+        !fitq_launch_dense_lo(b_type, ba, stream) && !fitq_launch_dense_hi(b_type, ba, stream)) {
         basalt::log::error("basalt", "fitq_dense_grouped_then_dense: unsupported b type %d", b_type);
         std::exit(1);
     }
