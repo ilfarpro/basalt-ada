@@ -312,11 +312,8 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
         }
         if (any_non_p2p) {
-            // Reuse PromptHost's persistent portable pinned activation broadcast and shared return buffers so
-            // prompt open/close never pays multi-GB cudaHostAlloc/cudaFreeHost cost.
-            host.ensure_stq_peer_host(cap_, (int64_t) E, g_.n_embd);
-            stq_h_x_ = host.stq_h_x;
-            stq_h_x_f16_ = host.stq_h_x_f16;
+            // Prepare streams/events before opening peers so we can reuse PromptHost's persistent portable pinned
+            // activation broadcast and shared return buffers and grow only what open peers actually need.
             if (cudaEventCreateWithFlags(&stq_ret_free_ev_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
                 stq_ret_free_ev_ = nullptr;
@@ -341,7 +338,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
-            if (host.stq_peer_ret != nullptr && host.stq_ret_rows >= (int64_t) E && stq_ret_free_ev_ != nullptr) {
+            if (host.stq_peer_ret != nullptr && host.stq_ret_rows >= (int64_t) cap_ && stq_ret_free_ev_ != nullptr) {
                 dims.host_ret = host.stq_peer_ret;
                 dims.host_ret_rows = host.stq_ret_rows;
                 dims.host_ret_free_ev = stq_ret_free_ev_;
@@ -362,6 +359,34 @@ bool PrefillFfnImpl::init(std::string& err) {
                                   dims.peer_device);
             }
             stq_peers_[c] = std::move(sp);
+        }
+        if (any_non_p2p) {
+            int n_non_p2p = 0;
+            bool need_f32 = false;
+            bool all_reduce = true;
+            for (const auto& sp : stq_peers_) {
+                if (!sp || !sp->is_open() || sp->can_p2p()) continue;
+                ++n_non_p2p;
+                if (!sp->fp16_x_only()) need_f32 = true;
+                if (!sp->can_reduce()) all_reduce = false;
+            }
+            if (n_non_p2p > 0) {
+                const int64_t need_ret =
+                    all_reduce ? std::min<int64_t>((int64_t) E, (int64_t) n_non_p2p * (int64_t) cap_) : (int64_t) E;
+                const float* prev_ret = host.stq_peer_ret;
+                const int64_t prev_rows = host.stq_ret_rows;
+                host.ensure_stq_peer_host(need_f32 ? cap_ : 0, need_ret, g_.n_embd, cap_);
+                if (host.stq_peer_ret != prev_ret || host.stq_ret_rows != prev_rows) {
+                    for (const auto& sp : stq_peers_) {
+                        if (sp && sp->is_open() && !sp->can_p2p())
+                            sp->set_host_ret(host.stq_peer_ret, host.stq_ret_rows);
+                    }
+                }
+                if (d2h_st_ != nullptr) {
+                    stq_h_x_ = host.stq_h_x;
+                    stq_h_x_f16_ = host.stq_h_x_f16;
+                }
+            }
         }
     }
     return true;

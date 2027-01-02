@@ -31,7 +31,7 @@ public:
     /// The ring at `pieces` experts (its contents are not kept).
     bool set_ring(int pieces, std::string& err);
     /// Grows persistent portable pinned STQ non-P2P peer staging buffers (soft: keeps old buffers on failure).
-    void ensure_stq_peer_host(int tokens, int64_t ret_rows, int n_embd);
+    void ensure_stq_peer_host(int f32_tokens, int64_t ret_rows, int n_embd, int f16_tokens = -1);
     /// Copy the distinct input rows from the device into hrows in CPU job order, ready to quantize on return.
     bool read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const;
     /// Page-locked bytes, which the driver keeps tracking memory for.
@@ -64,10 +64,11 @@ public:
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw
-    float* stq_h_x = nullptr;           ///< [stq_x_cap][n_embd] portable pinned FP32 activations (non-P2P peers)
-    uint16_t* stq_h_x_f16 = nullptr;    ///< [stq_x_cap][n_embd] portable pinned FP16 activations (non-P2P peers)
+    float* stq_h_x = nullptr;           ///< [stq_x_f32_cap][n_embd] portable pinned FP32 activations (non-P2P peers)
+    uint16_t* stq_h_x_f16 = nullptr;    ///< [stq_x_f16_cap][n_embd] portable pinned FP16 activations (non-P2P peers)
     float* stq_peer_ret = nullptr;      ///< [stq_ret_rows][n_embd] shared portable pinned return buffer (non-P2P peers)
-    int stq_x_cap = 0;                  ///< token capacity of stq_h_x / stq_h_x_f16
+    int stq_x_f32_cap = 0;              ///< token capacity of stq_h_x
+    int stq_x_f16_cap = 0;              ///< token capacity of stq_h_x_f16
     int64_t stq_ret_rows = 0;           ///< row capacity of stq_peer_ret
 
     struct Image {

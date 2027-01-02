@@ -206,10 +206,8 @@ struct StqPeerPrefill::Impl {
                 return false;
             }
         }
-        // the largest chunk whose buffers fit in the peer's free VRAM beside its reserve; prefer enabling
-        // peer-side FP32 weighted reduction (d_acc_ + d_w_ + grouping scratch) while keeping double-buffered d_out_[1]
-        // for overlapped raw-row return, dropping d_out_[1] only if needed, and falling back without reduction so
-        // open() never shrinks decode slots.
+        // Prefer enabling peer-side FP32 weighted reduction (d_acc_ + d_w_ + grouping scratch) across both FP32 and
+        // half-size FP16 d_x_ before falling back without reduction so open() never shrinks decode slots.
         const uint64_t avail = free_b > d.peer_reserve_bytes ? free_b - d.peer_reserve_bytes : 0;
         const size_t n_u_start = (size_t) d.max_rows + kFusedPlanCap + 1;
         const uint64_t reduce_extra = (uint64_t) d.max_tokens * (uint64_t) d.n_embd * 4ull +
@@ -223,45 +221,53 @@ struct StqPeerPrefill::Impl {
         bool want_f16 = false;
         uint64_t best_need = 0;
         const prefillp::StqPeerDims pd = to_plan_dims(d);
-        for (const bool try_f16 : {false, true}) {
-            if (try_f16 && !d.allow_fp16_x) continue;
-            for (const int64_t c : kReduceChunkCandidates) {
-                const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16) + reduce_extra;
-                best_need = need;
-                if (d.enable_reduce && need + kSlackBytes <= avail) {
-                    picked = c;
-                    want_reduce = true;
-                    want_out1 = true;
-                    want_f16 = try_f16;
-                    break;
+        if (d.enable_reduce) {
+            for (const bool try_f16 : {false, true}) {
+                if (try_f16 && !d.allow_fp16_x) continue;
+                for (const int64_t c : kReduceChunkCandidates) {
+                    const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16) + reduce_extra;
+                    best_need = need;
+                    if (need + kSlackBytes <= avail) {
+                        picked = c;
+                        want_reduce = true;
+                        want_out1 = true;
+                        want_f16 = try_f16;
+                        break;
+                    }
                 }
-            }
-            if (picked > 0) break;
-            for (const int64_t c : kReduceChunkCandidates) {
-                const int64_t cr_cand = std::min<int64_t>(c, d.max_rows);
-                const uint64_t d_out1_saved = (uint64_t) cr_cand * (uint64_t) d.n_embd * 4ull;
-                const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16) - d_out1_saved + reduce_extra;
-                best_need = need;
-                if (d.enable_reduce && need + kSlackBytes <= avail) {
-                    picked = c;
-                    want_reduce = true;
-                    want_out1 = false;
-                    want_f16 = try_f16;
-                    break;
+                if (picked > 0) break;
+                for (const int64_t c : kReduceChunkCandidates) {
+                    const int64_t cr_cand = std::min<int64_t>(c, d.max_rows);
+                    const uint64_t d_out1_saved = (uint64_t) cr_cand * (uint64_t) d.n_embd * 4ull;
+                    const uint64_t need =
+                        prefillp::stq_peer_footprint(pd, c, false, try_f16) - d_out1_saved + reduce_extra;
+                    best_need = need;
+                    if (need + kSlackBytes <= avail) {
+                        picked = c;
+                        want_reduce = true;
+                        want_out1 = false;
+                        want_f16 = try_f16;
+                        break;
+                    }
                 }
+                if (picked > 0) break;
             }
-            if (picked > 0) break;
-            for (const int64_t c : kChunkCandidates) {
-                const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16);
-                best_need = need;
-                if (need + kSlackBytes <= avail) {
-                    picked = c;
-                    want_out1 = true;
-                    want_f16 = try_f16;
-                    break;
+        }
+        if (picked == 0) {
+            for (const bool try_f16 : {false, true}) {
+                if (try_f16 && !d.allow_fp16_x) continue;
+                for (const int64_t c : kChunkCandidates) {
+                    const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16);
+                    best_need = need;
+                    if (need + kSlackBytes <= avail) {
+                        picked = c;
+                        want_out1 = true;
+                        want_f16 = try_f16;
+                        break;
+                    }
                 }
+                if (picked > 0) break;
             }
-            if (picked > 0) break;
         }
         if (picked == 0) {
             err = "deepseek41: stq peer prefill: not enough free VRAM on the peer card (free " +
@@ -1120,6 +1126,12 @@ bool StqPeerPrefill::can_reduce() const { return m_ && m_->can_reduce_; }
 bool StqPeerPrefill::can_p2p() const { return m_ && m_->can_p2p_; }
 
 int StqPeerPrefill::peer_device() const { return m_ ? m_->peer_device : -1; }
+
+void StqPeerPrefill::set_host_ret(float* ptr, int64_t rows) {
+    if (!m_ || m_->h_ret_owned_ || m_->can_p2p_) return;
+    m_->h_ret_ = ptr;
+    m_->h_ret_rows_ = rows;
+}
 
 void* StqPeerPrefill::x_done_event() const { return m_ ? (void*) m_->x_on_peer_ev_ : nullptr; }
 

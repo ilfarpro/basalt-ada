@@ -335,14 +335,17 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    const int max_chunk = (d.stq_dq_bytes > 0 && !split_ && m_.gpus().cards.size() > 1)
+                              ? prefillp::kHomeChunk
+                              : prefillp::kMaxChunk;
+    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, max_chunk);
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
-    if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t).chunk) return false;
+    if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t, max_chunk).chunk) return false;
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        fit = prefillp::plan_chunk(d, free_b, margin, plan_t, max_chunk);
     }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
@@ -380,7 +383,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::kMaxChunk;
+    int c = (d.stq_dq_bytes > 0 && !split_ && m_.gpus().cards.size() > 1)
+                ? prefillp::kHomeChunk
+                : prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     const uint64_t margin = d.stq_dq_bytes > 0 ? prefillp::kStqMargin : prefillp::kMargin;
     return prefillp::chunk_bytes(d, c, tokens) + margin + (256ull << 20);
