@@ -382,6 +382,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
         if (tier_failed_) return false;
         std::string e;
         ++backing_epoch_;
+        if (ext_mapped >= ext_.full_mapped_bytes()) ext_reclaim_warn_mapped_ = -1;
         const bool ok = ext_.shrink(keep_ext_b, e);
         count_ext_live();
         if (!ok) {
@@ -417,6 +418,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
         if (ext_.mapped_bytes() > 0) {
             std::string ee;
             ++backing_epoch_;
+            if (ext_.mapped_bytes() >= ext_.full_mapped_bytes()) ext_reclaim_warn_mapped_ = -1;
             const bool ok = ext_.shrink(0, ee);
             count_ext_live();
             if (!ok) {
@@ -436,6 +438,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     } else if (keep_b < mapped) {
         std::string e;
         ++backing_epoch_;
+        if (cache_.mapped_bytes() >= cache_.full_mapped_bytes()) base_reclaim_warn_mapped_ = -1;
         const bool ok = cache_.shrink(keep_b, e);
         count_live();
         if (!ok) {
@@ -470,6 +473,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
         ++backing_epoch_;
         const bool full = cache_.grow(want_base, why);
         count_live();
+        if (cache_.mapped_bytes() >= cache_.full_mapped_bytes()) base_reclaim_warn_mapped_ = -1;
         if (!full) basalt::log::warn(s_.area.c_str(), "partial expert cache restore: %s", why.c_str());
     }
     bool ext_tail_zeroed = false;
@@ -484,6 +488,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
             const bool full = ext_.grow(want_ext, why);
             count_ext_live();
             const int64_t now_ext = ext_.mapped_bytes();
+            if (now_ext >= ext_.full_mapped_bytes()) ext_reclaim_warn_mapped_ = -1;
             ext_grew = now_ext > prev_ext;
             if (ext_grew && ext_.slots() > 0) {
                 uint8_t* p0 = ext_.device_slot(0);
@@ -589,7 +594,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
             ++backing_epoch_;
             const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
             count_live();
-            if (!ok || !all)
+            if (core::policy::should_warn_partial_reclaim(ok, all, cache_.mapped_bytes(), base_reclaim_warn_mapped_))
                 basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
                                   (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                                   ok ? "" : ": ", e.c_str());
@@ -620,7 +625,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                 }
                 ext_tail_zeroed = (p0 != nullptr);
             }
-            if (!ok || !all)
+            if (core::policy::should_warn_partial_reclaim(ok, all, now_mapped, ext_reclaim_warn_mapped_))
                 basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB ext lent (%lld MiB free)%s%s",
                                   (double) (now_mapped - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                                   ok ? "" : ": ", e.c_str());

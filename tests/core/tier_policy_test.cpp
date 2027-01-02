@@ -1246,6 +1246,21 @@ int main() {
         CHECK(reserve_file_cache(true, false));
     }
 
+    // should_warn_partial_reclaim: warn on first partial reclaim, further shrinkage, or VMM error; reset on full reclaim.
+    {
+        int64_t wm = -1;
+        CHECK(!should_warn_partial_reclaim(true, true, 6000, wm) && wm == -1);
+        CHECK(should_warn_partial_reclaim(true, false, 5840, wm) && wm == 5840);
+        CHECK(!should_warn_partial_reclaim(true, false, 5840, wm) && wm == 5840);
+        CHECK(should_warn_partial_reclaim(true, false, 5500, wm) && wm == 5500);
+        CHECK(!should_warn_partial_reclaim(true, false, 5700, wm) && wm == 5700);
+        CHECK(should_warn_partial_reclaim(true, false, 5600, wm) && wm == 5600);
+        CHECK(should_warn_partial_reclaim(false, false, 5600, wm) && wm == 5600);
+        CHECK(should_warn_partial_reclaim(false, false, 5800, wm) && wm == 5800);
+        CHECK(!should_warn_partial_reclaim(true, true, 6000, wm) && wm == -1);
+        CHECK(should_warn_partial_reclaim(true, false, 5840, wm) && wm == 5840);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;
