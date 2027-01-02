@@ -49,7 +49,8 @@ bool Session::engram_rows_of(size_t k, int T, std::string& err) {
         t = {};
     }
     for (int r = 0; r < en.hash.n_cols() * T; ++r)
-        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
+        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes,
+                       erow_h_[k] + (size_t) r * 256, en.fitq_unit);
     return true;
 }
 
@@ -197,7 +198,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-    ops_->stage_ids(T, ids_, st);
+    ops_->stage_ids(T, ids_, rw_, st);
     // it needs no routing: it runs while the host finds the routed experts' places; coef_f is only read by the tail
     if (fused_) {
         const bool ok = T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_)
@@ -355,6 +356,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
 
     const int32_t token = tokens[0];
     bool tail_pending = false;
+    bool head_prelaunched = false;
     std::string err;
 
     // A layer's rows are dequantized into mapped memory that its projection reads, so no copy waits behind the
@@ -415,7 +417,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
-            if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (head_prelaunched) {
+                head_prelaunched = false;
+            } else if (!run_head(il, pos, token, tail_pending, T)) {
+                return false;
+            }
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
@@ -456,40 +462,68 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
                 }
             }
-            struct DeferredEngram {
+            const auto head_graph_idx = [&](int l, bool with_prev_tail) -> size_t {
+                const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow;
+                const size_t at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
+                return at + (((size_t) graph_row(T) * g_.n_layers) + (size_t) l) * 2 + (with_prev_tail ? 1 : 0);
+            };
+            bool next_is_engram = false;
+            for (int el : en.layers)
+                if (el == il + 1) { next_is_engram = true; break; }
+            const bool can_prelaunch_next =
+                il + 1 < g_.n_layers && (!split_ || il + 1 != xcut_) &&
+                !(drafter_ && (il == feat_last_ || il + 1 == feat_first_on_[(size_t) card_run])) &&
+                !next_is_engram && head_g_[head_graph_idx(il + 1, true)] != nullptr;
+            const bool has_deferred_eng = deferred_eng < en.layers.size();
+            struct RoutedOverlap {
                 Session* self;
                 size_t k;
                 int il_next;
+                int64_t pos;
+                int32_t token;
                 int T;
                 std::string* err;
-                bool ran;
-                bool failed;
-            } def_eng{this, deferred_eng, il + 1, T, &err, false, false};
-            const auto run_deferred = [](void* ctx) -> bool {
-                auto* d = static_cast<DeferredEngram*>(ctx);
-                d->ran = true;
+                bool has_eng;
+                bool prelaunch_next;
+                bool* head_prelaunched;
+                bool eng_ran;
+                bool eng_failed;
+            } ov{this, deferred_eng, il + 1, pos, token, T, &err, has_deferred_eng, can_prelaunch_next,
+                 &head_prelaunched, false, false};
+            const auto run_overlap = [](void* ctx) -> bool {
+                auto* d = static_cast<RoutedOverlap*>(ctx);
                 Session& s = *d->self;
-                ToCard ahead(s, s.m_.card_of(d->il_next));
-                if (!s.engram_rows_of(d->k, d->T, *d->err)) { d->failed = true; return false; }
-                if (!s.engram_project_of(d->il_next, d->T, s.eng_st_, s.erow_d_[d->k], s.eq8_[d->k], s.ekv_[d->k])) {
-                    *d->err = "layer " + std::to_string(d->il_next) + " has no Engram tensors";
-                    d->failed = true;
-                    return false;
+                if (d->has_eng) {
+                    d->eng_ran = true;
+                    ToCard ahead(s, s.m_.card_of(d->il_next));
+                    if (!s.engram_rows_of(d->k, d->T, *d->err)) { d->eng_failed = true; return false; }
+                    if (!s.engram_project_of(d->il_next, d->T, s.eng_st_, s.erow_d_[d->k], s.eq8_[d->k], s.ekv_[d->k])) {
+                        *d->err = "layer " + std::to_string(d->il_next) + " has no Engram tensors";
+                        d->eng_failed = true;
+                        return false;
+                    }
+                    if (cudaEventRecord(s.eng_ev_[d->k], s.eng_st_) != cudaSuccess) {
+                        *d->err = "cudaEventRecord(eng_ev_): failed";
+                        d->eng_failed = true;
+                        return false;
+                    }
                 }
-                if (cudaEventRecord(s.eng_ev_[d->k], s.eng_st_) != cudaSuccess) {
-                    *d->err = "cudaEventRecord(eng_ev_): failed";
-                    d->failed = true;
-                    return false;
+                if (d->prelaunch_next) {
+                    if (!s.run_head(d->il_next, d->pos, d->token, /*with_prev_tail=*/true, d->T)) return false;
+                    *d->head_prelaunched = true;
                 }
                 return true;
             };
-            if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
+            if (has_deferred_eng || can_prelaunch_next) ops_->set_routed_overlap(run_overlap, &ov);
             ops_->set_staged_act(normed_);
             const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);
-            if (!routed_ok) return def_eng.failed ? fail(err) : false;
-            if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
+            if (!routed_ok) return ov.eng_failed ? fail(err) : false;
+            if (has_deferred_eng && !ov.eng_ran) {
+                ov.prelaunch_next = false;
+                if (!run_overlap(&ov)) return fail(err);
+            }
         }
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
@@ -509,7 +543,17 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
         const DevTensor* head = m_.tensor("output.weight");
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
-        if (can_use_vhead(T, logits_out != nullptr)) {
+        if (m_.vhead_plain8()) {
+            if (can_use_vhead(T, logits_out != nullptr)) {
+                kernels::fitq_plain8_vhead(head->fitq_hdr, head->ptr, normed_, logits_, (int) n, g_.n_vocab, T,
+                                           head_q8_, m_.vhead_ws(), st);
+                head_vstate_.record(true, T);
+            } else {
+                kernels::fitq_plain8_vexact(head->fitq_hdr, head->ptr, normed_, logits_, (int) n, g_.n_vocab, T, q8_,
+                                            st);
+                head_vstate_.record(false, T);
+            }
+        } else if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
             kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
                                st);

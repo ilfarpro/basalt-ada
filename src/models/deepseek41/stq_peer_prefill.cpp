@@ -14,7 +14,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -58,7 +60,10 @@ prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
     pd.max_rows = d.max_rows;
     pd.max_blob_bytes = d.max_blob_bytes;
     pd.fused_scratch_bytes =
-        (d.n_embd > 0 && d.n_ff > 0) ? (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff) : 0;
+        (d.n_embd > 0 && d.n_ff > 0)
+            ? (uint64_t) std::max(basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff),
+                                  basalt::kernels::fitq_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff))
+            : 0;
     pd.fused_plan_bytes = kFusedPlanBytes + kV8PlanBytes;
     return pd;
 }
@@ -201,10 +206,8 @@ struct StqPeerPrefill::Impl {
                 return false;
             }
         }
-        // the largest chunk whose buffers fit in the peer's free VRAM beside its reserve; prefer enabling
-        // peer-side FP32 weighted reduction (d_acc_ + d_w_ + grouping scratch) while keeping double-buffered d_out_[1]
-        // for overlapped raw-row return, dropping d_out_[1] only if needed, and falling back without reduction so
-        // open() never shrinks decode slots.
+        // Prefer enabling peer-side FP32 weighted reduction (d_acc_ + d_w_ + grouping scratch) across both FP32 and
+        // half-size FP16 d_x_ before falling back without reduction so open() never shrinks decode slots.
         const uint64_t avail = free_b > d.peer_reserve_bytes ? free_b - d.peer_reserve_bytes : 0;
         const size_t n_u_start = (size_t) d.max_rows + kFusedPlanCap + 1;
         const uint64_t reduce_extra = (uint64_t) d.max_tokens * (uint64_t) d.n_embd * 4ull +
@@ -218,45 +221,53 @@ struct StqPeerPrefill::Impl {
         bool want_f16 = false;
         uint64_t best_need = 0;
         const prefillp::StqPeerDims pd = to_plan_dims(d);
-        for (const bool try_f16 : {false, true}) {
-            if (try_f16 && !d.allow_fp16_x) continue;
-            for (const int64_t c : kReduceChunkCandidates) {
-                const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16) + reduce_extra;
-                best_need = need;
-                if (d.enable_reduce && need + kSlackBytes <= avail) {
-                    picked = c;
-                    want_reduce = true;
-                    want_out1 = true;
-                    want_f16 = try_f16;
-                    break;
+        if (d.enable_reduce) {
+            for (const bool try_f16 : {false, true}) {
+                if (try_f16 && !d.allow_fp16_x) continue;
+                for (const int64_t c : kReduceChunkCandidates) {
+                    const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16) + reduce_extra;
+                    best_need = need;
+                    if (need + kSlackBytes <= avail) {
+                        picked = c;
+                        want_reduce = true;
+                        want_out1 = true;
+                        want_f16 = try_f16;
+                        break;
+                    }
                 }
-            }
-            if (picked > 0) break;
-            for (const int64_t c : kReduceChunkCandidates) {
-                const int64_t cr_cand = std::min<int64_t>(c, d.max_rows);
-                const uint64_t d_out1_saved = (uint64_t) cr_cand * (uint64_t) d.n_embd * 4ull;
-                const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16) - d_out1_saved + reduce_extra;
-                best_need = need;
-                if (d.enable_reduce && need + kSlackBytes <= avail) {
-                    picked = c;
-                    want_reduce = true;
-                    want_out1 = false;
-                    want_f16 = try_f16;
-                    break;
+                if (picked > 0) break;
+                for (const int64_t c : kReduceChunkCandidates) {
+                    const int64_t cr_cand = std::min<int64_t>(c, d.max_rows);
+                    const uint64_t d_out1_saved = (uint64_t) cr_cand * (uint64_t) d.n_embd * 4ull;
+                    const uint64_t need =
+                        prefillp::stq_peer_footprint(pd, c, false, try_f16) - d_out1_saved + reduce_extra;
+                    best_need = need;
+                    if (need + kSlackBytes <= avail) {
+                        picked = c;
+                        want_reduce = true;
+                        want_out1 = false;
+                        want_f16 = try_f16;
+                        break;
+                    }
                 }
+                if (picked > 0) break;
             }
-            if (picked > 0) break;
-            for (const int64_t c : kChunkCandidates) {
-                const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16);
-                best_need = need;
-                if (need + kSlackBytes <= avail) {
-                    picked = c;
-                    want_out1 = true;
-                    want_f16 = try_f16;
-                    break;
+        }
+        if (picked == 0) {
+            for (const bool try_f16 : {false, true}) {
+                if (try_f16 && !d.allow_fp16_x) continue;
+                for (const int64_t c : kChunkCandidates) {
+                    const uint64_t need = prefillp::stq_peer_footprint(pd, c, false, try_f16);
+                    best_need = need;
+                    if (need + kSlackBytes <= avail) {
+                        picked = c;
+                        want_out1 = true;
+                        want_f16 = try_f16;
+                        break;
+                    }
                 }
+                if (picked > 0) break;
             }
-            if (picked > 0) break;
         }
         if (picked == 0) {
             err = "deepseek41: stq peer prefill: not enough free VRAM on the peer card (free " +
@@ -308,8 +319,10 @@ struct StqPeerPrefill::Impl {
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) &&
                   (!want_out1 || dv(d_out_[1], (size_t) cr * (size_t) n * 4)) &&
-                  (fp16_x_only_ || (dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
-                                    dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes))) &&
+                  (fp16_x_only_ ||
+                   (dv(d_fused_scr_, std::max(basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff),
+                                              basalt::kernels::fitq_expert_scratch_bytes(kFusedRows, n, ff))) &&
+                    dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes))) &&
                   pv(h_fused_plan_[0], kFusedPlanCap * sizeof(FusedPlan)) &&
                   pv(h_fused_plan_[1], kFusedPlanCap * sizeof(FusedPlan)) &&
                   pv(h_v8_plan_[0], kV8PlanWords * sizeof(uint32_t)) &&
@@ -339,7 +352,9 @@ struct StqPeerPrefill::Impl {
             int64_t lo = 0, hi = std::min<int64_t>(cr, 65535);
             while (lo < hi) {
                 const int64_t mid = (lo + hi + 1) / 2;
-                if (basalt::kernels::exl3_expert_scratch_bytes(mid, n, ff) <= gu_bytes) lo = mid;
+                const size_t need = std::max(basalt::kernels::exl3_expert_scratch_bytes(mid, n, ff),
+                                             basalt::kernels::fitq_expert_scratch_bytes(mid, n, ff));
+                if (need <= gu_bytes) lo = mid;
                 else hi = mid - 1;
             }
             v8_max_rows_ = lo;
@@ -561,8 +576,11 @@ struct StqPeerPrefill::Impl {
         int64_t tok_off0 = 0;
         int64_t out_off0 = 0;
         size_t off_start = 0, off_ng = 0, off_vec = 0, off_dn = 0, off_gui = 0, off_di = 0;
+        bool is_fitq = false;
         basalt::kernels::Exl3RateBucket gu_b[32]{};
         basalt::kernels::Exl3RateBucket d_b[32]{};
+        basalt::kernels::FitqRateBucket fgu_b[32]{};
+        basalt::kernels::FitqRateBucket fd_b[32]{};
         int n_gu = 0, n_d = 0;
         size_t u_tok_off = 0, u_start_off = 0, u_row_off = 0;
         int n_utok = 0;
@@ -593,11 +611,19 @@ struct StqPeerPrefill::Impl {
         const int ob = (job.use_reduce || d_out_[1] == nullptr) ? 0 : (int) (out_seq_++ & 1);
         if (!job.use_reduce && !ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
         uint32_t* const dp = d_v8_plan_ + (size_t) job.tok_slot * kV8PlanWords + vb.plan_off;
-        basalt::kernels::exl3_expert_grouped_v8(
-            n, ff, (const unsigned long long*) dp, (const int32_t*) (dp + vb.off_start),
-            (const int32_t*) (dp + vb.off_ng), d_ident_, d_tok_ + vb.tok_off0, dp + vb.off_vec, dp + vb.off_dn,
-            (const int32_t*) (dp + vb.off_gui), vb.gu_b, vb.n_gu, (const int32_t*) (dp + vb.off_di), vb.d_b, vb.n_d,
-            vb.batch_rows, d_x_, d_gu_, d_out_[ob], comp_st_, job.clamp_limit);
+        if (vb.is_fitq) {
+            basalt::kernels::fitq_expert_grouped_v8(
+                n, ff, (const unsigned long long*) dp, (const int32_t*) (dp + vb.off_start),
+                (const int32_t*) (dp + vb.off_ng), d_ident_, d_tok_ + vb.tok_off0, dp + vb.off_vec, dp + vb.off_dn,
+                (const int32_t*) (dp + vb.off_gui), vb.fgu_b, vb.n_gu, (const int32_t*) (dp + vb.off_di), vb.fd_b,
+                vb.n_d, vb.batch_rows, d_x_, d_gu_, d_out_[ob], comp_st_, job.clamp_limit);
+        } else {
+            basalt::kernels::exl3_expert_grouped_v8(
+                n, ff, (const unsigned long long*) dp, (const int32_t*) (dp + vb.off_start),
+                (const int32_t*) (dp + vb.off_ng), d_ident_, d_tok_ + vb.tok_off0, dp + vb.off_vec, dp + vb.off_dn,
+                (const int32_t*) (dp + vb.off_gui), vb.gu_b, vb.n_gu, (const int32_t*) (dp + vb.off_di), vb.d_b,
+                vb.n_d, vb.batch_rows, d_x_, d_gu_, d_out_[ob], comp_st_, job.clamp_limit);
+        }
         if (job.use_reduce) {
             gather_weighted_add_grouped(d_out_[0], d_u_tok_ + vb.u_tok_off, d_u_start_ + vb.u_start_off,
                                         d_u_row_ + vb.u_row_off, d_u_w_ + vb.u_row_off, vb.n_utok, n, d_acc_, comp_st_);
@@ -636,8 +662,14 @@ struct StqPeerPrefill::Impl {
         if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_ready_ev_.size() &&
             !ck(cudaStreamWaitEvent(comp_st_, pre_ready_ev_[(size_t) e.pre_slot], 0), "comp wait pre_ready"))
             return false;
-        basalt::kernels::exl3_expert_grouped(e.L, &dplan->ptr, dplan->start, &dplan->ng, d_ident_, d_tok_ + tok_off, 1,
-                                             e.n, d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
+        if (basalt::kernels::cpu::fitq_supported(e.L.gu_type))
+            basalt::kernels::fitq_expert_grouped(e.L, &dplan->ptr, dplan->start, &dplan->ng, d_ident_,
+                                                 d_tok_ + tok_off, 1, e.n, d_x_, d_fused_scr_, d_out_[ob], comp_st_,
+                                                 1, job.clamp_limit);
+        else
+            basalt::kernels::exl3_expert_grouped(e.L, &dplan->ptr, dplan->start, &dplan->ng, d_ident_,
+                                                 d_tok_ + tok_off, 1, e.n, d_x_, d_fused_scr_, d_out_[ob], comp_st_,
+                                                 1, job.clamp_limit);
         if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_free_ev_.size() &&
             !ck(cudaEventRecord(pre_free_ev_[(size_t) e.pre_slot], comp_st_), "record pre_free"))
             return false;
@@ -683,8 +715,13 @@ struct StqPeerPrefill::Impl {
             return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
             return false;
-        basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
-        basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        if (basalt::kernels::cpu::fitq_supported(e.L.gu_type)) {
+            basalt::kernels::fitq_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
+            basalt::kernels::fitq_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        } else {
+            basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
+            basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        }
         if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
         if (e.pre_slot >= 0 && (size_t) e.pre_slot < pre_free_ev_.size() &&
             !ck(cudaEventRecord(pre_free_ev_[(size_t) e.pre_slot], dq_st_), "record pre_free"))
@@ -788,19 +825,23 @@ struct StqPeerPrefill::Impl {
         uint32_t* const hv8 = h_v8_plan_[slot];
         size_t plan_off = 0;
         if (!fp16_x_only_ && v8_max_rows_ >= kFusedRows) {
-            const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n, d.n_ff);
+            const size_t stq_vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n, d.n_ff);
+            const size_t fitq_vec_bytes = basalt::kernels::cpu::fitq_expert_tail_bytes(n, d.n_ff);
             for (size_t i = 0; i < n_ex;) {
                 const StqPeerPrefill::Expert& ei = job.experts[i];
                 if (!ei.on_peer || ei.pre_slot >= 0 || ei.n > kFusedRows) {
                     ++i;
                     continue;
                 }
+                const bool run_fitq = basalt::kernels::cpu::fitq_supported(ei.L.gu_type);
+                const size_t vec_bytes = run_fitq ? fitq_vec_bytes : stq_vec_bytes;
                 size_t run_end = i + 1;
                 while (run_end < n_ex) {
                     const StqPeerPrefill::Expert& prev = job.experts[run_end - 1];
                     const StqPeerPrefill::Expert& cur = job.experts[run_end];
                     if (!cur.on_peer || cur.pre_slot >= 0 || cur.n > kFusedRows ||
-                        cur.out_off != prev.out_off + prev.n)
+                        cur.out_off != prev.out_off + prev.n ||
+                        basalt::kernels::cpu::fitq_supported(cur.L.gu_type) != run_fitq)
                         break;
                     ++run_end;
                 }
@@ -867,6 +908,7 @@ struct StqPeerPrefill::Impl {
                     vb.off_dn = off_dn;
                     vb.off_gui = off_gui;
                     vb.off_di = off_di;
+                    vb.is_fitq = run_fitq;
                     int gpos = 0, dpos = 0;
                     for (int g0 = 0; g0 < ng; ++g0) {
                         if (!gdone[(size_t) g0]) {
@@ -877,7 +919,11 @@ struct StqPeerPrefill::Impl {
                                     gdone[(size_t) g] = 1;
                                     gu_idx[(size_t) gpos++] = g;
                                 }
-                            vb.gu_b[vb.n_gu++] = {t, off, gpos - off, job.experts[b0 + (size_t) g0].L.up_off};
+                            if (run_fitq)
+                                vb.fgu_b[vb.n_gu] = {t, off, gpos - off, job.experts[b0 + (size_t) g0].L.up_off};
+                            else
+                                vb.gu_b[vb.n_gu] = {t, off, gpos - off, job.experts[b0 + (size_t) g0].L.up_off};
+                            ++vb.n_gu;
                         }
                         if (!ddone[(size_t) g0]) {
                             const int t = job.experts[b0 + (size_t) g0].L.d_type;
@@ -887,7 +933,9 @@ struct StqPeerPrefill::Impl {
                                     ddone[(size_t) g] = 1;
                                     d_idx[(size_t) dpos++] = g;
                                 }
-                            vb.d_b[vb.n_d++] = {t, off, dpos - off, 0};
+                            if (run_fitq) vb.fd_b[vb.n_d] = {t, off, dpos - off, 0};
+                            else vb.d_b[vb.n_d] = {t, off, dpos - off, 0};
+                            ++vb.n_d;
                         }
                     }
                     uint32_t* const hp = hv8 + plan_off;
@@ -1078,6 +1126,12 @@ bool StqPeerPrefill::can_reduce() const { return m_ && m_->can_reduce_; }
 bool StqPeerPrefill::can_p2p() const { return m_ && m_->can_p2p_; }
 
 int StqPeerPrefill::peer_device() const { return m_ ? m_->peer_device : -1; }
+
+void StqPeerPrefill::set_host_ret(float* ptr, int64_t rows) {
+    if (!m_ || m_->h_ret_owned_ || m_->can_p2p_) return;
+    m_->h_ret_ = ptr;
+    m_->h_ret_rows_ = rows;
+}
 
 void* StqPeerPrefill::x_done_event() const { return m_ ? (void*) m_->x_on_peer_ev_ : nullptr; }
 

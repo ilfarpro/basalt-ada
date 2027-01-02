@@ -18,6 +18,7 @@
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/fitq_vhead.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"

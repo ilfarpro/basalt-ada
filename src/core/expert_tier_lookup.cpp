@@ -4,6 +4,7 @@
 #include "basalt/core/ram_classes.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
 
@@ -219,12 +220,15 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
+        lk.peer_card[i] = -1;
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
             ++hits_;
             ++n_main_hits;
-        } else if (!peers_.empty() && (lk.peer[i] = peer_blob(layer, e))) {
+        } else if (const int pc = peers_.empty() ? -1 : home_card(layer, e); pc >= 0) {
+            lk.peer[i] = peers_[(size_t) pc]->slot_ptr(layer, e);
+            lk.peer_card[i] = (int8_t) pc;
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
@@ -285,7 +289,13 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         if (kept >= 0) r.dev = ext_.device_slot(kept);
         return r;
     }
-    if (!peers_.empty()) r.peer = peer_blob(layer, e);
+    if (!peers_.empty()) {
+        const int c = home_card(layer, e);
+        if (c >= 0) {
+            r.peer = peers_[(size_t) c]->slot_ptr(layer, e);
+            r.peer_card = c;
+        }
+    }
     if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
     return r;
 }
@@ -417,7 +427,10 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool done[kMaxK] = {};
     cpu_batch_active_ = false;
-    auto is_exl3_fam = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    auto is_exl3_fam = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t) ||
+               kernels::cpu::fitq_supported(t);
+    };
     for (int i0 = 0; i0 < lk.k; ++i0) {
         if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.dropped[i0] || lk.reading[i0] != reading) continue;
         // Only if a layer genuinely mixes incompatible activation formats (e.g. GGUF + STQ) do we finish the previous batch.
@@ -476,7 +489,13 @@ void ExpertTier::finish_cpu() {
     }
     if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
-    const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
+    bool peer_busy = false;
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        if ((fetch_peer_mask_ & (1u << c)) && peers_[c] && peers_[c]->fetch_busy()) {
+            peer_busy = true;
+            break;
+        }
+    }
     if (q == cudaSuccess || q == cudaErrorNotReady) {
         // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
         // Only a layer that ran a CPU batch beside the bus measures anything: with every miss on the bus the query says

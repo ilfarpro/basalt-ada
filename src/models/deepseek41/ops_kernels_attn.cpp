@@ -91,7 +91,12 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     const auto dpos = [&](int i) { return seg[i]->dpos_ + il * kPosStride; };   // pos, window start, rows, visible rows
 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
-    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    const bool wkv_fq = kernels::cpu::fitq_dense_supported(wkv->type);
+    const bool qa_fq = kernels::cpu::fitq_dense_supported(qa->type);
+    const bool qb_fq = kernels::cpu::fitq_dense_supported(qb->type);
+    const bool oa_fq = kernels::cpu::fitq_dense_supported(oa->type);
+    const bool ob_fq = kernels::cpu::fitq_dense_supported(ob->type);
+    if (!wkv_fq || !qa_fq) kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
@@ -106,7 +111,10 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     };
     {
         const kernels::PdlScope pdl_off(false);
-        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        if (wkv_fq)
+            kernels::fitq_dense_gemm(wkv->type, wkv->fitq_hdr, wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, R, sc_->fitq_kv, br_[0]);
+        else
+            kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
         if (n_segs == 1) {
             kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
@@ -157,7 +165,11 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    if (touched(il, At::Qa)) {   // the step comes before the latent's norm
+    if (qa_fq) {
+        kernels::fitq_dense_gemm(qa->type, qa->fitq_hdr, qa->ptr, x, qr_, kAttnEmbd, kAttnQRank, R, xq_, stream);
+        if (touched(il, At::Qa)) adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
+        q_latent_norm(qw, R, qr_, xq2_, stream);
+    } else if (touched(il, At::Qa)) {   // the step comes before the latent's norm
         kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
         adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
         q_latent_norm(qw, R, qr_, xq2_, stream);
@@ -174,7 +186,11 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    if (touched(il, At::Qb)) {   // and before the heads' rotation
+    if (qb_fq) {
+        kernels::fitq_dense_gemm(qb->type, qb->fitq_hdr, qb->ptr, qr_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, xq2_, stream);
+        if (touched(il, At::Qb)) adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
+        rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+    } else if (touched(il, At::Qb)) {   // and before the heads' rotation
         kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
         adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
         rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
@@ -204,7 +220,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
         a.rope = rope_[kind];
-        a.xq_out = xq_;
+        if (oa_fq) a.out = q_;
+        else a.xq_out = xq_;
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -220,7 +237,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.sinks = (const float*) sk->ptr;
         ba.qpos = qpos;
         ba.rope = rope_[kind];
-        ba.xq_out = xq_;
+        if (oa_fq) ba.out = q_;
+        else ba.xq_out = xq_;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
             ba.seg[i].win = seg[i]->ring_[il];
@@ -234,8 +252,30 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    if (oa_fq || ob_fq) {
+        if (!oa_fq && ob_fq) {
+            err = "deepseek41: unsupported mixed non-FITQ wo_a with FITQ wo_b";
+            return false;
+        }
+        if (ob_fq && !touched(il, At::Out)) {
+            kernels::fitq_dense_grouped_then_dense(oa->type, oa->fitq_hdr, oa->ptr, ob->type, ob->fitq_hdr, ob->ptr,
+                                                   q_, oa_, out, kAttnGroupIn, kAttnOutRank, kAttnGroups, kAttnEmbd,
+                                                   R, xq_, stream);
+        } else {
+            kernels::fitq_dense_grouped_gemm(oa->type, oa->fitq_hdr, oa->ptr, q_, oa_,
+                                             kAttnGroupIn, kAttnOutRank, kAttnGroups, R, xq_, stream);
+            if (ob_fq) {
+                kernels::fitq_dense_gemm(ob->type, ob->fitq_hdr, ob->ptr, oa_, out,
+                                         kAttnGroups * kAttnOutRank, kAttnEmbd, R, xq_, stream);
+            } else {
+                kernels::native_quantize_q8_1(oa_, xq_, kAttnGroups * kAttnOutRank, R, stream);
+                kernels::native_mmvq(ob->type, ob->ptr, xq_, out, kAttnGroups * kAttnOutRank, kAttnEmbd, R, stream);
+            }
+        }
+    } else {
+        AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+        attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    }
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
     return true;
@@ -262,9 +302,13 @@ bool KernelOps::ensure_staging(std::string& err) {
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
         if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
+            !c.host((void**) &c.h_w, kLookupK * sizeof(float), kMapped) ||
+            !c.host((void**) &c.h_host_sum, (size_t) rows * g_.n_embd * sizeof(float), kMapped) ||
             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
+            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &c.d_w_host, c.h_w, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &c.d_host_sum, c.h_host_sum, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
         }
@@ -287,6 +331,10 @@ bool KernelOps::ensure_staging(std::string& err) {
     d_plan_host_ = sc_->d_plan_host;
     h_ids_ = sc_->h_ids;
     d_ids_host_ = sc_->d_ids_host;
+    h_w_ = sc_->h_w;
+    d_w_host_ = sc_->d_w_host;
+    h_host_sum_ = sc_->h_host_sum;
+    d_host_sum_ = sc_->d_host_sum;
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
     d_peer_join_ = sc_->d_peer_join;
@@ -381,7 +429,7 @@ bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const
                     std::string& err) {
     if (!ensure_tier(err)) return false;
     if (!stage_rows(1, x, stream, err)) return false;
-    stage_ids(1, ids, stream);
+    stage_ids(1, ids, w, stream);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 

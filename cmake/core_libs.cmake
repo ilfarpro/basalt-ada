@@ -118,6 +118,11 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/exl3_pair_w4.cu
     src/kernels/cuda/exl3_pair_w5.cu
     src/kernels/cuda/exl3_pair_w8.cu
+    src/kernels/cuda/fitq_rows_lo.cu
+    src/kernels/cuda/fitq_rows_hi.cu
+    src/kernels/cuda/fitq_dense_tiled.cu
+    src/kernels/cuda/fitq_experts.cu
+    src/kernels/cuda/fitq_dequant.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
@@ -170,6 +175,14 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_w4.cu
                         src/kernels/cuda/exl3_pair_w5.cu
                         src/kernels/cuda/exl3_pair_w8.cu
+                        src/kernels/cuda/fitq_rows_lo.cu
+                        src/kernels/cuda/fitq_rows_hi.cu
+                        src/kernels/cuda/fitq_dense_tiled.cu
+                        src/kernels/cuda/fitq_experts.cu
+                        src/kernels/cuda/fitq_dense.cu
+                        src/kernels/cuda/fitq_vhead.cu
+                        src/kernels/cuda/fitq_vhead_rescore.cu
+                        src/kernels/cuda/fitq_dequant.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_rows.cu
@@ -358,6 +371,13 @@ if(BUILD_TESTING)
   basalt_embed_manifest(peer_capacity_test)
   basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
   set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
+
+  add_executable(peer_out_route_test tests/core/peer_out_route_test.cpp)
+  target_include_directories(peer_out_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(peer_out_route_test PRIVATE warnings)
+  basalt_embed_manifest(peer_out_route_test)
+  basalt_cpu_test(NAME peer_out_route_test COMMAND peer_out_route_test)
+  set_tests_properties(peer_out_route_test PROPERTIES TIMEOUT 60)
 
   add_executable(deferred_restore_test tests/core/deferred_restore_test.cpp)
   target_include_directories(deferred_restore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

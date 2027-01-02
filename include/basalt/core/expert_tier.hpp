@@ -70,6 +70,7 @@ public:
         const uint8_t* peer[kMaxK] = {};   ///< device blob of an expert the second card holds or fetched, else null
         const uint8_t* host[kMaxK] = {};   ///< host blob of the others (and of those the second card fetched)
         int experts[kMaxK] = {};
+        int8_t peer_card[kMaxK] = {};      ///< index into peers() holding/fetching peer[i], or -1
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool admitted[kMaxK] = {};         ///< `fetch` claimed a permanent main-card slot for this entry
@@ -256,6 +257,7 @@ public:
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
         const uint8_t* pinned = nullptr;
+        int peer_card = -1;
     };
     Source locate(int layer, int e) const;
     /// After settle(), keep a staged RAM expert in a copy slot unused by this prompt chunk, if one fits.
@@ -315,6 +317,7 @@ public:
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
+    bool light_spill() const { return light_spill_; }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -410,7 +413,10 @@ private:
     int copies_in(const OpenProbe& p, uint64_t room) const;
     int main_homes_in(const OpenProbe& p, uint64_t room) const;
     uint64_t cold_ram_bytes(int homed) const;
-    int peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const;
+    void plan_compact_peers(OpenProbe& p, const std::vector<int>& rank_offset, core::policy::PeerBlocks& out_blocks,
+                            std::vector<int>& out_counts) const;
+    void plan_compact_split_peers(OpenProbe& p, const std::vector<int>& rank_offset,
+                                  core::policy::PeerSplit& out_split) const;
     bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
     bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
                      uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
@@ -598,6 +604,8 @@ private:
     uint64_t peer_slot_cap(int layer, int64_t global_slot) const;
     /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
     int64_t fit_ext_slots(int64_t cap, bool live_fit = false) const;
+    /// Whether a peer slot already has an in-flight move queued in `peer_moves_`.
+    bool peer_slot_busy(int layer, int card, int32_t local_slot) const;
     /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
     int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks, uint64_t need_bytes = 0,
                              bool exact_bytes = false) const;
@@ -660,6 +668,8 @@ private:
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
     uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
+    int64_t base_reclaim_warn_mapped_ = -1; ///< last partial-reclaim mapped ceiling warned for cache_ (-1: full/unwarned)
+    int64_t ext_reclaim_warn_mapped_ = -1;  ///< last partial-reclaim mapped ceiling warned for ext_ (-1: full/unwarned)
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
@@ -700,7 +710,7 @@ private:
     std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
-    core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
+    uint32_t fetch_peer_mask_ = 0;          ///< bitmask of peers() whose fetch stream received copies in the last active fetch
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
@@ -799,7 +809,9 @@ private:
     /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
     int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
     int32_t peer_local_of(int layer, int n) const {
-        return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
+        if (split_.on()) return split_.local(layer, n);
+        if (!peer_local_lo_.empty()) return peer_local_lo_[(size_t) layer] + n;
+        return core::policy::local_slot(blocks_, homes_.peer, layer, n);
     }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
@@ -830,6 +842,7 @@ private:
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
+    bool light_spill_ = false;
     std::vector<uint32_t> slot_prefix_;
     bool shared_base() const;
     uint64_t direct_capacity(uint64_t bytes) const;

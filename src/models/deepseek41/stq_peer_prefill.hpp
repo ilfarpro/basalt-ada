@@ -90,6 +90,7 @@ public:
     bool can_reduce() const;
     bool can_p2p() const;
     int peer_device() const;
+    void set_host_ret(float* ptr, int64_t rows);
     void* x_done_event() const;       // cudaEvent_t recorded on copy_st_ after reading h_x_src into d_x_
     void* layer_done_event() const;   // cudaEvent_t recorded on out_st_ after peer outputs are ready
     void* ret_free_event() const;     // cudaEvent_t on main_device guarding host_ret_ptr() reuse

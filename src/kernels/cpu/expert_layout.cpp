@@ -1,4 +1,5 @@
 // src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
+#include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/neon.hpp"
@@ -569,6 +570,49 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
         }
     }
     std::memcpy(down_blob, dst, total);
+}
+
+void weighted_sum_rows_f32(float* dst, const float* const* src, const float* w, int count, int n) noexcept {
+    if (count <= 0 || n <= 0) return;
+#if defined(BASALT_ARCH_X86)
+    static const bool avx2 = cpu_avx2_ok();
+    if (avx2) {
+        weighted_sum_rows_f32_avx2(dst, src, w, count, n);
+        return;
+    }
+#elif defined(__aarch64__)
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t w0 = vdupq_n_f32(w[0]);
+        float32x4_t a0 = vmulq_f32(vld1q_f32(src[0] + i + 0), w0);
+        float32x4_t a1 = vmulq_f32(vld1q_f32(src[0] + i + 4), w0);
+        float32x4_t a2 = vmulq_f32(vld1q_f32(src[0] + i + 8), w0);
+        float32x4_t a3 = vmulq_f32(vld1q_f32(src[0] + i + 12), w0);
+        for (int k = 1; k < count; ++k) {
+            const float32x4_t wk = vdupq_n_f32(w[k]);
+            const float* sk = src[k] + i;
+            a0 = vfmaq_f32(a0, vld1q_f32(sk + 0), wk);
+            a1 = vfmaq_f32(a1, vld1q_f32(sk + 4), wk);
+            a2 = vfmaq_f32(a2, vld1q_f32(sk + 8), wk);
+            a3 = vfmaq_f32(a3, vld1q_f32(sk + 12), wk);
+        }
+        vst1q_f32(dst + i + 0, a0);
+        vst1q_f32(dst + i + 4, a1);
+        vst1q_f32(dst + i + 8, a2);
+        vst1q_f32(dst + i + 12, a3);
+    }
+    for (; i < n; ++i) {
+        float s = w[0] * src[0][i];
+        for (int k = 1; k < count; ++k) s += w[k] * src[k][i];
+        dst[i] = s;
+    }
+    return;
+#endif
+    for (int i = 0; i < n; ++i) {
+        float s = w[0] * src[0][i];
+        for (int k = 1; k < count; ++k) s += w[k] * src[k][i];
+        dst[i] = s;
+    }
 }
 
 }  // namespace basalt::kernels::cpu

@@ -12,12 +12,12 @@
 // 320 x 10240 - the shape cuBLAS pins no algorithm for, which the thin kernel takes with a split of K fixed by the
 // weight shape - on random FP16 and BF16 weights and activations.  Exit 77 without a CUDA device.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

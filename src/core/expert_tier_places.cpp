@@ -94,13 +94,16 @@ uint64_t ExpertTier::tiered_ram_bytes_for(const core::policy::Homes& h, const st
             sum += s_.layers[(size_t) l].blob_bytes * (uint64_t) (h.ram + (want_spare ? 1 : 0));
             continue;
         }
+        const bool has_per_l = peer_n_.size() == (size_t) n_layers_ && ram_n_.size() == (size_t) n_layers_ &&
+                               file_n_.size() == (size_t) n_layers_;
+        const core::policy::Homes hl = has_per_l ? core::policy::Homes{h.main, peer_n(l), ram_n(l), file_n(l)} : h;
         const int copies = h.main > 0 || (size_t) l >= base_counts.size() ? 0 : (int) base_counts[(size_t) l];
         all.clear();
         off_gpu.clear();
         held.clear();
         for (int r = 0; r < n_expert_; ++r) {
             const uint64_t b = blob_bytes_at(l, ranked(l, r));
-            const core::policy::Place at = core::policy::place_of_rank(h, copies, r);
+            const core::policy::Place at = core::policy::place_of_rank(hl, copies, r);
             all.push_back(b);
             if (at == core::policy::Place::Ram || at == core::policy::Place::File) off_gpu.push_back(b);
             if (at == core::policy::Place::Ram) held.push_back(b);

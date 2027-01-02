@@ -109,7 +109,9 @@ public:
                 }
             }
         }
-        const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
+        const int64_t q8_max_k = (int64_t) std::max<size_t>(cols, n);
+        const size_t q8 = std::max<size_t>({kernels::native_q8_1_bytes((int) q8_max_k, 8),
+                                            kernels::fitq_dense_scratch_bytes(q8_max_k, 256), 1 << 16});
         host_ = &m_.prompt_host();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
@@ -235,10 +237,10 @@ public:
         uint64_t max_stq_blob[2] = {0, 0};
         for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
             const ExpertLayer& e = m_.pack().experts[il];
-            bool exl3 = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
+            bool exl3 = is_trellis_type(e.gu_type);
             if (!exl3)
                 for (int t : e.expert_gu_type)
-                    if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { exl3 = true; break; }
+                    if (is_trellis_type(t)) { exl3 = true; break; }
             if (exl3) {
                 any_exl3 = true;
                 const int c = m_.card_of((int) il);
@@ -558,12 +560,19 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
-            return true;
+        if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
+            if (kernels::cpu::fitq_row_supported(en.type) && en.row_bytes == engram_row_bytes(en.type, 256)) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                engram_dequant_fitq_f32(en.type, en.fitq_unit, cd.stage_raw, (int64_t) nr, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
+            if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
         }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
@@ -572,7 +581,8 @@ private:
             DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
             auto dequant = [&](size_t r0, size_t r1) {
                 for (size_t r = r0; r < r1; ++r)
-                    engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                    engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256,
+                                   en.fitq_unit);
             };
             const auto dq0 = std::chrono::steady_clock::now();
             {
@@ -814,9 +824,11 @@ private:
                 for (int t = 0; t < T; t += stripe) {
                     const int count = std::min(stripe, T - t);
                     float* input = cd.rows_all + (size_t) t * in;
-                    if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, input, count, cd.kv_dev, st))) {
-                        for (int t0 = 0; t0 < count; t0 += 8) {
-                            const int nc = std::min(8, count - t0);
+                    if (!(cd.ffn && (cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, input, count, cd.kv_dev, st) ||
+                                     cd.ffn->dense_rows_fitq(*kvw, (int) (5 * n), in, input, count, cd.kv_dev, st)))) {
+                        const int step = kernels::cpu::fitq_dense_supported(kvw->type) ? 256 : 8;
+                        for (int t0 = 0; t0 < count; t0 += step) {
+                            const int nc = std::min(step, count - t0);
                             dense_f32(*kvw, input + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
                                       (int) (5 * n), nc, st);
                         }
@@ -929,7 +941,7 @@ private:
             char far_note[48] = "";   // not `far`: a macro on Windows
             if (cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", cut, yl);
             basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "
-                         "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",
+                         "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)",
                          T, far_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,
                          timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms, pass_ms);
         }

@@ -185,6 +185,7 @@ int main() {
     CHECK(adaptive_peer_bus_count(6, 31.5, 15.75) == 2);
     CHECK(adaptive_peer_bus_count(5, 15.75, 63.0) == 4);
     CHECK(adaptive_peer_bus_count(2, 15.75, 63.0) == 1);
+    CHECK(adaptive_peer_bus_count(2, 26.3, 14.1) == 1);   // minimax: max(1/26.3, 1/14.1) < 2/26.3
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16 - p; ++f) {
             const int n = peer_bus_count(p, f);
@@ -207,9 +208,9 @@ int main() {
         }
     CHECK(adaptive_bus_count(0, 5, kBusShareMax) == 0);   // no pinned miss: no bus fetch
     CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // single miss stays on the CPU (matches bus_count)
-    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);   // small-K T=1 window (e.g. deepseek41 K=6) still probes the bus at the floor
-    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
-    CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
+    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 0);   // floor no longer forces a bus fetch on small-K misses
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 0);
+    CHECK(adaptive_bus_count(20, 0, kBusShareMin) >= 1);  // at 5% floor, 20 misses still send 1 over the bus
     // one fetch observation nudges one step toward the idle side and the share never leaves the band
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
@@ -258,6 +259,9 @@ int main() {
     CHECK(!cold_bus_split(1, 5, 0.4f, true).observe);
     CHECK(cold_bus_split(1, 5, 0.4f, true).copies == 1);
     CHECK(cold_bus_split(3, 0, kBusShareMax, true).copies == 2);
+    CHECK(cold_bus_split(2, 1, kBusShareMin, true).copies == 1);
+    CHECK(cold_bus_split(2, 1, kBusShareMin, true).observe);
+    CHECK(cold_bus_split(2, 1, kBusShareMin, false).copies == 0);
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16; ++f)
             for (float share : {kBusShareMin, kBusShareInit, kBusShareMax})
@@ -459,6 +463,11 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+        CHECK(!light_spill(0, 384));
+        CHECK(light_spill(35, 384));
+        CHECK(light_spill(95, 384));
+        CHECK(!light_spill(96, 384));
+        CHECK(!light_spill(200, 384));
     }
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
     {
@@ -1158,6 +1167,98 @@ int main() {
         CHECK(b_pf == 1950 * MiB);
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
+    }
+    // compact_split_peer_homes: exact 256B-aligned per-expert split across multiple peer cards
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        auto align256 = [](uint64_t b) { return (b + 255) / 256 * 256; };
+        // 1. 3 symmetric cards with mixed per-expert sizes (smaller than max blob => more total slots than uniform)
+        const int L = 6, E = 24;
+        std::vector<std::vector<uint64_t>> rb(L, std::vector<uint64_t>(E, 0));
+        for (int l = 0; l < L; ++l)
+            for (int r = 0; r < E; ++r)
+                rb[l][r] = (r < 12) ? (2 * MiB + 100) : (4 * MiB + 200);
+        const std::vector<int> off(L, 0);
+        // Each card can hold 6 * 4 = 24 MiB of mixed blobs (+64B read_past + reserve).
+        // With 3 cards holding 2 MiB blobs, each fits 12/6=2 small or more => check exact sums <= cap.
+        const std::vector<uint64_t> room3 = {20 * MiB, 20 * MiB, 20 * MiB};
+        const std::vector<uint64_t> res_fetch = {8 * MiB, 8 * MiB, 8 * MiB};
+        const std::vector<uint64_t> res_base = {0, 0, 0};
+        const PeerSplit s_sym = compact_split_peer_homes(rb, off, room3, res_fetch, res_base, E, {426.0, 426.0, 426.0});
+        CHECK(s_sym.on());
+        CHECK(s_sym.per.size() == 3);
+        CHECK(s_sym.per[0] == s_sym.per[1] && s_sym.per[1] == s_sym.per[2]);
+        // 12 MiB cap/card / (6 * align256(2 MiB + 100)) => 1 slot/card? Wait: 6 * 2 MiB = 12 MiB + 1536B > 12 MiB - 64B,
+        // so fetch_reserve gives 0 and it falls back to base_reserve (20 MiB cap/card -> 1 small + 0..1 more).
+        // Verify exact 256B-aligned sum per card <= base cap and > 0.
+        std::vector<uint64_t> used(3, 0);
+        for (int r = 0; r < s_sym.total(); ++r)
+            for (int l = 0; l < L; ++l)
+                used[s_sym.card[(size_t) r]] += align256(rb[l][r]);
+        for (size_t c = 0; c < 3; ++c) {
+            CHECK(s_sym.per[c] > 0);
+            CHECK(used[c] <= room3[c] - 64);
+        }
+
+        // Uniform 4 MiB blobs with 20 MiB room/card fit only 0 per card under fetch_reserve=8 MiB,
+        // and 0 per card with 24 MiB/card? With 24 MiB room and 6 * 2 MiB blobs -> 2/card (6 total).
+        const std::vector<uint64_t> room_big = {30 * MiB, 30 * MiB, 30 * MiB};
+        const PeerSplit s_big = compact_split_peer_homes(rb, off, room_big, res_fetch, res_base, E);
+        CHECK(s_big.on());
+        // With 22 MiB cap/card, each card fits 1x (6*2 MiB = 12 MiB) = 3 total, NOT 2x (24 MiB > 22 MiB).
+        // Under fetch_reserve (22 MiB cap), wait: 1 small (12 MiB) + 0 => total 3 (1 per card).
+        CHECK(s_big.per[0] == 1 && s_big.per[1] == 1 && s_big.per[2] == 1);
+        CHECK(s_big.total() == 3);
+
+        // 2. Asymmetric cards (room + bandwidth weights): larger/faster card gets more slots and earlier hot ranks.
+        const std::vector<uint64_t> room_asym = {40 * MiB, 15 * MiB};
+        const std::vector<uint64_t> zres = {0, 0};
+        const PeerSplit s_asym = compact_split_peer_homes(rb, off, room_asym, zres, zres, E, {2.0, 1.0});
+        CHECK(s_asym.on());
+        CHECK(s_asym.per[0] > s_asym.per[1]);
+        CHECK(s_asym.per[1] >= 1);
+        CHECK(s_asym.card[0] == 0);
+        std::vector<uint64_t> used_a(2, 0);
+        for (int r = 0; r < s_asym.total(); ++r)
+            for (int l = 0; l < L; ++l)
+                used_a[s_asym.card[(size_t) r]] += align256(rb[l][r]);
+        CHECK(used_a[0] <= room_asym[0] - 64 && used_a[1] <= room_asym[1] - 64);
+
+        // 3. Per-layer rank_offset shifts which blobs are charged to each card.
+        const std::vector<int> off_hi(L, 12);   // all 4 MiB blobs starting at rank 12
+        const PeerSplit s_off = compact_split_peer_homes(rb, off_hi, {28 * MiB, 28 * MiB}, zres, zres, E);
+        CHECK(s_off.on());
+        // 6 * align256(4 MiB + 200) = ~24 MiB + 1536B <= 28 MiB -> exactly 1 slot per card (2 total)
+        CHECK(s_off.per[0] == 1 && s_off.per[1] == 1);
+
+        // 4. Returns empty PeerSplit when any card cannot hold even 1 slot/layer.
+        const PeerSplit s_none = compact_split_peer_homes(rb, off_hi, {28 * MiB, 1 * MiB}, zres, zres, E);
+        CHECK(!s_none.on());
+        // Also returns empty for <= 1 peer card.
+        const PeerSplit s_one = compact_split_peer_homes(rb, off, {40 * MiB}, {0}, {0}, E);
+        CHECK(!s_one.on());
+    }
+    // reserve_file_cache: skip OS file-cache floor only when refill_cache unconditionally bypasses the page cache.
+    {
+        CHECK(!reserve_file_cache(false, true));
+        CHECK(reserve_file_cache(false, false));
+        CHECK(reserve_file_cache(true, true));
+        CHECK(reserve_file_cache(true, false));
+    }
+
+    // should_warn_partial_reclaim: warn on first partial reclaim, further shrinkage, or VMM error; reset on full reclaim.
+    {
+        int64_t wm = -1;
+        CHECK(!should_warn_partial_reclaim(true, true, 6000, wm) && wm == -1);
+        CHECK(should_warn_partial_reclaim(true, false, 5840, wm) && wm == 5840);
+        CHECK(!should_warn_partial_reclaim(true, false, 5840, wm) && wm == 5840);
+        CHECK(should_warn_partial_reclaim(true, false, 5500, wm) && wm == 5500);
+        CHECK(!should_warn_partial_reclaim(true, false, 5700, wm) && wm == 5700);
+        CHECK(should_warn_partial_reclaim(true, false, 5600, wm) && wm == 5600);
+        CHECK(should_warn_partial_reclaim(false, false, 5600, wm) && wm == 5600);
+        CHECK(should_warn_partial_reclaim(false, false, 5800, wm) && wm == 5800);
+        CHECK(!should_warn_partial_reclaim(true, true, 6000, wm) && wm == -1);
+        CHECK(should_warn_partial_reclaim(true, false, 5840, wm) && wm == 5840);
     }
 
     if (g_fail) return 1;

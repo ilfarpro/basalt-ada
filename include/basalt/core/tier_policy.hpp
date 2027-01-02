@@ -25,6 +25,14 @@ inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
     return true;
 }
 
+/// True when only a minority of experts spill to the file (< 25% of total experts, so GPU + pinned RAM hold > 75%
+/// of the model and almost all misses come from pinned RAM). Light-spill tiers promote pinned RAM misses with the
+/// same repeat-miss / direct copy-slot admission rules as non-spilling tiers instead of throttling behind
+/// kPromoteUses=12 (which is reserved for heavy SSD-backed tiers).
+inline bool light_spill(int64_t file_experts, int64_t total_experts) {
+    return file_experts > 0 && total_experts > 0 && file_experts * 4 < total_experts;
+}
+
 /// Whether the tokens from `token` to `token + n` cross a multiple of `period` (0: never).
 inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
     return period > 0 && token / period != (token + n) / period;
@@ -118,6 +126,13 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
 inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
     if (ram_given && spilled <= room) return platform::FileCache::Use;
     return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
+}
+
+/// Whether automatic RAM sizing needs to reserve an OS file-cache floor (`file_cache_keep`) beside the tier:
+/// when `refill_cache` unconditionally bypasses the OS page cache (`several_cards && !ram_given`, O_DIRECT on all
+/// platforms), reserving 4+ GiB for an unused page cache only pushes extra experts onto SSD.
+inline bool reserve_file_cache(bool ram_given, bool several_cards) {
+    return !(several_cards && !ram_given);
 }
 
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
@@ -643,6 +658,94 @@ inline std::vector<int> compact_peer_layer_slots(const PeerBlocks& blocks,
     return out;
 }
 
+/// Exact uniform-per-layer PeerSplit across multiple peer cards using 256B-aligned per-expert sizes
+/// (`ranked_bytes[layer][rank_offset[layer] + r]`). Each card c gets `per[c]` slots in every layer,
+/// assigned to peer ranks via `split_homes(per, weight)`. Tries `fetch_reserve` first; if any card gets 0
+/// slots, retries with `base_reserve`. Returns empty PeerSplit if any card still cannot hold at least 1 slot/layer.
+inline PeerSplit compact_split_peer_homes(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                          const std::vector<int>& rank_offset,
+                                          const std::vector<uint64_t>& room,
+                                          const std::vector<uint64_t>& fetch_reserve,
+                                          const std::vector<uint64_t>& base_reserve,
+                                          int n_expert,
+                                          const std::vector<double>& weight = {},
+                                          uint64_t read_past = 64) {
+    const size_t L = ranked_bytes.size(), C = room.size();
+    if (L == 0 || C <= 1 || fetch_reserve.size() != C || base_reserve.size() != C || n_expert <= 0) return {};
+    auto align256 = [](uint64_t b) { return (b + 255) / 256 * 256; };
+    int max_avail = n_expert;
+    std::vector<int> off(L, 0);
+    for (size_t l = 0; l < L; ++l) {
+        off[l] = l < rank_offset.size() ? std::max(0, rank_offset[l]) : 0;
+        const int avail = std::max(0, std::min(n_expert, (int) ranked_bytes[l].size()) - off[l]);
+        max_avail = std::min(max_avail, avail);
+    }
+    if (max_avail <= 0) return {};
+    std::vector<uint64_t> rank_sum((size_t) max_avail, 0);
+    for (int r = 0; r < max_avail; ++r) {
+        uint64_t sum = 0;
+        for (size_t l = 0; l < L; ++l) {
+            const uint64_t b = align256(ranked_bytes[l][(size_t) (off[l] + r)]);
+            sum = b > UINT64_MAX - sum ? UINT64_MAX : sum + b;
+        }
+        rank_sum[(size_t) r] = sum;
+    }
+    auto solve = [&](const std::vector<uint64_t>& reserve) -> PeerSplit {
+        std::vector<uint64_t> cap(C, 0);
+        for (size_t c = 0; c < C; ++c) cap[c] = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+        auto eval = [&](const std::vector<int>& per, std::vector<uint64_t>& used) -> bool {
+            int tot = 0;
+            for (int p : per) tot += p;
+            if (tot > max_avail) return false;
+            const PeerSplit s = split_homes(per, weight);
+            used.assign(C, 0);
+            for (int r = 0; r < tot; ++r) {
+                const uint8_t card = s.card[(size_t) r];
+                const uint64_t b = rank_sum[(size_t) r];
+                if (b > cap[card] || used[card] > cap[card] - b) return false;
+                used[card] += b;
+            }
+            return true;
+        };
+        std::vector<int> per(C, 0);
+        std::vector<uint64_t> used(C, 0), cand_used(C, 0);
+        std::vector<size_t> ord(C);
+        for (size_t c = 0; c < C; ++c) ord[c] = c;
+        int tot = 0;
+        while (tot < max_avail) {
+            if (!eval(per, used)) break;
+            std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                const uint64_t ra = cap[a] > used[a] ? cap[a] - used[a] : 0;
+                const uint64_t rb = cap[b] > used[b] ? cap[b] - used[b] : 0;
+                const double fa = (double) ra / std::max<double>((double) cap[a], 1.0);
+                const double fb = (double) rb / std::max<double>((double) cap[b], 1.0);
+                if (std::abs(fa - fb) > 1e-12) return fa > fb;
+                if (ra != rb) return ra > rb;
+                return a < b;
+            });
+            bool added = false;
+            for (size_t c : ord) {
+                if (cap[c] <= used[c]) continue;
+                std::vector<int> cand = per;
+                ++cand[c];
+                if (eval(cand, cand_used)) {
+                    per = std::move(cand);
+                    ++tot;
+                    added = true;
+                    break;
+                }
+            }
+            if (!added) break;
+        }
+        for (size_t c = 0; c < C; ++c)
+            if (per[c] <= 0) return {};
+        return split_homes(per, weight);
+    };
+    PeerSplit s = solve(fetch_reserve);
+    if (!s.on()) s = solve(base_reserve);
+    return s;
+}
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same
@@ -668,9 +771,18 @@ constexpr int kPeerFetchSlots = 8;
 inline int adaptive_peer_bus_count(int bus, double link0 = 1.0, double link1 = 1.0) {
     if (bus < 2) return 0;
     if (link0 <= 0.0 || link1 <= 0.0) return bus / 2;
-    const double share = link1 / (link0 + link1);
-    const int n = (int) std::floor((double) bus * share + 1e-9);
-    return std::clamp(n, 0, bus - 1);
+    int best_p = 0;
+    double best_t = (double) bus / link0;
+    for (int p = 1; p < bus; ++p) {
+        const double t0 = (double) (bus - p) / link0;
+        const double t1 = (double) p / link1;
+        const double t = t0 > t1 ? t0 : t1;
+        if (t < best_t - 1e-12) {
+            best_t = t;
+            best_p = p;
+        }
+    }
+    return best_p;
 }
 
 /// Of the bus's misses (bus_count), how many a second card fetches over its own link and computes, the main card's link
@@ -682,7 +794,7 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
-constexpr float kBusShareMin = 0.15f;
+constexpr float kBusShareMin = 0.05f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
@@ -705,7 +817,6 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
     // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
     int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
-    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
@@ -720,7 +831,8 @@ struct BusSplit {
 /// If the admission rule prevents that split, an early bus finish does not say to increase the share.
 inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
     const int n = copyable + cpu_only;
-    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    if (probe && copyable > 0 && n >= 2 && want == 0) want = 1;
     const bool observe = probe && want > 0 && want <= copyable && n >= 2;
     const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
     return {copies, observe};
@@ -915,6 +1027,27 @@ inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, 
     const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
     const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
     return std::min(acc_budget, std::max(base_peer, grow_budget));
+}
+
+/// Whether a partial VMM reclaim (`!ok || !all`) should emit a warning, updating `last_warn_mapped`.
+/// Always warns on VMM failure (`!ok`), on the first partial reclaim after being full, or whenever the
+/// reclaimed mapped ceiling drops further (`now_mapped < last_warn_mapped`). Silent when reclaiming back
+/// to the same or higher partial ceiling across repeated lend/reclaim cycles; resets on full reclaim.
+inline bool should_warn_partial_reclaim(bool ok, bool all, int64_t now_mapped, int64_t& last_warn_mapped) {
+    if (ok && all) {
+        last_warn_mapped = -1;
+        return false;
+    }
+    if (!ok) {
+        last_warn_mapped = now_mapped;
+        return true;
+    }
+    if (last_warn_mapped >= 0 && now_mapped >= last_warn_mapped) {
+        last_warn_mapped = now_mapped;
+        return false;
+    }
+    last_warn_mapped = now_mapped;
+    return true;
 }
 
 }  // namespace basalt::core::policy

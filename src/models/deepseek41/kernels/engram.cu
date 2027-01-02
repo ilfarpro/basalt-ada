@@ -22,8 +22,11 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/throw.hpp"
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -86,6 +89,134 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
                 keep ? keep[t] : 1.f, n_embd, rms_eps, x + ((size_t) t * kHcMult + c) * n_embd, red);
 }
 
+__device__ __forceinline__ float ue8m0_to_f32_dev(uint8_t u) {
+    if (u == 0xFFu) return 0.0f;
+    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t) u << 23);
+}
+
+// Stage: one 32-value MXFP8 block (1 UE8M0 scale byte + 32 E4M3 code bytes) -> 32 floats, one lane per value.
+__device__ __forceinline__ void engram_dequant_mxfp8_block(const uint8_t* __restrict__ src, int64_t blk,
+                                                           float* __restrict__ dst, int lane) {
+    const uint8_t* b = src + blk * 33;
+    const float sc = __shfl_sync(0xffffffffu, lane == 0 ? ue8m0_to_f32_dev(b[0]) : 0.0f, 0);
+    const uint8_t raw = b[1 + lane];
+    const uint8_t code = (raw & 0x7Fu) == 0x7Fu ? 0u : raw;
+    const float v = __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3));
+    dst[blk * 32 + lane] = v * sc;
+}
+
+__global__ void __launch_bounds__(kThreads)
+engram_dequant_mxfp8_kernel(const uint8_t* __restrict__ src, int64_t n_blocks, float* __restrict__ dst) {
+    const int64_t blk = (int64_t) blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (blk < n_blocks) engram_dequant_mxfp8_block(src, blk, dst, threadIdx.x & 31);
+}
+
+struct EngramFitqDesc {
+    int mode_id, V, L, kS_c, f_bits, sc, delta, W;
+    float centre;
+};
+static __device__ __constant__ uint32_t kEngramFqK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+static __device__ __constant__ uint32_t kEngramFqK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+static __device__ __constant__ EngramFitqDesc kEngramFqCodes[15] = {
+    {19, 16, 32,  8, 0, 1, 0,  4,   1.5f},
+    {17, 16, 32, 12, 0, 1, 0,  6,   1.0f},
+    {16,  8, 32,  8, 0, 1, 0,  8,   7.5f},
+    { 1,  8, 32, 10, 0, 1, 0, 10,  15.0f},
+    { 1,  8, 32, 12, 0, 1, 0, 12,  15.0f},
+    { 1,  4, 32,  7, 0, 1, 0, 14,  15.0f},
+    { 2,  4, 32,  8, 0, 1, 0, 16,  22.5f},
+    { 2,  4, 32, 10, 0, 1, 0, 20,  22.5f},
+    { 1,  4, 32,  8, 1, 1, 8, 24,  19.0f},
+    { 1,  4, 24,  6, 2, 1, 4, 28,  21.0f},
+    { 2,  4, 32,  8, 2, 1, 4, 32,  28.5f},
+    { 2,  4, 32, 10, 2, 1, 4, 36,  28.5f},
+    { 2,  4, 32,  8, 3, 4, 7, 40, 114.5f},
+    { 2,  4, 24,  6, 4, 3, 4, 44,  97.5f},
+    { 3,  4, 32,  8, 4, 3, 4, 48, 120.0f},
+};
+
+__device__ __forceinline__ uint32_t read_u32_le(const uint8_t* __restrict__ p, int idx) {
+    const uint8_t* q = p + (size_t) idx * 4u;
+    return (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+}
+
+__global__ void __launch_bounds__(128)
+engram_dequant_fitq_kernel(int code_idx, float unit, const uint8_t* __restrict__ src, int64_t n_rows,
+                           float* __restrict__ dst) {
+    __shared__ uint32_t sm_w[48][128];
+    const int tx = (int) threadIdx.x;
+    const int64_t row = (int64_t) blockIdx.x * 128 + (int64_t) tx;
+    if (row >= n_rows) return;
+    const EngramFitqDesc& c = kEngramFqCodes[code_idx];
+    const size_t rb = 2u + (size_t) c.W * 4u;
+    const uint8_t* rp = src + (size_t) row * rb;
+    __half_raw hr;
+    hr.x = (unsigned short) ((unsigned) rp[0] | ((unsigned) rp[1] << 8));
+    const float sc = __half2float(__half(hr));
+    const uint8_t* wp = rp + 2;
+    for (int i = 0; i < c.W; ++i) sm_w[i][tx] = read_u32_le(wp, i);
+    const int n_steps = 256 / c.V;
+    const int wc = (n_steps * c.kS_c + 31) / 32;
+    const int B = n_steps * c.kS_c;
+    const uint32_t l_mask = (c.L == 32) ? 0xFFFFFFFFu : ((1u << c.L) - 1u);
+    float* out = dst + (size_t) row * 256;
+    for (int t = 0; t < n_steps; ++t) {
+        int s0 = (t + 1) * c.kS_c - c.L;
+        if (s0 < 0) s0 += B;
+        const int wi = s0 >> 5, off = s0 & 31;
+        const uint32_t hi = sm_w[wi][tx];
+        const uint32_t lo = sm_w[(wi + 1 < wc) ? (wi + 1) : 0][tx];
+        const uint32_t st = (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> (64 - off - c.L)) & l_mask;
+        const int ph = t & 3;
+        const uint32_t A = st * kEngramFqK0[ph];
+        const uint32_t Bw = st * kEngramFqK1[ph];
+        uint32_t fw = 0u;
+        if (c.f_bits == 1) fw = (sm_w[wc + (t >> 3)][tx] >> (t & 7)) & 0x01010101u;
+        else if (c.f_bits == 2) fw = (sm_w[wc + (t >> 2)][tx] >> (2 * (t & 3))) & 0x03030303u;
+        else if (c.f_bits == 4) fw = (sm_w[wc + (t >> 1)][tx] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+        else if (c.f_bits == 3) {
+            const int g = t >> 3, s = t & 7;
+            const uint32_t u0 = sm_w[wc + 3 * g + 0][tx];
+            const uint32_t u1 = sm_w[wc + 3 * g + 1][tx];
+            const uint32_t u2 = sm_w[wc + 3 * g + 2][tx];
+            if (s == 0) fw = u0 & 0x07070707u;
+            else if (s == 1) fw = (u0 >> 3) & 0x07070707u;
+            else if (s == 2) fw = u1 & 0x07070707u;
+            else if (s == 3) fw = (u1 >> 3) & 0x07070707u;
+            else if (s == 4) fw = u2 & 0x07070707u;
+            else if (s == 5) fw = (u2 >> 3) & 0x07070707u;
+            else if (s == 6) fw = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+            else fw = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+        }
+        const int nq = c.V / 4;
+        for (int qi = 0; qi < nq; ++qi) {
+            uint32_t cw = 0u;
+            if (c.mode_id == 1) {
+                const uint32_t X = (qi == 0) ? A : Bw;
+                cw = X - 15u * ((X >> 4) & 0x0F0F0F0Fu);
+            } else if (c.mode_id == 2) {
+                cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+            } else if (c.mode_id == 3) {
+                cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+            } else if (c.mode_id == 16) {
+                cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+            } else if (c.mode_id == 17) {
+                const uint32_t S = A - ((A >> 1) & 0x55555555u);
+                cw = (S >> (2 * qi)) & 0x03030303u;
+            } else {
+                cw = (A >> (2 * qi)) & 0x03030303u;
+            }
+            for (int e = 0; e < 4; ++e) {
+                const int v = 4 * qi + e;
+                const uint32_t cv = (cw >> (8 * e)) & 0xFFu;
+                const uint32_t fv = (c.f_bits > 0 && v < 4) ? ((fw >> (8 * v)) & 0xFFu) : 0u;
+                const float q = (float) ((uint32_t) c.sc * cv + (uint32_t) c.delta * fv);
+                out[t * c.V + v] = ((q - c.centre) * unit) * sc;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
@@ -93,6 +224,24 @@ void engram_apply(const float* kv, const float* gate_w, const float* keep, int n
     if (a.n_embd % 4) basalt::throw_invalid("deepseek41 engram_apply: n_embd");
     engram_kernel<<<n_tokens * kHcMult, kThreads, 0, (cudaStream_t) stream>>>(kv, gate_w, keep, a.n_embd,
                                                                                a.rms_eps, x);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void engram_dequant_mxfp8_f32(const uint8_t* src, int64_t n_values, float* dst, void* stream) {
+    if (n_values <= 0) return;
+    if (n_values % 32 != 0) basalt::throw_invalid("deepseek41 engram_dequant_mxfp8_f32: n_values");
+    const int64_t n_blocks = n_values / 32;
+    constexpr int kWarpsPerBlock = kThreads / 32;
+    const unsigned grid = (unsigned) ((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    engram_dequant_mxfp8_kernel<<<grid, kThreads, 0, (cudaStream_t) stream>>>(src, n_blocks, dst);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void engram_dequant_fitq_f32(int row_type, float unit, const uint8_t* src, int64_t n_rows, float* dst, void* stream) {
+    if (n_rows <= 0) return;
+    if (row_type < 260 || row_type >= 275) basalt::throw_invalid("deepseek41 engram_dequant_fitq_f32: row_type");
+    const unsigned grid = (unsigned) ((n_rows + 127) / 128);
+    engram_dequant_fitq_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(row_type - 260, unit, src, n_rows, dst);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

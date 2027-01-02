@@ -949,12 +949,30 @@ int main() {
                                 }
                                 for (int l = 0; l < k3Layers; ++l) CHECK(tp.peer_homes(l) > 0);
                                 CHECK(checked_peer == tp.peer_homes_total());
+                                if (diag_ram < kExperts) {
+                                    uint64_t expected_file_bytes = 0;
+                                    int64_t expected_file_experts = 0;
+                                    for (int l = 0; l < k3Layers; ++l) {
+                                        const auto& ly = v3_layers[(size_t) l];
+                                        for (int e = 0; e < kExperts; ++e) {
+                                            const core::ExpertTier::Source src = tp.locate(l, e);
+                                            if (!src.dev && !src.peer && !src.pinned) {
+                                                expected_file_bytes += ly.expert_bytes[(size_t) e];
+                                                ++expected_file_experts;
+                                            }
+                                        }
+                                    }
+                                    const auto sp_info = tp.spill();
+                                    CHECK(sp_info.experts == expected_file_experts);
+                                    CHECK(sp_info.bytes == expected_file_bytes);
+                                    CHECK(sp_info.experts > 0);
+                                }
                             };
                             int compact_h = 0, spill_h = 0;
                             run_peer_case(kExperts, /*expect_compact=*/true, compact_h);
-                            run_peer_case(2, /*expect_compact=*/false, spill_h);
-                            CHECK(compact_h > spill_h);
-                            std::printf("expert_tier_test: v8 peer compact ok (compact=%d > spill_uniform=%d homes/layer)\n",
+                            run_peer_case(2, /*expect_compact=*/true, spill_h);
+                            CHECK(compact_h > 0 && spill_h > 0);
+                            std::printf("expert_tier_test: v8 peer compact ok (compact=%d, spill_compact=%d homes/layer)\n",
                                         compact_h, spill_h);
                             // Capacity-safe peer swaps in compact v8 RAM mode (homes_.file == 0):
                             // shift demand to hot RAM experts across all size classes and verify swaps migrate

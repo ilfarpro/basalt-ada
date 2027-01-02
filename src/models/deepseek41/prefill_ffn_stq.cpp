@@ -1,6 +1,8 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, multi-peer STQ/EXL3 routed path with
 // host-staged activation broadcast, peer-side FP32 reduction, and deterministic in-place accumulation into out[T][n].
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -126,8 +128,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     // Gather all open peer GPUs for chunks >= 64 tokens (below that, x-copy and return latency outweigh parallelism).
     std::vector<size_t> active_cards;
     int owner_idx = -1;
+    const bool split_peers = tier_ && tier_->peer_split().on();
     if (!split_mode && T >= 64 && tier_ && !stq_peers_.empty()) {
-        const int tier_owner = tier_->peer_card_index(tl);
+        const int tier_owner = split_peers ? -1 : tier_->peer_card_index(tl);
         for (size_t c = 0; c < stq_peers_.size(); ++c) {
             StqPeerPrefill* p = stq_peers_[c].get();
             if (!p || !p->is_open()) continue;
@@ -204,7 +207,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         ActiveExp ae;
         ae.e = e;
         ae.ne = (int64_t) by[(size_t) e].size();
-        ae.L = kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
+        const int gt_e = el.gu_type_of(e), dt_e = el.d_type_of(e);
+        ae.L = kernels::cpu::fitq_supported(gt_e) ? kernels::fitq_expert_layout(gt_e, dt_e, n, ff)
+                                                  : kernels::exl3_expert_layout(gt_e, dt_e, n, ff);
         ae.ebytes = el.blob_size(e);
         if (ae.L.bytes != ae.ebytes) {
             err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
@@ -239,6 +244,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     ae.peer_on_main = (pb == nullptr);
                     ae.from_ram = false;
                     ram_list.push_back(ae);
+                    continue;
+                }
+            } else if (split_peers && ae.src.peer && ae.src.peer_card >= 0) {
+                int p_match = -1;
+                for (size_t p = 0; p < np; ++p)
+                    if (active_cards[p] == (size_t) ae.src.peer_card) { p_match = (int) p; break; }
+                if (p_match >= 0) {
+                    peer_pre_homes[(size_t) p_match].push_back(ae);
                     continue;
                 }
             } else {
@@ -536,7 +549,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         bool any_fused = false;
         for (const ActiveExp& ae : peer_lists[p])
             if (ae.ne <= kStqFusedRows) any_fused = true;
-        const bool use_f16 = (x_f16_ != nullptr && !any_fused);
+        const bool use_f16 = (x_f16_ != nullptr && (sp->fp16_x_only() || !any_fused));
         peer_f16_ok[p] = use_f16 ? 1 : 0;
         if (!sp->can_p2p()) {
             if (sp->fp16_x_only()) any_non_p2p_f16_only_active = true;
@@ -588,6 +601,46 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
     }
 
+    // Precompute non-P2P return slices and promote peers to peer-side reduction if raw rows would exceed stq_ret_rows.
+    std::vector<int64_t> p_rows_all(np, 0), p_reduce_min(np, (int64_t) T);
+    std::vector<uint8_t> p_force_red(np, 0), p_will_red(np, 0);
+    int64_t non_p2p_ret_sum = 0;
+    for (size_t p = 0; p < np; ++p) {
+        if (peer_lists[p].empty()) continue;
+        StqPeerPrefill* sp = peer_of(p);
+        int64_t p_rows = 0;
+        for (const ActiveExp& ae : peer_lists[p]) p_rows += ae.ne;
+        p_rows_all[p] = p_rows;
+        p_force_red[p] = sp->can_p2p() ? 1 : 0;
+        const prefill::ShareRates* sr = peer_rates(p);
+        int64_t reduce_min = (int64_t) T;
+        if (!sp->can_p2p() && sr && sr->link0 > 0.0 && sr->link1 > 0.0) {
+            reduce_min = (int64_t) std::ceil((double) T * (1.0 + sr->link0 / sr->link1));
+        }
+        p_reduce_min[p] = reduce_min;
+        const bool will_reduce = sp->can_reduce() && (p_rows > reduce_min || p_force_red[p] != 0);
+        p_will_red[p] = will_reduce ? 1 : 0;
+        if (!sp->can_p2p()) non_p2p_ret_sum += will_reduce ? (int64_t) T : p_rows;
+    }
+    const int64_t ret_cap = m_.prompt_host().stq_ret_rows;
+    if (ret_cap >= (int64_t) T && non_p2p_ret_sum > ret_cap) {
+        std::vector<size_t> cand;
+        for (size_t p = 0; p < np; ++p) {
+            StqPeerPrefill* sp = peer_of(p);
+            if (!peer_lists[p].empty() && !sp->can_p2p() && sp->can_reduce() && !p_will_red[p] &&
+                p_rows_all[p] > (int64_t) T) {
+                cand.push_back(p);
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) { return p_rows_all[a] > p_rows_all[b]; });
+        for (size_t p : cand) {
+            if (non_p2p_ret_sum <= ret_cap) break;
+            p_force_red[p] = 1;
+            p_will_red[p] = 1;
+            non_p2p_ret_sum -= (p_rows_all[p] - (int64_t) T);
+        }
+    }
+
     // Launch all active peers asynchronously before main GPU 0 starts its own phases.
     MultiPeerGuard pj;
     pj.stream = st;
@@ -621,21 +674,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         StqPeerPrefill::RunOptions opts;
         opts.w_rows = w_h + peer_pos[p];
-        opts.force_reduce = sp->can_p2p();
-        const prefill::ShareRates* sr = peer_rates(p);
-        int64_t reduce_min = (int64_t) T;
-        if (!sp->can_p2p() && sr && sr->link0 > 0.0 && sr->link1 > 0.0) {
-            reduce_min = (int64_t) std::ceil((double) T * (1.0 + sr->link0 / sr->link1));
-        }
-        opts.reduce_min_rows = reduce_min;
+        opts.force_reduce = (p_force_red[p] != 0);
+        opts.reduce_min_rows = p_reduce_min[p];
         if (!sp->can_p2p() && stq_ret_free_ev_ != nullptr &&
             m_.prompt_host().stq_peer_ret != nullptr &&
-            m_.prompt_host().stq_ret_rows >= (int64_t) cap_ * (int64_t) K) {
-            int64_t p_rows = 0;
-            for (const ActiveExp& ae : peer_lists[p]) p_rows += ae.ne;
-            const bool will_reduce = sp->can_reduce() && (p_rows > reduce_min || opts.force_reduce);
+            ret_cap >= (int64_t) T) {
             opts.host_ret_off = host_ret_cursor;
-            host_ret_cursor += will_reduce ? (int64_t) T : p_rows;
+            host_ret_cursor += p_will_red[p] ? (int64_t) T : p_rows_all[p];
         }
         const bool use_f16 = (peer_f16_ok[p] != 0);
         if (!sp->can_p2p() && d2h_st_ != nullptr) {
@@ -734,11 +779,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     // Zero out[T][n] once on main stream for deterministic in-place weighted accumulation across all phases.
     cudaMemsetAsync(out, 0, (size_t) T * (size_t) n * sizeof(float), st);
 
-    // Phase 1: batch VRAM-resident small experts (ne <= kStqFusedRows) via exl3_expert_grouped_v8 -> stq_out_chunk_[0]
+    // Phase 1: batch VRAM-resident small experts (ne <= kStqFusedRows) via exl3/fitq_expert_grouped_v8 -> stq_out_chunk_[0]
     // followed by race-free gather_weighted_add_grouped into out.
     size_t u_tok_off = 0, u_start_off = 0, u_row_off = 0;
     if (!res_small.empty()) {
-        const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
+        const bool is_fitq = kernels::cpu::fitq_supported(res_small[0].L.gu_type);
+        const size_t vec_bytes = is_fitq ? kernels::cpu::fitq_expert_tail_bytes(n, ff)
+                                         : kernels::cpu::exl3_vec_bytes(n, ff);
         uint32_t* const h_base = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
         uint32_t* const d_base = stq_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
         size_t plan_off = 0;
@@ -769,6 +816,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             gstart[(size_t) ng] = row_cur;
             constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
             kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
+            kernels::FitqRateBucket fgu_b[kMaxRateBuckets], fd_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[(size_t) g0]) {
@@ -783,7 +831,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                             gdone[(size_t) g] = 1;
                             gu_idx[(size_t) gpos++] = g;
                         }
-                    gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    if (is_fitq) fgu_b[n_gu] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    else gu_b[n_gu] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    ++n_gu;
                 }
                 if (!ddone[(size_t) g0]) {
                     if (n_d >= kMaxRateBuckets) {
@@ -797,7 +847,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                             ddone[(size_t) g] = 1;
                             d_idx[(size_t) dpos++] = g;
                         }
-                    d_b[n_d++] = {t, off, dpos - off, 0};
+                    if (is_fitq) fd_b[n_d] = {t, off, dpos - off, 0};
+                    else d_b[n_d] = {t, off, dpos - off, 0};
+                    ++n_d;
                 }
             }
             const size_t off_start = 2 * (size_t) ng;
@@ -846,12 +898,21 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             cudaMemcpyAsync(d_u_row_ + u_row_off, hur, pairs.size() * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(d_u_w_ + u_row_off, huw, pairs.size() * sizeof(float), cudaMemcpyHostToDevice, st);
 
-            kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
-                                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
-                                            ident_, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
-                                            (const int32_t*) (dp + off_gui), gu_b, n_gu,
-                                            (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_,
-                                            stq_out_chunk_[0], st, limit);
+            if (is_fitq) {
+                kernels::fitq_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                ident_, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), fgu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), fd_b, n_d, batch_rows, x, gu_,
+                                                stq_out_chunk_[0], st, limit);
+            } else {
+                kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                ident_, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_,
+                                                stq_out_chunk_[0], st, limit);
+            }
             gather_weighted_add_grouped(stq_out_chunk_[0], d_u_tok_ + u_tok_off, d_u_start_ + u_start_off,
                                         d_u_row_ + u_row_off, d_u_w_ + u_row_off, n_utok, n, out, st);
             plan_off = (plan_off + total_words + 1) & ~size_t(1);
@@ -890,14 +951,20 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {
                 cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-            } else if (src.peer && tier_ && tier_->peer_for(tl)) {
-                int main_dev = 0;
-                cudaGetDevice(&main_dev);
-                const cudaError_t pe =
-                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
-                if (pe != cudaSuccess) {
-                    err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
-                    return false;
+            } else if (src.peer && tier_) {
+                core::PeerExperts* owner_p =
+                    (src.peer_card >= 0 && (size_t) src.peer_card < tier_->peers().size())
+                        ? tier_->peers()[(size_t) src.peer_card].get()
+                        : tier_->peer_for(tl);
+                if (owner_p) {
+                    int main_dev = 0;
+                    cudaGetDevice(&main_dev);
+                    const cudaError_t pe =
+                        cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, owner_p->device(), (size_t) ebytes, copy_);
+                    if (pe != cudaSuccess) {
+                        err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
+                        return false;
+                    }
                 }
             } else if (ae.file_blob) {
                 if (!ae.early && consumed == ready) {
@@ -963,8 +1030,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             hp.ng = 1;
             StqFusedPlan* dp = stq_fused_plan_ + pslot;
             cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
-            kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_, tok_all_ + pos, 1, ne, x,
-                                         stq_fused_scr_, stq_out_chunk_[0], st, 1, limit);
+            if (kernels::cpu::fitq_supported(L.gu_type))
+                kernels::fitq_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_, tok_all_ + pos, 1, ne, x,
+                                             stq_fused_scr_, stq_out_chunk_[0], st, 1, limit);
+            else
+                kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_, tok_all_ + pos, 1, ne, x,
+                                             stq_fused_scr_, stq_out_chunk_[0], st, 1, limit);
             scatter_weighted_add(stq_out_chunk_[0], tok_all_ + pos, w_exp_ + pos, ne, n, out, st);
             if (ae.pre_slot >= 0 && (size_t) ae.pre_slot < stq_pre_free_.size())
                 cudaEventRecord(stq_pre_free_[(size_t) ae.pre_slot], st);
@@ -976,8 +1047,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             cudaStreamWaitEvent(dq_st_, stq_pre_ready_[(size_t) ae.pre_slot], 0);
         if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
         cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
-        kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
-        kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        if (kernels::cpu::fitq_supported(L.gu_type)) {
+            kernels::fitq_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+            kernels::fitq_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        } else {
+            kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+            kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        }
         cudaEventRecord(dq_done_[d], dq_st_);
         if (ae.pre_slot >= 0 && (size_t) ae.pre_slot < stq_pre_free_.size())
             cudaEventRecord(stq_pre_free_[(size_t) ae.pre_slot], dq_st_);

@@ -5,8 +5,10 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -30,9 +32,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
@@ -70,13 +76,191 @@ struct CpuJoin {
 // The word a layer's weighted sum waits for is core::JoinWord: the host raises it once the CPU's and the second
 // card's rows landed, or on any way out, so the stream never waits for good.
 
-// Raises an armed second-card share on every way out before its plan, so the card never waits for good (the share
+// Raises armed second-card shares on every way out before their plan, so the cards never wait for good (each share
 // then has nothing to do).
 struct PeerArm {
-    core::PeerExperts* peer = nullptr;
+    static constexpr int kMax = 16;
+    core::PeerExperts* peers[kMax] = {};
+    int n = 0;
+    void add(core::PeerExperts* p) {
+        if (p && n < kMax) peers[n++] = p;
+    }
     ~PeerArm() {
         std::string e;
-        if (peer) peer->raise(0, nullptr, nullptr, e);
+        for (int i = 0; i < n; ++i)
+            if (peers[i]) peers[i]->raise(0, nullptr, nullptr, e);
+    }
+};
+
+// Persistent per-peer worker threads so multi-peer decode launches (raise + run_fetched) and finishes concurrently
+// across cards while GPU 0 and the CPU pool start immediately on the main thread.
+struct PeerLauncher {
+    struct alignas(64) Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<uint64_t> req_seq{0};
+        std::atomic<uint64_t> plan_seq{0};
+        std::atomic<uint64_t> done_seq{0};
+        std::atomic<bool> sleeping{false};
+        std::atomic<bool> stop{false};
+        int bound_dev = -1;
+        core::PeerExperts* peer = nullptr;
+        int tl = 0;
+        int count = 0;
+        bool has_work = false;
+        bool do_finish = true;
+        uint32_t signal_val = 0;
+        int32_t ids[kLookupK] = {};
+        int32_t kind[kLookupK] = {};
+        bool ok = true;
+        std::string err;
+    };
+    std::vector<std::unique_ptr<Worker>> workers;
+
+    ~PeerLauncher() { close(); }
+
+    void close() {
+        for (auto& wp : workers) {
+            if (!wp) continue;
+            wp->stop.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(wp->mu);
+                wp->cv.notify_one();
+            }
+        }
+        for (auto& wp : workers) {
+            if (wp && wp->th.joinable()) wp->th.join();
+        }
+        workers.clear();
+    }
+
+    void ensure(int n) {
+        if ((int) workers.size() >= n) return;
+        const size_t old_n = workers.size();
+        workers.resize((size_t) n);
+        for (size_t i = old_n; i < (size_t) n; ++i) {
+            auto w = std::make_unique<Worker>();
+            Worker* raw = w.get();
+            w->th = std::thread([raw] {
+                uint64_t seen = 0;
+                while (true) {
+                    uint64_t cur = raw->req_seq.load(std::memory_order_acquire);
+                    if (cur == seen) {
+                        constexpr int kSpinIters = 4000;
+                        for (int s = 0; s < kSpinIters; ++s) {
+                            platform::cpu_relax();
+                            cur = raw->req_seq.load(std::memory_order_acquire);
+                            if (cur != seen || raw->stop.load(std::memory_order_relaxed)) break;
+                        }
+                    }
+                    if (cur == seen) {
+                        if (raw->stop.load(std::memory_order_acquire)) break;
+                        std::unique_lock<std::mutex> lk(raw->mu);
+                        raw->sleeping.store(true, std::memory_order_release);
+                        raw->cv.wait(lk, [&] {
+                            return raw->req_seq.load(std::memory_order_acquire) != seen ||
+                                   raw->stop.load(std::memory_order_acquire);
+                        });
+                        raw->sleeping.store(false, std::memory_order_relaxed);
+                        cur = raw->req_seq.load(std::memory_order_acquire);
+                        if (cur == seen && raw->stop.load(std::memory_order_acquire)) break;
+                    }
+                    seen = cur;
+                    raw->ok = true;
+                    raw->err.clear();
+                    if (raw->peer) {
+                        if (raw->has_work) {
+                            raw->ok = raw->peer->prepare_raise(raw->tl, raw->ids, raw->kind, raw->err, raw->signal_val);
+                        } else {
+                            raw->ok = raw->peer->prepare_raise(raw->tl, nullptr, nullptr, raw->err, 0u);
+                        }
+                    }
+                    raw->plan_seq.store(seen, std::memory_order_release);
+                    if (raw->ok && raw->peer) {
+                        if (raw->has_work && raw->bound_dev != raw->peer->device()) {
+                            cudaSetDevice(raw->peer->device());
+                            raw->bound_dev = raw->peer->device();
+                        }
+                        raw->ok = raw->peer->submit_raise(raw->err);
+                        if (raw->ok && raw->has_work) {
+                            raw->ok = raw->peer->run_fetched(raw->err);
+                            if (raw->ok && raw->do_finish) raw->ok = raw->peer->finish(nullptr, raw->err);
+                        }
+                    }
+                    raw->done_seq.store(seen, std::memory_order_release);
+                }
+            });
+            workers[i] = std::move(w);
+        }
+    }
+
+    uint64_t start(int p, core::PeerExperts* peer, int tl, const int32_t* ids, const int32_t* kind, int count,
+                   bool has_work, uint32_t signal_val, bool do_finish) {
+        Worker* w = workers[(size_t) p].get();
+        w->peer = peer;
+        w->tl = tl;
+        w->count = count;
+        w->has_work = has_work;
+        w->do_finish = do_finish;
+        w->signal_val = signal_val;
+        if (has_work && count > 0) {
+            std::memcpy(w->ids, ids, (size_t) count * sizeof(int32_t));
+            std::memcpy(w->kind, kind, (size_t) count * sizeof(int32_t));
+        }
+        const uint64_t next = w->req_seq.load(std::memory_order_relaxed) + 1;
+        w->req_seq.store(next, std::memory_order_release);
+        if (w->sleeping.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(w->mu);
+            w->cv.notify_one();
+        }
+        return next;
+    }
+
+    bool wait_planned(int p, uint64_t seq, std::string& err) {
+        Worker* w = workers[(size_t) p].get();
+        while (w->plan_seq.load(std::memory_order_acquire) < seq) platform::cpu_relax();
+        if (!w->ok) {
+            err = w->err;
+            return false;
+        }
+        return true;
+    }
+
+    bool wait_done(int p, uint64_t seq, std::string& err) {
+        Worker* w = workers[(size_t) p].get();
+        while (w->done_seq.load(std::memory_order_acquire) < seq) platform::cpu_relax();
+        if (!w->ok) {
+            err = w->err;
+            return false;
+        }
+        return true;
+    }
+};
+
+struct PeerLaunchGuard {
+    PeerLauncher* launcher = nullptr;
+    int n = 0;
+    uint64_t seqs[PeerArm::kMax] = {};
+    bool joined = false;
+
+    bool join_all(std::string& err) {
+        if (joined || !launcher) return true;
+        joined = true;
+        bool ok = true;
+        for (int p = 0; p < n; ++p) {
+            std::string e;
+            if (!launcher->wait_done(p, seqs[p], e) && ok) {
+                err = e;
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    ~PeerLaunchGuard() {
+        std::string ignored;
+        (void) join_all(ignored);
     }
 };
 
@@ -108,7 +292,7 @@ inline IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il >
 struct CardScratch {
     int dev = 0;
     std::vector<void*> dev_allocs, host_allocs;
-    void *xq = nullptr, *xq2 = nullptr, *cws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *cws = nullptr, *fitq_kv = nullptr;
     float *kvraw = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr, *oa = nullptr, *mws = nullptr;
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
@@ -122,13 +306,17 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    float *h_w = nullptr, *d_w_host = nullptr;
+    float *h_host_sum = nullptr, *d_host_sum = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
     uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
+    PeerLauncher peer_launcher;
     ~CardScratch() {
+        peer_launcher.close();
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)
             if (e) cudaGraphExecDestroy(e);
@@ -163,14 +351,17 @@ inline Staging expert_staging(const DsModel& m) {
     const int routed = rows * g.n_used;
     Staging st;
     for (const ExpertLayer& el : m.pack().experts) {
-        const bool ex = layer_is_exl3(el);
+        const bool ex = layer_is_trellis(el);
         st.exl3 = st.exl3 || ex;
         st.gguf = st.gguf || !ex;
         st.v8 = st.v8 || el.has_per_expert();
     }
     st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
     st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
-    if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    if (st.exl3) {
+        st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+        st.scr = std::max(st.scr, kernels::fitq_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    }
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;
@@ -279,8 +470,8 @@ public:
     bool stage_rows(int T, const float* x, void* stream, std::string& err) override;
     void set_staged_act(const float* x) override { staged_x_ = x; }
 
-    void stage_ids(int T, const int32_t* ids, void* stream) override {
-        copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
+    void stage_ids(int T, const int32_t* ids, const float* w, void* stream) override {
+        copy_ids_and_weights(ids, d_ids_host_, w, d_w_host_, T * g_.n_used, stream);   // after the rows: weights fence before ids
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
@@ -357,6 +548,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
+    float *h_w_ = nullptr, *d_w_host_ = nullptr, *h_host_sum_ = nullptr, *d_host_sum_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;

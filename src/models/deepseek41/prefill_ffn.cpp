@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -59,7 +60,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 }
 
 bool PrefillFfnImpl::iq_layer(const ExpertLayer& el) const {
-    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_exl3(el), el.has_per_expert()) &&
+    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_trellis(el), el.has_per_expert()) &&
            basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert);
 }
 
@@ -111,7 +112,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
     for (const ExpertLayer& e : m_.pack().experts) {
-        if (layer_is_exl3(e)) {
+        if (layer_is_trellis(e)) {
             has_stq_ = true;
             continue;
         }
@@ -146,18 +147,40 @@ bool PrefillFfnImpl::init(std::string& err) {
     size_t xq1_bytes = 0, xq2_bytes = 0, gu_bytes = 0;
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
+    bool has_fitq_shexp = false;
+    bool has_fitq_engram = false;
+    const int64_t sh_nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
+    for (int il = 0; il < g_.n_layers; ++il) {
+        if (!has_fitq_shexp) {
+            for (const char* s : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
+                if (const DevTensor* t = m_.tensor(il, s); t && kernels::cpu::fitq_dense_supported(t->type)) {
+                    has_fitq_shexp = true;
+                    break;
+                }
+            }
+        }
+        if (!has_fitq_engram) {
+            if (const DevTensor* t = m_.tensor(il, "engram_kv.weight"); t && kernels::cpu::fitq_dense_supported(t->type))
+                has_fitq_engram = true;
+        }
+    }
+    const int64_t engram_cols = (int64_t) m_.pack().engram.hash.n_cols() * 256;
+    const int64_t fitq_xq1_k = std::max<int64_t>(has_fitq_shexp ? g_.n_embd : 0, has_fitq_engram ? engram_cols : 0);
     if (all_stq_) {
-        const int64_t engram_cols = (int64_t) m_.pack().engram.hash.n_cols() * 256;
         const int64_t nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
-        xq1_bytes = std::max<size_t>((size_t) kStqChunkRows * n * 2,
-                                     mmq::q8_bytes(kSharedRows, std::max<int64_t>(g_.n_embd, engram_cols)));
-        xq2_bytes = std::max<size_t>((size_t) kStqChunkRows * ff * 2, mmq::q8_bytes(kSharedRows, nf));
+        xq1_bytes = std::max<size_t>({(size_t) kStqChunkRows * n * 2,
+                                      mmq::q8_bytes(kSharedRows, std::max<int64_t>(g_.n_embd, engram_cols)),
+                                      fitq_xq1_k > 0 ? kernels::fitq_dense_scratch_bytes(fitq_xq1_k, kSharedRows) : 0});
+        xq2_bytes = std::max<size_t>({(size_t) kStqChunkRows * ff * 2, mmq::q8_bytes(kSharedRows, nf),
+                                      has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(sh_nf, kSharedRows) : 0});
         gu_bytes = std::max<size_t>((size_t) kStqChunkRows * 2 * ff * 4, (size_t) kSharedRows * 2 * (size_t) nf * 4);
     } else {
-        xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                     has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
-        xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                     has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+        xq1_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                      has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0,
+                                      fitq_xq1_k > 0 ? kernels::fitq_dense_scratch_bytes(fitq_xq1_k, kSharedRows) : 0});
+        xq2_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                      has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0,
+                                      has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(sh_nf, kSharedRows) : 0});
         gu_bytes = R * 2 * ff * 4;
     }
     xq1_bytes_ = xq1_bytes;
@@ -180,10 +203,14 @@ bool PrefillFfnImpl::init(std::string& err) {
         int64_t lo = 0, hi = std::min<int64_t>({(int64_t) E, (int64_t) kStqChunkRows, 65535});
         while (lo < hi) {
             const int64_t mid = (lo + hi + 1) / 2;
-            if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
+            const size_t need = std::max(kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp),
+                                         kernels::fitq_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp));
+            if (need <= gu_bytes) lo = mid;
             else hi = mid - 1;
         }
         stq_v8_max_rows_ = lo;
+        const size_t fused_scr_bytes = std::max(kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp),
+                                                kernels::fitq_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp));
         const size_t u_start_cap = E + (size_t) g_.n_expert + 1;
         ok = ok && dev(tok_all_, E * 4) &&
              dev(w_exp_, E * sizeof(float)) &&
@@ -194,7 +221,7 @@ bool PrefillFfnImpl::init(std::string& err) {
              dev(d_u_start_, u_start_cap * 4) &&
              dev(d_u_row_, E * 4) &&
              dev(d_u_w_, E * sizeof(float)) &&
-             dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
+             dev(stq_fused_scr_, fused_scr_bytes) &&
              dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
@@ -253,7 +280,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
     };
     for (const ExpertLayer& e : m_.pack().experts) {
-        if (layer_is_exl3(e)) continue;
+        if (layer_is_trellis(e)) continue;
         add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
         add(routed, e.d_type, g_.n_embd);
         if (!iq_layer(e)) {
@@ -279,7 +306,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     if (has_stq_ && tier_ && tier_->peer()) {
         uint64_t max_blob = 0;
         for (const ExpertLayer& e : m_.pack().experts) {
-            if (!layer_is_exl3(e)) continue;
+            if (!layer_is_trellis(e)) continue;
             for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
         }
         bool any_non_p2p = false;
@@ -293,11 +320,8 @@ bool PrefillFfnImpl::init(std::string& err) {
             }
         }
         if (any_non_p2p) {
-            // Reuse PromptHost's persistent portable pinned activation broadcast and shared return buffers so
-            // prompt open/close never pays multi-GB cudaHostAlloc/cudaFreeHost cost.
-            host.ensure_stq_peer_host(cap_, (int64_t) E, g_.n_embd);
-            stq_h_x_ = host.stq_h_x;
-            stq_h_x_f16_ = host.stq_h_x_f16;
+            // Prepare streams/events before opening peers so we can reuse PromptHost's persistent portable pinned
+            // activation broadcast and shared return buffers and grow only what open peers actually need.
             if (cudaEventCreateWithFlags(&stq_ret_free_ev_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
                 stq_ret_free_ev_ = nullptr;
@@ -322,7 +346,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
-            if (host.stq_peer_ret != nullptr && host.stq_ret_rows >= (int64_t) E && stq_ret_free_ev_ != nullptr) {
+            if (host.stq_peer_ret != nullptr && host.stq_ret_rows >= (int64_t) cap_ && stq_ret_free_ev_ != nullptr) {
                 dims.host_ret = host.stq_peer_ret;
                 dims.host_ret_rows = host.stq_ret_rows;
                 dims.host_ret_free_ev = stq_ret_free_ev_;
@@ -343,6 +367,34 @@ bool PrefillFfnImpl::init(std::string& err) {
                                   dims.peer_device);
             }
             stq_peers_[c] = std::move(sp);
+        }
+        if (any_non_p2p) {
+            int n_non_p2p = 0;
+            bool need_f32 = false;
+            bool all_reduce = true;
+            for (const auto& sp : stq_peers_) {
+                if (!sp || !sp->is_open() || sp->can_p2p()) continue;
+                ++n_non_p2p;
+                if (!sp->fp16_x_only()) need_f32 = true;
+                if (!sp->can_reduce()) all_reduce = false;
+            }
+            if (n_non_p2p > 0) {
+                const int64_t need_ret =
+                    all_reduce ? std::min<int64_t>((int64_t) E, (int64_t) n_non_p2p * (int64_t) cap_) : (int64_t) E;
+                const float* prev_ret = host.stq_peer_ret;
+                const int64_t prev_rows = host.stq_ret_rows;
+                host.ensure_stq_peer_host(need_f32 ? cap_ : 0, need_ret, g_.n_embd, cap_);
+                if (host.stq_peer_ret != prev_ret || host.stq_ret_rows != prev_rows) {
+                    for (const auto& sp : stq_peers_) {
+                        if (sp && sp->is_open() && !sp->can_p2p())
+                            sp->set_host_ret(host.stq_peer_ret, host.stq_ret_rows);
+                    }
+                }
+                if (d2h_st_ != nullptr) {
+                    stq_h_x_ = host.stq_h_x;
+                    stq_h_x_f16_ = host.stq_h_x_f16;
+                }
+            }
         }
     }
     return true;
@@ -516,7 +568,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     if (!stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    const bool exl3_layer = has_stq_ && layer_is_exl3(m_.pack().experts[(size_t) il]);
+    const bool exl3_layer = has_stq_ && layer_is_trellis(m_.pack().experts[(size_t) il]);
     // Predict whether non-P2P peers need F16, F32, or no speculative D2H from the previous layer in this chunk.
     StqPreXMode pre_mode = StqPreXMode::None;
     if (exl3_layer && x != nullptr && T >= 64 && d2h_st_ != nullptr && !stq_peers_.empty()) {
@@ -627,7 +679,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
-    if (layer_is_exl3(el)) {
+    if (layer_is_trellis(el)) {
         if (il == tier_lo_ && !ahead_primed_) {
             if (!stage_ok(stop_prefetch(), err)) return false;
             if (prefillp::stq_ring_prefetch_allowed(all_stq_, file_stride_ != 0, T) && tier_ && run_layers_ > 0)
@@ -888,34 +940,77 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     const int n = g_.n_embd, nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(gt->type, nf) || !mmq::fits(up->type, nf) || !mmq::fits(dn->type, n)) {
+    const bool gt_fq = kernels::cpu::fitq_dense_supported(gt->type);
+    const bool up_fq = kernels::cpu::fitq_dense_supported(up->type);
+    const bool dn_fq = kernels::cpu::fitq_dense_supported(dn->type);
+    if ((!gt_fq && !mmq::fits(gt->type, nf)) || (!up_fq && !mmq::fits(up->type, nf)) ||
+        (!dn_fq && !mmq::fits(dn->type, n))) {
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
     float* sg = gu_;
     float* su = gu_ + (size_t) kSharedRows * nf;
+    const size_t dq_gu_bytes = dq_gu_[0] ? (size_t) 2 * (size_t) g_.n_ff_exp * (size_t) g_.n_embd * sizeof(uint16_t) : 0;
+    const bool gu_dn_fused = gt_fq && up_fq && dn_fq && gt->type == up->type && m_.sh_gu_same_sign_in(il) &&
+                             !(ops_ && (ops_->adapts_chunk(il, At::Gate) || ops_->adapts_chunk(il, At::Up) ||
+                                        ops_->adapts_chunk(il, At::Down)));
+    bool used_dq_gu = false;
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
+        const float* xt = x + (size_t) t0 * n;
+        float* yt = out + (size_t) t0 * n;
+        if (gu_dn_fused) {
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
+            kernels::fitq_dense_pair_swiglu_down(gt->type, gt->fitq_hdr, gt->ptr,
+                                                 up->fitq_hdr, up->ptr,
+                                                 dn->type, dn->fitq_hdr, dn->ptr,
+                                                 xt, sg, su, yt, n, nf, nc,
+                                                 g_.clamp_shexp[(size_t) il], xq1_, xq2_, stream,
+                                                 dq_gu_[0], dq_gu_bytes);
+            if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
+            continue;
+        }
         const int32_t b[2] = {0, nc};
-        put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
-        dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
-        dense(up, nf, n, xq1_, nc, su, stream);
+        if (!gt_fq || !up_fq || !dn_fq) put_words(b, sbnd_, 2, stream);
+        if (gt_fq) {
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
+            kernels::fitq_dense_gemm(gt->type, gt->fitq_hdr, gt->ptr, xt, sg, n, nf, nc, xq1_, stream,
+                                     dq_gu_[0], dq_gu_bytes);
+        } else {
+            mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
+            dense(gt, nf, n, xq1_, nc, sg, stream);
+        }
+        if (up_fq) {
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
+            kernels::fitq_dense_gemm(up->type, up->fitq_hdr, up->ptr, xt, su, n, nf, nc, xq1_, stream,
+                                     dq_gu_[0], dq_gu_bytes);
+        } else {
+            if (gt_fq || up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
+            dense(up, nf, n, xq1_, nc, su, stream);
+        }
         if (ops_) {
-            ops_->adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
-            ops_->adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+            ops_->adapt_chunk(il, At::Gate, xt, sg, nc, stream);
+            ops_->adapt_chunk(il, At::Up, xt, su, nc, stream);
         }
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
-        if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
-            float* h = su + (size_t) kSharedRows * nf;
+        float* h = su + (size_t) kSharedRows * nf;
+        if (dn_fq) {
+            if (dq_gu_[0] && nc >= 256) used_dq_gu = true;
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
-            ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+            kernels::fitq_dense_gemm(dn->type, dn->fitq_hdr, dn->ptr, h, yt, nf, n, nc, xq2_, stream,
+                                     dq_gu_[0], dq_gu_bytes);
+            if (ops_ && ops_->adapts_chunk(il, At::Down)) ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
+        } else {
+            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            dense(dn, n, nf, xq2_, nc, yt, stream);
+            if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+                kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
+                ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
+            }
         }
-        if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
+        if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
     }
+    if (used_dq_gu && dq_free_[0]) cudaEventRecord(dq_free_[0], (cudaStream_t) stream);
     return true;
 }
 
@@ -953,6 +1048,19 @@ bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, con
         p.dst = out + (size_t) t0 * rows;
         p.ld_dst = rows;
         ctx_.run(p, stream);
+    }
+    return true;
+}
+
+bool PrefillFfnImpl::dense_rows_fitq(const DevTensor& w, int rows, int cols, const float* x, int T, float* out,
+                                     void* stream) {
+    core::OnDevice here(device_);
+    if (!kernels::cpu::fitq_dense_supported(w.type) ||
+        kernels::fitq_dense_scratch_bytes(cols, kSharedRows) > xq1_bytes_) return false;
+    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
+        const int nc = std::min(kSharedRows, T - t0);
+        kernels::fitq_dense_gemm(w.type, w.fitq_hdr, w.ptr, x + (size_t) t0 * cols, out + (size_t) t0 * rows,
+                                 cols, rows, nc, xq1_, stream);
     }
     return true;
 }
