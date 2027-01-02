@@ -824,7 +824,8 @@ private:
                 for (int t = 0; t < T; t += stripe) {
                     const int count = std::min(stripe, T - t);
                     float* input = cd.rows_all + (size_t) t * in;
-                    if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, input, count, cd.kv_dev, st))) {
+                    if (!(cd.ffn && (cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, input, count, cd.kv_dev, st) ||
+                                     cd.ffn->dense_rows_fitq(*kvw, (int) (5 * n), in, input, count, cd.kv_dev, st)))) {
                         const int step = kernels::cpu::fitq_dense_supported(kvw->type) ? 256 : 8;
                         for (int t0 = 0; t0 < count; t0 += step) {
                             const int nc = std::min(step, count - t0);

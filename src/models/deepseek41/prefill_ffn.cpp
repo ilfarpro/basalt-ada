@@ -148,28 +148,36 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
     bool has_fitq_shexp = false;
+    bool has_fitq_engram = false;
     const int64_t sh_nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
-    for (int il = 0; il < g_.n_layers && !has_fitq_shexp; ++il) {
-        for (const char* s : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
-            if (const DevTensor* t = m_.tensor(il, s); t && kernels::cpu::fitq_dense_supported(t->type)) {
-                has_fitq_shexp = true;
-                break;
+    for (int il = 0; il < g_.n_layers; ++il) {
+        if (!has_fitq_shexp) {
+            for (const char* s : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
+                if (const DevTensor* t = m_.tensor(il, s); t && kernels::cpu::fitq_dense_supported(t->type)) {
+                    has_fitq_shexp = true;
+                    break;
+                }
             }
         }
+        if (!has_fitq_engram) {
+            if (const DevTensor* t = m_.tensor(il, "engram_kv.weight"); t && kernels::cpu::fitq_dense_supported(t->type))
+                has_fitq_engram = true;
+        }
     }
+    const int64_t engram_cols = (int64_t) m_.pack().engram.hash.n_cols() * 256;
+    const int64_t fitq_xq1_k = std::max<int64_t>(has_fitq_shexp ? g_.n_embd : 0, has_fitq_engram ? engram_cols : 0);
     if (all_stq_) {
-        const int64_t engram_cols = (int64_t) m_.pack().engram.hash.n_cols() * 256;
         const int64_t nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
         xq1_bytes = std::max<size_t>({(size_t) kStqChunkRows * n * 2,
                                       mmq::q8_bytes(kSharedRows, std::max<int64_t>(g_.n_embd, engram_cols)),
-                                      has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(g_.n_embd, kSharedRows) : 0});
+                                      fitq_xq1_k > 0 ? kernels::fitq_dense_scratch_bytes(fitq_xq1_k, kSharedRows) : 0});
         xq2_bytes = std::max<size_t>({(size_t) kStqChunkRows * ff * 2, mmq::q8_bytes(kSharedRows, nf),
                                       has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(sh_nf, kSharedRows) : 0});
         gu_bytes = std::max<size_t>((size_t) kStqChunkRows * 2 * ff * 4, (size_t) kSharedRows * 2 * (size_t) nf * 4);
     } else {
         xq1_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_embd),
                                       has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0,
-                                      has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(g_.n_embd, kSharedRows) : 0});
+                                      fitq_xq1_k > 0 ? kernels::fitq_dense_scratch_bytes(fitq_xq1_k, kSharedRows) : 0});
         xq2_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                       has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0,
                                       has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(sh_nf, kSharedRows) : 0});
@@ -942,11 +950,23 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     float* sg = gu_;
     float* su = gu_ + (size_t) kSharedRows * nf;
+    const bool gu_dn_fused = gt_fq && up_fq && dn_fq && gt->type == up->type && m_.sh_gu_same_sign_in(il) &&
+                             !(ops_ && (ops_->adapts_chunk(il, At::Gate) || ops_->adapts_chunk(il, At::Up) ||
+                                        ops_->adapts_chunk(il, At::Down)));
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
         const float* xt = x + (size_t) t0 * n;
         float* yt = out + (size_t) t0 * n;
+        if (gu_dn_fused) {
+            kernels::fitq_dense_pair_swiglu_down(gt->type, gt->fitq_hdr, gt->ptr,
+                                                 up->fitq_hdr, up->ptr,
+                                                 dn->type, dn->fitq_hdr, dn->ptr,
+                                                 xt, sg, su, yt, n, nf, nc,
+                                                 g_.clamp_shexp[(size_t) il], xq1_, xq2_, stream);
+            if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
+            continue;
+        }
         const int32_t b[2] = {0, nc};
         if (!gt_fq || !up_fq || !dn_fq) put_words(b, sbnd_, 2, stream);
         if (gt_fq) {
@@ -1017,6 +1037,19 @@ bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, con
         p.dst = out + (size_t) t0 * rows;
         p.ld_dst = rows;
         ctx_.run(p, stream);
+    }
+    return true;
+}
+
+bool PrefillFfnImpl::dense_rows_fitq(const DevTensor& w, int rows, int cols, const float* x, int T, float* out,
+                                     void* stream) {
+    core::OnDevice here(device_);
+    if (!kernels::cpu::fitq_dense_supported(w.type) ||
+        kernels::fitq_dense_scratch_bytes(cols, kSharedRows) > xq1_bytes_) return false;
+    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
+        const int nc = std::min(kSharedRows, T - t0);
+        kernels::fitq_dense_gemm(w.type, w.fitq_hdr, w.ptr, x + (size_t) t0 * cols, out + (size_t) t0 * rows,
+                                 cols, rows, nc, xq1_, stream);
     }
     return true;
 }

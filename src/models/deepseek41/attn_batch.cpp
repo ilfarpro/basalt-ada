@@ -303,7 +303,18 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        if (kernels::cpu::fitq_dense_supported(oa->type)) {
+        const bool oa_fq = kernels::cpu::fitq_dense_supported(oa->type);
+        const bool ob_fq = kernels::cpu::fitq_dense_supported(ob->type);
+        const bool has_adapter = c_.adapter && *c_.adapter >= 0;
+        if (oa_fq && ob_fq && !has_adapter) {
+            kernels::fitq_dense_grouped_then_dense(oa->type, oa->fitq_hdr, oa->ptr,
+                                                   ob->type, ob->fitq_hdr, ob->ptr,
+                                                   attn_, oa_, out,
+                                                   kAttnGroupIn, kAttnOutRank, kAttnGroups, kAttnEmbd, S, xq_, stream);
+            adapt(il, {{At::OutAfter, out}}, out, S, stream);
+            return true;
+        }
+        if (oa_fq) {
             kernels::fitq_dense_grouped_gemm(oa->type, oa->fitq_hdr, oa->ptr, attn_, oa_,
                                              kAttnGroupIn, kAttnOutRank, kAttnGroups, S, xq_, stream);
         } else {
@@ -324,7 +335,7 @@ private:
             p.ld_dst = kAttnOutRank;
             ctx_.run(p, stream);
         }
-        if (kernels::cpu::fitq_dense_supported(ob->type)) {
+        if (ob_fq) {
             kernels::fitq_dense_gemm(ob->type, ob->fitq_hdr, ob->ptr, oa_, out,
                                      kAttnGroups * kAttnOutRank, kAttnEmbd, S, xq_, stream);
         } else {
