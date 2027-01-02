@@ -158,7 +158,7 @@ def base_stats(path: str) -> str:
     se = math.sqrt(max(0.0, sum(v * v for v in nll) / n - mean * mean) / max(1, n - 1))
     return (f"base: {n_chunk} chunks, {rows} scored rows each, {n} rows read; vocab {n_vocab}\n"
             f"base PPL {math.exp(mean):.4f} +/- {math.exp(mean) * se:.4f} (mean nll {mean:.5f})   "
-            f"the row top log-prob the format claims: {min(top_lp):.4f} .. {max(top_lp):.4f} (should sit at 0)")
+            f"row max log-prob: {min(top_lp):.4f} .. {max(top_lp):.4f} (log p_top1 <= 0; upper bound near 0 on confident rows)")
 
 
 def carryover(rows_path: str, repeat: int) -> str:
