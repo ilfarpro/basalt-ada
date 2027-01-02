@@ -19,6 +19,9 @@ foreach(_t router_parity norm_parity hc_parity engram_parity attn_index_parity p
     basalt_gpu_test(NAME ds41_${_t} COMMAND ds41_${_t})
   endif()
 endforeach()
+if(TARGET ds41_engram_parity)
+  target_link_libraries(ds41_engram_parity PRIVATE kernels_cpu)
+endif()
 if(BUILD_TESTING)
   add_executable(ds41_engram_hash_test
     src/models/deepseek41/kernels/engram_hash_test.cpp

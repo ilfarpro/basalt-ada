@@ -5,8 +5,10 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -108,7 +110,7 @@ inline IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il >
 struct CardScratch {
     int dev = 0;
     std::vector<void*> dev_allocs, host_allocs;
-    void *xq = nullptr, *xq2 = nullptr, *cws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *cws = nullptr, *fitq_kv = nullptr;
     float *kvraw = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr, *oa = nullptr, *mws = nullptr;
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
@@ -122,6 +124,8 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    float *h_w = nullptr, *d_w_host = nullptr;
+    float *h_host_sum = nullptr, *d_host_sum = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
@@ -163,14 +167,17 @@ inline Staging expert_staging(const DsModel& m) {
     const int routed = rows * g.n_used;
     Staging st;
     for (const ExpertLayer& el : m.pack().experts) {
-        const bool ex = layer_is_exl3(el);
+        const bool ex = layer_is_trellis(el);
         st.exl3 = st.exl3 || ex;
         st.gguf = st.gguf || !ex;
         st.v8 = st.v8 || el.has_per_expert();
     }
     st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
     st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
-    if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    if (st.exl3) {
+        st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+        st.scr = std::max(st.scr, kernels::fitq_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    }
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;
@@ -279,8 +286,8 @@ public:
     bool stage_rows(int T, const float* x, void* stream, std::string& err) override;
     void set_staged_act(const float* x) override { staged_x_ = x; }
 
-    void stage_ids(int T, const int32_t* ids, void* stream) override {
-        copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
+    void stage_ids(int T, const int32_t* ids, const float* w, void* stream) override {
+        copy_ids_and_weights(ids, d_ids_host_, w, d_w_host_, T * g_.n_used, stream);   // after the rows: weights fence before ids
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
@@ -357,6 +364,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
+    float *h_w_ = nullptr, *d_w_host_ = nullptr, *h_host_sum_ = nullptr, *d_host_sum_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
