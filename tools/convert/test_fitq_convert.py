@@ -134,11 +134,37 @@ def test_blob_packers_roundtrip():
     assert len(pb) == 4 * (2 + 4 * c.W)
 
 
-def test_cross_check_fitq_vectors_v2():
-    vec_dir = pathlib.Path("/Users/ilfarpro/Code/fitq/vectors_v2")
-    if not (vec_dir / "single" / "fitq_manifest.json").is_file():
-        pytest.skip("FITQ vectors_v2 directory not present")
-    m = FQ.load_manifest_v2(vec_dir / "single", allow_partial=True, allow_trim=True)
+def test_load_manifest_v2_partial_and_trim(tmp_path: pathlib.Path):
+    import hashlib
+    import json
+
+    tsha = {"layers.0.proj": "0" * 64}
+    tensors = {"layers.0.proj": {"kind": "packed", "code": "fq2p5", "tile_order": "input_major"}}
+    manifest = {
+        "format": "FITQ",
+        "version": 2,
+        "tile_order": "input_major",
+        "meta": {
+            "names": {"embedding": "", "experts": "", "head": "", "layers": ""},
+            "partial": {"reason": "unit_test"},
+            "trim": {"layers": 1},
+            "a8_block_size": 128,
+            "tensor_sha256": tsha,
+            "weights_sha256": FQ.logical_weights_sha256_v2(tsha, tensors),
+            "signature": "0" * 64,
+        },
+        "tensors": tensors,
+    }
+    raw = json.dumps(manifest, separators=(",", ":")).encode("ascii")
+    sig = hashlib.sha256(raw).hexdigest()
+    manifest["meta"]["signature"] = sig
+    (tmp_path / "fitq_manifest.json").write_bytes(json.dumps(manifest, separators=(",", ":")).encode("ascii"))
+
+    with pytest.raises(FQ.FitqError, match="partial"):
+        FQ.load_manifest_v2(tmp_path)
+    with pytest.raises(FQ.FitqError, match="trimmed"):
+        FQ.load_manifest_v2(tmp_path, allow_partial=True)
+    m = FQ.load_manifest_v2(tmp_path, allow_partial=True, allow_trim=True)
     assert m["version"] == 2
     assert m["format"] == "FITQ"
 

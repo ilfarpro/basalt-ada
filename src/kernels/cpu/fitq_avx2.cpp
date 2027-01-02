@@ -1,4 +1,4 @@
-// src/kernels/cpu/fitq_avx2.cpp - FITQ 2.0 AVX2 kernels (no VNNI required, tuned for Zen 3 / EPYC 7443).
+// src/kernels/cpu/fitq_avx2.cpp - FITQ 2.0 AVX2 kernels (no VNNI required).
 // Vectorizes ring state extraction via 16-byte vpshufb across all 15 codes (fq0p5..fq6) and plain8,
 // with full-width V=8/V=16 decoding and zero-spill streaming reductions.
 // Bit-identical to fitq_cpu.cpp scalar reference on every code.
