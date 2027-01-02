@@ -259,6 +259,9 @@ int main() {
     CHECK(!cold_bus_split(1, 5, 0.4f, true).observe);
     CHECK(cold_bus_split(1, 5, 0.4f, true).copies == 1);
     CHECK(cold_bus_split(3, 0, kBusShareMax, true).copies == 2);
+    CHECK(cold_bus_split(2, 1, kBusShareMin, true).copies == 1);
+    CHECK(cold_bus_split(2, 1, kBusShareMin, true).observe);
+    CHECK(cold_bus_split(2, 1, kBusShareMin, false).copies == 0);
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16; ++f)
             for (float share : {kBusShareMin, kBusShareInit, kBusShareMax})
