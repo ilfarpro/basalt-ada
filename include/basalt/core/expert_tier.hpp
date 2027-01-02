@@ -598,6 +598,8 @@ private:
     uint64_t peer_slot_cap(int layer, int64_t global_slot) const;
     /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
     int64_t fit_ext_slots(int64_t cap, bool live_fit = false) const;
+    /// Whether a peer slot already has an in-flight move queued in `peer_moves_`.
+    bool peer_slot_busy(int layer, int card, int32_t local_slot) const;
     /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
     int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks, uint64_t need_bytes = 0,
                              bool exact_bytes = false) const;
@@ -799,7 +801,9 @@ private:
     /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
     int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
     int32_t peer_local_of(int layer, int n) const {
-        return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
+        if (split_.on()) return split_.local(layer, n);
+        if (!peer_local_lo_.empty()) return peer_local_lo_[(size_t) layer] + n;
+        return core::policy::local_slot(blocks_, homes_.peer, layer, n);
     }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
