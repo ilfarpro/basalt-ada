@@ -36,6 +36,18 @@ void fitq_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                          int64_t grid_groups, float swiglu_limit = 0.f,
                          float gate_softcap = 0.f, float up_softcap = 0.f);
 
+/// Optional inline metadata upload fused into `fitq_in_kernel` (avoids a separate host->device meta copy launch).
+inline constexpr int kFitqInlineMetaWords = 256;
+struct FitqInlineMetaUpload {
+    const uint32_t* src = nullptr;
+    uint32_t* dst = nullptr;
+    int words = 0;
+    int off_start = 0;
+    int off_count = 0;
+    int off_tok = 0;
+    int off_vec = 0;
+};
+
 /// Multi-rate v8 grouped FITQ 2.0 routed experts (same contract as `exl3_expert_grouped_v8`).
 void fitq_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long long* grp_ptr,
                             const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
@@ -44,7 +56,8 @@ void fitq_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* d_grp_idx, const FitqRateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
                             float swiglu_limit = 0.f,
-                            float gate_softcap = 0.f, float up_softcap = 0.f);
+                            float gate_softcap = 0.f, float up_softcap = 0.f,
+                            const FitqInlineMetaUpload* inline_meta = nullptr);
 
 /// Dequantizes a FITQ 2.0 expert's gate+up in original basis as FP16, INTERLEAVED (row 2r = gate r, row 2r+1 = up r).
 void fitq_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);

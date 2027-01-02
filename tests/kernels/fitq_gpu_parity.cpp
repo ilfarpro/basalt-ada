@@ -397,12 +397,50 @@ bool check_experts_v8(int ne, int nf) {
     std::vector<float> got(ref_out.size(), 0.0f);
     ck(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost), "v8 cout");
     const double err = rel_l2(got, ref_out);
-    const bool ok = err < 1e-4;
+    bool ok = err < 1e-4;
+
+    // Verify fused FitqInlineMetaUpload matches the standard v8 path bitwise.
+    const int groups = 3, rows = total_e;
+    const int off_start = 2 * groups;
+    const int off_dst = off_start + groups + 1;
+    const int off_tok = off_dst + rows;
+    const int off_count = off_tok + rows;
+    const int off_vec = off_count + 3;
+    const int off_dn = off_vec + groups;
+    const int off_gui = off_dn + groups;
+    const int off_di = off_gui + groups;
+    const int total_words = off_di + groups;
+    std::vector<uint32_t> h_meta(total_words, 0u);
+    std::memcpy(h_meta.data(), h_ptr, (size_t) groups * 8u);
+    std::memcpy(h_meta.data() + off_start, h_start, (size_t) (groups + 1) * 4u);
+    std::memcpy(h_meta.data() + off_dst, h_dst.data(), (size_t) rows * 4u);
+    std::memcpy(h_meta.data() + off_tok, h_tok.data(), (size_t) rows * 4u);
+    std::memcpy(h_meta.data() + off_count, h_ng, 4u);
+    std::memcpy(h_meta.data() + off_vec, h_vec_off, (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_dn, h_dn_off, (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_gui, h_gu_idx, (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_di, h_d_idx, (size_t) groups * 4u);
+    uint32_t* d_meta = nullptr;
+    ck(cudaMalloc(&d_meta, (size_t) total_words * 4u), "v8 meta");
+    ck(cudaMemset(d_meta, 0, (size_t) total_words * 4u), "v8 meta zero");
+    ck(cudaMemset(d_out, 0, ref_out.size() * 4), "v8 out zero");
+    FitqInlineMetaUpload imu{h_meta.data(), d_meta, total_words, off_start, off_count, off_tok, off_vec};
+    fitq_expert_grouped_v8(ne, nf, (const unsigned long long*) d_meta, (const int32_t*) (d_meta + off_start),
+                           (const int32_t*) (d_meta + off_count), (const int32_t*) (d_meta + off_dst),
+                           (const int32_t*) (d_meta + off_tok), d_meta + off_vec, d_meta + off_dn,
+                           (const int32_t*) (d_meta + off_gui), gu_b, 3, (const int32_t*) (d_meta + off_di),
+                           d_b, 3, total_e, d_x, d_scr, d_out, nullptr, 0.f, 0.f, 0.f, &imu);
+    std::vector<float> got_im(ref_out.size(), 0.0f);
+    ck(cudaMemcpy(got_im.data(), d_out, got_im.size() * 4, cudaMemcpyDeviceToHost), "v8 im cout");
+    const bool im_bw = (std::memcmp(got.data(), got_im.data(), got.size() * 4) == 0);
+    const double im_err = rel_l2(got_im, ref_out);
+    ok = ok && im_bw && (im_err < 1e-4);
+    cudaFree(d_meta);
     for (int g = 0; g < 3; ++g) cudaFree(d_blobs[g]);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gu_i); cudaFree(d_d_i);
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
-    std::printf("%s expert_v8 (mixed 3 rates) rel_vs_cpu=%.5e\n", ok ? "PASS" : "FAIL", err);
+    std::printf("%s expert_v8 (mixed 3 rates) rel_vs_cpu=%.5e inline_meta_bw=%d\n", ok ? "PASS" : "FAIL", err, (int) im_bw);
     return ok;
 }
 

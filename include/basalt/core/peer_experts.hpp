@@ -291,6 +291,7 @@ private:
     int64_t marks_made_ = 0;
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
+    float* h_out_map_ = nullptr;                      ///< open_plain: h_out_ as this card addresses it
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
     uint8_t* d_q8_ = nullptr;                         ///< activation rows: q8_1 blocks, or the tiles' f16 / bf16 rows
     void* d_scratch_ = nullptr;
@@ -318,6 +319,7 @@ private:
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     bool dma_out_ = false;                            ///< opt-in contiguous DMA D2H into h_out_ instead of SM scatter
+    bool direct_x_ = false;                           ///< FITQ narrow-share direct read from x_map_ (skipping exl3_copy_rows)
     int32_t dma_rows_ = 0;                            ///< rows already queued into h_out_ for the current arm cycle
     int32_t dma_res_off_ = 0;                         ///< pre-assigned resident row offset in h_out_
     int32_t dma_fetch_off_ = 0;                       ///< pre-assigned fetched row offset in h_out_
@@ -344,10 +346,11 @@ private:
     bool is_stq_layer(int64_t layer) const {
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }
+    bool is_fitq_layer(int64_t layer, const std::vector<int32_t>& experts) const;
     bool ensure_stq_scratch(std::string& err);
     bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
-                       float* out_override = nullptr, int32_t dma_off = -1);
+                       float* out_override = nullptr, int32_t dma_off = -1, const float* x_override = nullptr);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
     uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
     uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)

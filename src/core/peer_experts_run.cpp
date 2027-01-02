@@ -153,9 +153,18 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
     return ok;
 }
 
+bool PeerExperts::is_fitq_layer(int64_t layer, const std::vector<int32_t>& experts) const {
+    const bool has_layer_types =
+        layer >= 0 && (size_t) layer < stq_gu_types_.size() && !stq_gu_types_[(size_t) layer].empty();
+    return basalt::kernels::cpu::fitq_supported(armed_L_.gu_type) ||
+           (has_layer_types && !experts.empty() && experts[0] >= 0 &&
+            (size_t) experts[0] < stq_gu_types_[(size_t) layer].size() &&
+            basalt::kernels::cpu::fitq_supported(stq_gu_types_[(size_t) layer][(size_t) experts[0]]));
+}
+
 bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
-                                std::string& err, float* out_override, int32_t dma_off) {
+                                std::string& err, float* out_override, int32_t dma_off, const float* x_override) {
     if (groups <= 0 || rows <= 0) return true;
     if (armed_L_.gelu) {
         err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
@@ -167,10 +176,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     }
     const Meta hm(h_meta, cap);
     const bool has_layer_types = layer >= 0 && (size_t) layer < stq_gu_types_.size() && !stq_gu_types_[(size_t) layer].empty();
-    const bool is_fitq = basalt::kernels::cpu::fitq_supported(armed_L_.gu_type) ||
-                         (has_layer_types && !experts.empty() && experts[0] >= 0 &&
-                          (size_t) experts[0] < stq_gu_types_[(size_t) layer].size() &&
-                          basalt::kernels::cpu::fitq_supported(stq_gu_types_[(size_t) layer][(size_t) experts[0]]));
+    const bool is_fitq = is_fitq_layer(layer, experts);
     const size_t vec_bytes = is_fitq ? basalt::kernels::cpu::fitq_expert_tail_bytes(n_embd_, n_ff_)
                                      : basalt::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
     int gu_t_of[kMetaMax], d_t_of[kMetaMax];
@@ -292,20 +298,28 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     std::memmove(pw + off_dn, hm.dn_off, (size_t) groups * 4);
     std::memmove(pw + off_gui, hm.gu_idx, (size_t) groups * 4);
     std::memmove(pw + off_di, hm.d_idx, (size_t) groups * 4);
-    if (meta_map != nullptr) {
+    const bool inline_meta_ok =
+        is_fitq && meta_map != nullptr && total_words <= basalt::kernels::kFitqInlineMetaWords;
+    basalt::kernels::FitqInlineMetaUpload imu{};
+    if (inline_meta_ok) {
+        imu = {pw, (uint32_t*) d_meta, total_words, off_start, off_count, off_tok, off_vec};
+    } else if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
         basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, total_words, s, lead_fm_);
     } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, (size_t) total_words * 4, cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }
     const uint32_t* dw = (const uint32_t*) d_meta;
+    const bool direct_out = is_fitq && use_dma && h_out_map_ != nullptr && rows <= 2;
     if (is_fitq) {
+        const float* x_src = x_override != nullptr ? x_override : d_x_;
+        float* y_dst = direct_out ? (h_out_map_ + (size_t) dma_dst_off * (size_t) n_embd_) : d_out_;
         basalt::kernels::fitq_expert_grouped_v8(
             n_embd_, n_ff_, (const unsigned long long*) dw, (const int32_t*) (dw + off_start),
             (const int32_t*) (dw + off_count), (const int32_t*) (dw + off_dst), (const int32_t*) (dw + off_tok),
             dw + off_vec, dw + off_dn, (const int32_t*) (dw + off_gui), fgu_b, n_gu, (const int32_t*) (dw + off_di),
-            fd_b, n_d, rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit, armed_L_.gate_softcap,
-            armed_L_.up_softcap);
+            fd_b, n_d, rows, x_src, d_scratch_, y_dst, s, armed_L_.swiglu_limit, armed_L_.gate_softcap,
+            armed_L_.up_softcap, inline_meta_ok ? &imu : nullptr);
     } else {
         basalt::kernels::exl3_expert_grouped_v8(
             n_embd_, n_ff_, (const unsigned long long*) dw, (const int32_t*) (dw + off_start),
@@ -321,7 +335,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
             err = std::string("peer experts: scatter: ") + e.what();
             return false;
         }
-    } else if (use_dma) {
+    } else if (use_dma && !direct_out) {
         if (!ck(cudaMemcpyAsync(h_out_ + (size_t) dma_dst_off * (size_t) n_embd_, d_out_,
                                 (size_t) rows * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
                 "stq dma rows", err))
@@ -415,6 +429,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     scratch_used_ = 0;
     scratch_off_ = 0;
     dma_rows_ = 0;
+    direct_x_ = false;
     fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
@@ -562,11 +577,14 @@ bool PeerExperts::submit_raise(std::string& err) {
             return true;
         }
         On on(device_);
-        basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
+        const bool fitq = is_fitq_layer(armed_layer_, prepared_groups_ > 0 ? plan_experts_ : fplan_experts_);
+        direct_x_ = fitq && (prepared_rows_ + fetched_rows_ <= 4);
+        if (!direct_x_) basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
         queued_ = true;
         if (prepared_groups_ > 0 &&
             !launch_stq_v8(armed_layer_, armed_tok_ * armed_k_, h_meta_, meta_map_, d_meta_, plan_experts_,
-                           prepared_groups_, prepared_rows_, stream_, err, nullptr, dma_out_ ? dma_res_off_ : -1))
+                           prepared_groups_, prepared_rows_, stream_, err, nullptr,
+                           dma_out_ ? dma_res_off_ : -1, direct_x_ ? x_map_ : nullptr))
             return false;
         (void) cudaStreamQuery(stream_);
         return true;
@@ -729,7 +747,7 @@ bool PeerExperts::run_fetched(std::string& err) {
     if (armed_stq_) {
         if (!launch_stq_v8(armed_layer_, armed_tok_ * armed_k_, h_fplan_, fplan_map_, d_fplan_,
                            fplan_experts_, fetched_groups_, fetched_rows_, s, err, nullptr,
-                           dma_out_ ? dma_fetch_off_ : -1))
+                           dma_out_ ? dma_fetch_off_ : -1, direct_x_ ? x_map_ : nullptr))
             return false;
         (void) cudaStreamQuery(s);
     } else {
