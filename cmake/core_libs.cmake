@@ -370,6 +370,13 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
   set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
 
+  add_executable(peer_out_route_test tests/core/peer_out_route_test.cpp)
+  target_include_directories(peer_out_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(peer_out_route_test PRIVATE warnings)
+  basalt_embed_manifest(peer_out_route_test)
+  basalt_cpu_test(NAME peer_out_route_test COMMAND peer_out_route_test)
+  set_tests_properties(peer_out_route_test PROPERTIES TIMEOUT 60)
+
   add_executable(deferred_restore_test tests/core/deferred_restore_test.cpp)
   target_include_directories(deferred_restore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(deferred_restore_test PRIVATE warnings)
