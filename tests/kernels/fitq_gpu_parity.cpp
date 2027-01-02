@@ -663,13 +663,18 @@ void bench_experts(int type, int ne, int nf, int n_active_groups, int n_pairs, c
 
 void run_bench() {
     bench_dense(kFitqTypeBase + 10, 1280, 32768, 1, 5, "wq_b_fq4", 40);
-    bench_dense(kFitqTypeBase + 10, 4096, 1024, 8, 5, "wo_a_fq4", 40);
-    bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 5, "wo_b_fq4", 40);
-    bench_dense(kFitqTypeBase + 12, 8192, 5120, 1, 5, "wo_b_fq5", 40);
-    bench_dense(kFitqTypeBase + 13, 8192, 5120, 1, 5, "wo_b_fq5p5", 40);
-    bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 5, "wo_b_fq6", 40);
-    bench_dense(kFitqTypeBase + 8,  5120, 4608, 1, 5, "gu_fq3", 40);
-    bench_dense(kFitqTypeBase + 6,  5120, 4608, 1, 5, "gu_fq2", 40);
+    bench_dense(kFitqTypeBase + 13, 1280, 32768, 1, 5, "wq_b_fq5p5", 40);
+    bench_dense(kFitqTypeBase + 14, 1280, 32768, 1, 5, "wq_b_fq6", 40);
+    bench_dense(kFitqPlain8,        4096, 1024,  8, 5, "wo_a_plain8", 40);
+    bench_dense(kFitqPlain8,        5120, 1280,  1, 5, "wq_a_plain8", 40);
+    bench_dense(kFitqTypeBase + 10, 4096, 1024,  8, 5, "wo_a_fq4", 40);
+    bench_dense(kFitqTypeBase + 10, 8192, 5120,  1, 5, "wo_b_fq4", 40);
+    bench_dense(kFitqTypeBase + 12, 8192, 5120,  1, 5, "wo_b_fq5", 40);
+    bench_dense(kFitqTypeBase + 13, 8192, 5120,  1, 5, "wo_b_fq5p5", 40);
+    bench_dense(kFitqTypeBase + 14, 8192, 5120,  1, 5, "wo_b_fq6", 40);
+    bench_dense(kFitqTypeBase + 10, 2304, 5120,  1, 5, "sh_down_fq4", 40);
+    bench_dense(kFitqTypeBase + 8,  5120, 4608,  1, 5, "gu_fq3", 40);
+    bench_dense(kFitqTypeBase + 6,  5120, 4608,  1, 5, "gu_fq2", 40);
     bench_dense(kFitqTypeBase + 10, 8192, 5120, 1, 1, "wo_b_fq4", 40);
     bench_dense(kFitqTypeBase + 14, 8192, 5120, 1, 1, "wo_b_fq6", 40);
     bench_experts(kFitqTypeBase + 10, 5120, 2304, 10, 15, "dspark_fq4", 30);
@@ -711,6 +716,14 @@ int main(int argc, char** argv) {
     ok = check_dense(kFitqPlain8, 256, 128, 1, 128, 128, true, 70) && ok;
     ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 5) && ok;
     ok = check_dense(kFitqTypeBase + 10, 256, 128, 8, 128, 1, true, 70) && ok;
+    // WPB decode path (bands >= 512, n_in/128 <= 16)
+    ok = check_dense(kFitqTypeBase + 10, 1280, 8192, 1, 128, 128, true, 5) && ok;
+    ok = check_dense(kFitqTypeBase + 12, 1280, 8192, 1, 128, 128, true, 5) && ok;
+    ok = check_dense(kFitqTypeBase + 13, 1280, 8192, 1, 128, 128, true, 5) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 1280, 8192, 1, 128, 128, true, 5) && ok;
+    // split_k = 2 for bands=320, n_in/128 >= 16
+    ok = check_dense(kFitqTypeBase + 10, 2048, 5120, 1, 128, 128, true, 5) && ok;
+    ok = check_dense(kFitqTypeBase + 14, 2048, 5120, 1, 128, 128, true, 5) && ok;
     ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 1) && ok;
     ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 5) && ok;
     ok = check_pair_swiglu_down(kFitqTypeBase + 10, kFitqTypeBase + 10, 1024, 256, 128, 128, 17) && ok;

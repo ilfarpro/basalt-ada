@@ -356,6 +356,76 @@ struct FitqV4Lane<CodeIdx, true>
         }
     }
 
+    template <int Lo, int Hi>
+    __device__ __forceinline__ static uint32_t shfl3(uint32_t w0, uint32_t w1, uint32_t w2, int idx) {
+        constexpr uint32_t M = 0xFFFFFFFFu;
+        if constexpr (Hi < 32) {
+            return __shfl_sync(M, w0, idx);
+        } else if constexpr (Lo >= 32 && Hi < 64) {
+            return __shfl_sync(M, w1, idx - 32);
+        } else if constexpr (Lo >= 64) {
+            return __shfl_sync(M, w2, idx - 64);
+        } else if constexpr (Hi < 64) {
+            const uint32_t a = __shfl_sync(M, w0, idx & 31);
+            const uint32_t b = __shfl_sync(M, w1, idx & 31);
+            return (idx < 32) ? a : b;
+        } else {
+            const uint32_t a = __shfl_sync(M, w1, idx & 31);
+            const uint32_t b = __shfl_sync(M, w2, idx & 31);
+            return (idx < 64) ? a : b;
+        }
+    }
+
+    template <int Base, int Half>
+    __device__ __forceinline__ uint32_t fine_step_3reg(uint32_t w0, uint32_t w1, uint32_t w2, int lane) const {
+        if constexpr (T::f_bits == 0) {
+            return 0u;
+        } else if constexpr (T::f_bits == 1) {
+            constexpr int Lo = Base + Half * 4;
+            constexpr int Hi = Lo + 3;
+            return (shfl3<Lo, Hi>(w0, w1, w2, Lo + (lane >> 3)) >> (lane & 7)) & 0x01010101u;
+        } else if constexpr (T::f_bits == 2) {
+            constexpr int Lo = Base + Half * 8;
+            constexpr int Hi = Lo + 7;
+            const uint32_t u = shfl3<Lo, Hi>(w0, w1, w2, Lo + (lane >> 2));
+            return __funnelshift_r(u, u, (uint32_t) ((2 * (lane & 3) - 2) & 31)) & 0x0C0C0C0Cu;
+        } else if constexpr (T::f_bits == 4) {
+            constexpr int Lo = Base + Half * 16;
+            constexpr int Hi = Lo + 15;
+            const int idx = Lo + (lane >> 1);
+            return (shfl3<Lo, Hi>(w0, w1, w2, idx) >> (4 * (lane & 1))) & 0x0F0F0F0Fu;
+        } else {
+            constexpr int Lo = Base + Half * 12;
+            constexpr int Hi = Lo + 11;
+            const uint32_t ua = shfl3<Lo, Hi>(w0, w1, w2, Lo + this->fa_src0);
+            const uint32_t ub = shfl3<Lo, Hi>(w0, w1, w2, Lo + this->fb_src0);
+            return ((ua >> this->fa_sh) & this->fa_mask) | ((ub >> this->fb_sh) & this->fb_mask);
+        }
+    }
+
+    template <int TileBase>
+    __device__ __forceinline__ void decode_tile_from_3reg(uint32_t w0, uint32_t w1, uint32_t w2, int lane,
+                                                          uint32_t& out0, uint32_t& out1) const {
+        constexpr int c_hi = TileBase + T::wc - 1;
+        uint32_t st0 = __funnelshift_l(shfl3<TileBase, c_hi>(w0, w1, w2, TileBase + lwi0),
+                                       shfl3<TileBase, c_hi>(w0, w1, w2, TileBase + wi0), off0);
+        uint32_t st1 = __funnelshift_l(shfl3<TileBase, c_hi>(w0, w1, w2, TileBase + this->get_lwi1(lwi0)),
+                                       shfl3<TileBase, c_hi>(w0, w1, w2, TileBase + this->get_wi1(wi0)),
+                                       this->get_off1(off0));
+        if constexpr (T::L == 24) {
+            st0 >>= 8;
+            st1 >>= 8;
+        }
+        out0 = pack_step(st0, fine_step_3reg<TileBase + T::wc, 0>(w0, w1, w2, lane));
+        out1 = pack_step(st1, fine_step_3reg<TileBase + T::wc, 1>(w0, w1, w2, lane));
+    }
+
+    __device__ __forceinline__ void decode_pair_from_3reg(uint32_t w0, uint32_t w1, uint32_t w2, int lane,
+                                                          uint32_t (&a)[4]) const {
+        decode_tile_from_3reg<0>(w0, w1, w2, lane, a[0], a[1]);
+        decode_tile_from_3reg<T::W>(w0, w1, w2, lane, a[2], a[3]);
+    }
+
     __device__ __forceinline__ void decode_pair(const uint32_t* w_kt0, int lane, uint32_t (&a)[4]) const {
         using T = FitqTraits<CodeIdx>;
         if constexpr (T::W <= 16) {
