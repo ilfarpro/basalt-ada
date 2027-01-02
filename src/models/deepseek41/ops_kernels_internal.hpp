@@ -32,9 +32,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
@@ -72,13 +76,188 @@ struct CpuJoin {
 // The word a layer's weighted sum waits for is core::JoinWord: the host raises it once the CPU's and the second
 // card's rows landed, or on any way out, so the stream never waits for good.
 
-// Raises an armed second-card share on every way out before its plan, so the card never waits for good (the share
+// Raises armed second-card shares on every way out before their plan, so the cards never wait for good (each share
 // then has nothing to do).
 struct PeerArm {
-    core::PeerExperts* peer = nullptr;
+    static constexpr int kMax = 16;
+    core::PeerExperts* peers[kMax] = {};
+    int n = 0;
+    void add(core::PeerExperts* p) {
+        if (p && n < kMax) peers[n++] = p;
+    }
     ~PeerArm() {
         std::string e;
-        if (peer) peer->raise(0, nullptr, nullptr, e);
+        for (int i = 0; i < n; ++i)
+            if (peers[i]) peers[i]->raise(0, nullptr, nullptr, e);
+    }
+};
+
+// Persistent per-peer worker threads so multi-peer decode launches (raise + run_fetched) and finishes concurrently
+// across cards while GPU 0 and the CPU pool start immediately on the main thread.
+struct PeerLauncher {
+    struct alignas(64) Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<uint64_t> req_seq{0};
+        std::atomic<uint64_t> launch_seq{0};
+        std::atomic<uint64_t> done_seq{0};
+        std::atomic<bool> sleeping{false};
+        std::atomic<bool> stop{false};
+        int bound_dev = -1;
+        core::PeerExperts* peer = nullptr;
+        int tl = 0;
+        int count = 0;
+        bool has_work = false;
+        bool do_finish = true;
+        uint32_t signal_val = 0;
+        int32_t ids[kLookupK] = {};
+        int32_t kind[kLookupK] = {};
+        bool ok = true;
+        std::string err;
+    };
+    std::vector<std::unique_ptr<Worker>> workers;
+
+    ~PeerLauncher() { close(); }
+
+    void close() {
+        for (auto& wp : workers) {
+            if (!wp) continue;
+            wp->stop.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(wp->mu);
+                wp->cv.notify_one();
+            }
+        }
+        for (auto& wp : workers) {
+            if (wp && wp->th.joinable()) wp->th.join();
+        }
+        workers.clear();
+    }
+
+    void ensure(int n) {
+        if ((int) workers.size() >= n) return;
+        const size_t old_n = workers.size();
+        workers.resize((size_t) n);
+        for (size_t i = old_n; i < (size_t) n; ++i) {
+            auto w = std::make_unique<Worker>();
+            Worker* raw = w.get();
+            w->th = std::thread([raw] {
+                uint64_t seen = 0;
+                while (true) {
+                    uint64_t cur = raw->req_seq.load(std::memory_order_acquire);
+                    if (cur == seen) {
+                        constexpr int kSpinIters = 4000;
+                        for (int s = 0; s < kSpinIters; ++s) {
+                            platform::cpu_relax();
+                            cur = raw->req_seq.load(std::memory_order_acquire);
+                            if (cur != seen || raw->stop.load(std::memory_order_relaxed)) break;
+                        }
+                    }
+                    if (cur == seen) {
+                        if (raw->stop.load(std::memory_order_acquire)) break;
+                        std::unique_lock<std::mutex> lk(raw->mu);
+                        raw->sleeping.store(true, std::memory_order_release);
+                        raw->cv.wait(lk, [&] {
+                            return raw->req_seq.load(std::memory_order_acquire) != seen ||
+                                   raw->stop.load(std::memory_order_acquire);
+                        });
+                        raw->sleeping.store(false, std::memory_order_relaxed);
+                        cur = raw->req_seq.load(std::memory_order_acquire);
+                        if (cur == seen && raw->stop.load(std::memory_order_acquire)) break;
+                    }
+                    seen = cur;
+                    raw->ok = true;
+                    raw->err.clear();
+                    if (raw->peer) {
+                        if (raw->bound_dev != raw->peer->device()) {
+                            cudaSetDevice(raw->peer->device());
+                            raw->bound_dev = raw->peer->device();
+                        }
+                        if (raw->has_work) {
+                            raw->ok = raw->peer->raise(raw->tl, raw->ids, raw->kind, raw->err, raw->signal_val);
+                            if (raw->ok) raw->ok = raw->peer->run_fetched(raw->err);
+                        } else {
+                            raw->ok = raw->peer->raise(raw->tl, nullptr, nullptr, raw->err, 0u);
+                        }
+                    }
+                    raw->launch_seq.store(seen, std::memory_order_release);
+                    if (raw->ok && raw->peer && raw->do_finish && raw->has_work) {
+                        raw->ok = raw->peer->finish(nullptr, raw->err);
+                    }
+                    raw->done_seq.store(seen, std::memory_order_release);
+                }
+            });
+            workers[i] = std::move(w);
+        }
+    }
+
+    uint64_t start(int p, core::PeerExperts* peer, int tl, const int32_t* ids, const int32_t* kind, int count,
+                   bool has_work, uint32_t signal_val, bool do_finish) {
+        Worker* w = workers[(size_t) p].get();
+        w->peer = peer;
+        w->tl = tl;
+        w->count = count;
+        w->has_work = has_work;
+        w->do_finish = do_finish;
+        w->signal_val = signal_val;
+        if (has_work && count > 0) {
+            std::memcpy(w->ids, ids, (size_t) count * sizeof(int32_t));
+            std::memcpy(w->kind, kind, (size_t) count * sizeof(int32_t));
+        }
+        const uint64_t next = w->req_seq.load(std::memory_order_relaxed) + 1;
+        w->req_seq.store(next, std::memory_order_release);
+        if (w->sleeping.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(w->mu);
+            w->cv.notify_one();
+        }
+        return next;
+    }
+
+    bool wait_launched(int p, uint64_t seq, std::string& err) {
+        Worker* w = workers[(size_t) p].get();
+        while (w->launch_seq.load(std::memory_order_acquire) < seq) platform::cpu_relax();
+        if (!w->ok) {
+            err = w->err;
+            return false;
+        }
+        return true;
+    }
+
+    bool wait_done(int p, uint64_t seq, std::string& err) {
+        Worker* w = workers[(size_t) p].get();
+        while (w->done_seq.load(std::memory_order_acquire) < seq) platform::cpu_relax();
+        if (!w->ok) {
+            err = w->err;
+            return false;
+        }
+        return true;
+    }
+};
+
+struct PeerLaunchGuard {
+    PeerLauncher* launcher = nullptr;
+    int n = 0;
+    uint64_t seqs[PeerArm::kMax] = {};
+    bool joined = false;
+
+    bool join_all(std::string& err) {
+        if (joined || !launcher) return true;
+        joined = true;
+        bool ok = true;
+        for (int p = 0; p < n; ++p) {
+            std::string e;
+            if (!launcher->wait_done(p, seqs[p], e) && ok) {
+                err = e;
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    ~PeerLaunchGuard() {
+        std::string ignored;
+        (void) join_all(ignored);
     }
 };
 
@@ -132,7 +311,9 @@ struct CardScratch {
     uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
+    PeerLauncher peer_launcher;
     ~CardScratch() {
+        peer_launcher.close();
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)
             if (e) cudaGraphExecDestroy(e);

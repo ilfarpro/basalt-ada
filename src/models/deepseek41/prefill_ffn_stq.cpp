@@ -128,8 +128,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     // Gather all open peer GPUs for chunks >= 64 tokens (below that, x-copy and return latency outweigh parallelism).
     std::vector<size_t> active_cards;
     int owner_idx = -1;
+    const bool split_peers = tier_ && tier_->peer_split().on();
     if (!split_mode && T >= 64 && tier_ && !stq_peers_.empty()) {
-        const int tier_owner = tier_->peer_card_index(tl);
+        const int tier_owner = split_peers ? -1 : tier_->peer_card_index(tl);
         for (size_t c = 0; c < stq_peers_.size(); ++c) {
             StqPeerPrefill* p = stq_peers_[c].get();
             if (!p || !p->is_open()) continue;
@@ -243,6 +244,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     ae.peer_on_main = (pb == nullptr);
                     ae.from_ram = false;
                     ram_list.push_back(ae);
+                    continue;
+                }
+            } else if (split_peers && ae.src.peer && ae.src.peer_card >= 0) {
+                int p_match = -1;
+                for (size_t p = 0; p < np; ++p)
+                    if (active_cards[p] == (size_t) ae.src.peer_card) { p_match = (int) p; break; }
+                if (p_match >= 0) {
+                    peer_pre_homes[(size_t) p_match].push_back(ae);
                     continue;
                 }
             } else {
@@ -910,14 +919,20 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {
                 cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-            } else if (src.peer && tier_ && tier_->peer_for(tl)) {
-                int main_dev = 0;
-                cudaGetDevice(&main_dev);
-                const cudaError_t pe =
-                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
-                if (pe != cudaSuccess) {
-                    err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
-                    return false;
+            } else if (src.peer && tier_) {
+                core::PeerExperts* owner_p =
+                    (src.peer_card >= 0 && (size_t) src.peer_card < tier_->peers().size())
+                        ? tier_->peers()[(size_t) src.peer_card].get()
+                        : tier_->peer_for(tl);
+                if (owner_p) {
+                    int main_dev = 0;
+                    cudaGetDevice(&main_dev);
+                    const cudaError_t pe =
+                        cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, owner_p->device(), (size_t) ebytes, copy_);
+                    if (pe != cudaSuccess) {
+                        err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
+                        return false;
+                    }
                 }
             } else if (ae.file_blob) {
                 if (!ae.early && consumed == ready) {

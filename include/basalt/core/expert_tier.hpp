@@ -70,6 +70,7 @@ public:
         const uint8_t* peer[kMaxK] = {};   ///< device blob of an expert the second card holds or fetched, else null
         const uint8_t* host[kMaxK] = {};   ///< host blob of the others (and of those the second card fetched)
         int experts[kMaxK] = {};
+        int8_t peer_card[kMaxK] = {};      ///< index into peers() holding/fetching peer[i], or -1
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool admitted[kMaxK] = {};         ///< `fetch` claimed a permanent main-card slot for this entry
@@ -256,6 +257,7 @@ public:
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
         const uint8_t* pinned = nullptr;
+        int peer_card = -1;
     };
     Source locate(int layer, int e) const;
     /// After settle(), keep a staged RAM expert in a copy slot unused by this prompt chunk, if one fits.
@@ -413,6 +415,8 @@ private:
     uint64_t cold_ram_bytes(int homed) const;
     void plan_compact_peers(OpenProbe& p, const std::vector<int>& rank_offset, core::policy::PeerBlocks& out_blocks,
                             std::vector<int>& out_counts) const;
+    void plan_compact_split_peers(OpenProbe& p, const std::vector<int>& rank_offset,
+                                  core::policy::PeerSplit& out_split) const;
     bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
     bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
                      uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
@@ -704,7 +708,7 @@ private:
     std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
-    core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
+    uint32_t fetch_peer_mask_ = 0;          ///< bitmask of peers() whose fetch stream received copies in the last active fetch
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)

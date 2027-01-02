@@ -651,6 +651,94 @@ inline std::vector<int> compact_peer_layer_slots(const PeerBlocks& blocks,
     return out;
 }
 
+/// Exact uniform-per-layer PeerSplit across multiple peer cards using 256B-aligned per-expert sizes
+/// (`ranked_bytes[layer][rank_offset[layer] + r]`). Each card c gets `per[c]` slots in every layer,
+/// assigned to peer ranks via `split_homes(per, weight)`. Tries `fetch_reserve` first; if any card gets 0
+/// slots, retries with `base_reserve`. Returns empty PeerSplit if any card still cannot hold at least 1 slot/layer.
+inline PeerSplit compact_split_peer_homes(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                          const std::vector<int>& rank_offset,
+                                          const std::vector<uint64_t>& room,
+                                          const std::vector<uint64_t>& fetch_reserve,
+                                          const std::vector<uint64_t>& base_reserve,
+                                          int n_expert,
+                                          const std::vector<double>& weight = {},
+                                          uint64_t read_past = 64) {
+    const size_t L = ranked_bytes.size(), C = room.size();
+    if (L == 0 || C <= 1 || fetch_reserve.size() != C || base_reserve.size() != C || n_expert <= 0) return {};
+    auto align256 = [](uint64_t b) { return (b + 255) / 256 * 256; };
+    int max_avail = n_expert;
+    std::vector<int> off(L, 0);
+    for (size_t l = 0; l < L; ++l) {
+        off[l] = l < rank_offset.size() ? std::max(0, rank_offset[l]) : 0;
+        const int avail = std::max(0, std::min(n_expert, (int) ranked_bytes[l].size()) - off[l]);
+        max_avail = std::min(max_avail, avail);
+    }
+    if (max_avail <= 0) return {};
+    std::vector<uint64_t> rank_sum((size_t) max_avail, 0);
+    for (int r = 0; r < max_avail; ++r) {
+        uint64_t sum = 0;
+        for (size_t l = 0; l < L; ++l) {
+            const uint64_t b = align256(ranked_bytes[l][(size_t) (off[l] + r)]);
+            sum = b > UINT64_MAX - sum ? UINT64_MAX : sum + b;
+        }
+        rank_sum[(size_t) r] = sum;
+    }
+    auto solve = [&](const std::vector<uint64_t>& reserve) -> PeerSplit {
+        std::vector<uint64_t> cap(C, 0);
+        for (size_t c = 0; c < C; ++c) cap[c] = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+        auto eval = [&](const std::vector<int>& per, std::vector<uint64_t>& used) -> bool {
+            int tot = 0;
+            for (int p : per) tot += p;
+            if (tot > max_avail) return false;
+            const PeerSplit s = split_homes(per, weight);
+            used.assign(C, 0);
+            for (int r = 0; r < tot; ++r) {
+                const uint8_t card = s.card[(size_t) r];
+                const uint64_t b = rank_sum[(size_t) r];
+                if (b > cap[card] || used[card] > cap[card] - b) return false;
+                used[card] += b;
+            }
+            return true;
+        };
+        std::vector<int> per(C, 0);
+        std::vector<uint64_t> used(C, 0), cand_used(C, 0);
+        std::vector<size_t> ord(C);
+        for (size_t c = 0; c < C; ++c) ord[c] = c;
+        int tot = 0;
+        while (tot < max_avail) {
+            if (!eval(per, used)) break;
+            std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                const uint64_t ra = cap[a] > used[a] ? cap[a] - used[a] : 0;
+                const uint64_t rb = cap[b] > used[b] ? cap[b] - used[b] : 0;
+                const double fa = (double) ra / std::max<double>((double) cap[a], 1.0);
+                const double fb = (double) rb / std::max<double>((double) cap[b], 1.0);
+                if (std::abs(fa - fb) > 1e-12) return fa > fb;
+                if (ra != rb) return ra > rb;
+                return a < b;
+            });
+            bool added = false;
+            for (size_t c : ord) {
+                if (cap[c] <= used[c]) continue;
+                std::vector<int> cand = per;
+                ++cand[c];
+                if (eval(cand, cand_used)) {
+                    per = std::move(cand);
+                    ++tot;
+                    added = true;
+                    break;
+                }
+            }
+            if (!added) break;
+        }
+        for (size_t c = 0; c < C; ++c)
+            if (per[c] <= 0) return {};
+        return split_homes(per, weight);
+    };
+    PeerSplit s = solve(fetch_reserve);
+    if (!s.on()) s = solve(base_reserve);
+    return s;
+}
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same

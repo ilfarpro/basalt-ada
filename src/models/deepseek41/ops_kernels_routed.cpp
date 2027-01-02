@@ -30,19 +30,44 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     cudaStream_t st = (cudaStream_t) stream;
     // Submit pending copies before arming the next share. Flush the primary stream first so a deferred peer wait
     // overlaps the already-queued head graph of this layer.
-    core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+    core::PeerExperts* active_peers[PeerArm::kMax] = {};
+    int active_peer_cards[PeerArm::kMax] = {};
+    int card_to_slot[PeerArm::kMax];
+    std::fill_n(card_to_slot, PeerArm::kMax, -1);
+    int n_peers = 0;
+    if (tier_->peer_split().on()) {
+        const auto& all_p = tier_->peers();
+        for (size_t c = 0; c < all_p.size() && n_peers < PeerArm::kMax; ++c) {
+            if (!all_p[c]) continue;
+            active_peers[n_peers] = all_p[c].get();
+            active_peer_cards[n_peers] = (int) c;
+            if (c < PeerArm::kMax) card_to_slot[c] = n_peers;
+            ++n_peers;
+        }
+    } else if (core::PeerExperts* single = tier_->peer_for(tl)) {
+        const int c = tier_->peer_card_index(tl);
+        active_peers[0] = single;
+        active_peer_cards[0] = c;
+        if (c >= 0 && c < PeerArm::kMax) card_to_slot[c] = 0;
+        n_peers = 1;
+    }
     PeerArm armed;
-    if (peer) {
+    if (n_peers > 0) {
         (void) cudaStreamQuery(st);
-        if (!peer->prepare_for_copy_pump(err)) return false;
+        for (int p = 0; p < n_peers; ++p)
+            if (!active_peers[p]->prepare_for_copy_pump(err)) return false;
     }
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
-    if (peer) {
-        if (layer_is_trellis(el) && !peer->p2p_output()) (void) peer_d_out(peer);
+    if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
-        armed.peer = peer;
+        const int64_t g_groups = core::policy::peer_groups(T);
+        for (int p = 0; p < n_peers; ++p) {
+            core::PeerExperts* peer = active_peers[p];
+            if (layer_is_trellis(el) && !peer->p2p_output()) (void) peer_d_out(peer);
+            if (!peer->arm(limited, h_x_, T, K, g_groups, err)) return false;
+            armed.add(peer);
+        }
     }
     await_ids(st, T * K);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
@@ -75,33 +100,73 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
-    bool cpu = false, reading = false, on_peer = false;
+    bool cpu = false, reading = false;
+    bool peer_has_work[PeerArm::kMax] = {};
     for (int i = 0; i < nu; ++i) {
         cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
         reading = reading || lk.reading[i];
-        on_peer = on_peer || lk.peer[i];
+        if (lk.peer[i]) {
+            const int pc = lk.peer_card[i];
+            if (pc >= 0 && pc < PeerArm::kMax && card_to_slot[pc] >= 0) peer_has_work[card_to_slot[pc]] = true;
+        }
     }
-    const bool p2p_direct = peer != nullptr && peer->p2p_output();
-    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading;
+    int active_peer_count = 0, single_active_slot = -1;
+    for (int p = 0; p < n_peers; ++p) {
+        if (peer_has_work[p]) {
+            ++active_peer_count;
+            single_active_slot = p;
+        }
+    }
+    const bool on_peer = active_peer_count > 0;
+    const bool p2p_join = active_peer_count == 1 && !cpu && !reading &&
+                          active_peers[single_active_slot]->p2p_output() &&
+                          active_peers[single_active_slot]->p2p_signal();
     uint32_t peer_seq = 0;
     if (p2p_join) {
         peer_seq = ++sc_->peer_join_seq;
         if (peer_seq == 0) peer_seq = ++sc_->peer_join_seq;
     }
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-    // experts it fetched over its own link are planned beside the ones it holds
-    if (peer) {
-        int32_t kind[kLookupK] = {};
-        for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-        if (!peer->raise(tl, h_ids_, kind, err, peer_seq)) return false;
-    }
-    // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
-    // the experts still being read from the file follow it
+    // Start the CPU pool immediately after fetch_rows so GPU 0's fetch_stream never gets a fake head start over the CPU.
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
         join.tier = tier_.get();
+    }
+    // Dispatch peers in parallel on persistent worker threads when n_peers > 1; single peer stays inline.
+    PeerLaunchGuard peer_guard;
+    const bool multi_peer_async = n_peers > 1;
+    if (multi_peer_async) {
+        sc_->peer_launcher.ensure(n_peers);
+        peer_guard.launcher = &sc_->peer_launcher;
+        peer_guard.n = n_peers;
+        for (int p = 0; p < n_peers; ++p) {
+            if (peer_has_work[p]) {
+                int32_t kind[kLookupK] = {};
+                const int pc = active_peer_cards[p];
+                for (int r = 0; r < T * K; ++r) {
+                    const int u = uidx[r];
+                    kind[r] = (!lk.peer[u] || lk.peer_card[u] != pc) ? 0 : lk.fetched[u] ? 3 : 2;
+                }
+                peer_guard.seqs[p] = sc_->peer_launcher.start(p, active_peers[p], tl, h_ids_, kind, T * K, true,
+                                                              p2p_join ? peer_seq : 0u, /*do_finish=*/true);
+            } else {
+                peer_guard.seqs[p] =
+                    sc_->peer_launcher.start(p, active_peers[p], tl, nullptr, nullptr, 0, false, 0u, /*do_finish=*/false);
+            }
+        }
+    } else if (n_peers == 1) {
+        if (peer_has_work[0]) {
+            int32_t kind[kLookupK] = {};
+            const int pc = active_peer_cards[0];
+            for (int r = 0; r < T * K; ++r) {
+                const int u = uidx[r];
+                kind[r] = (!lk.peer[u] || lk.peer_card[u] != pc) ? 0 : lk.fetched[u] ? 3 : 2;
+            }
+            if (!active_peers[0]->raise(tl, h_ids_, kind, err, p2p_join ? peer_seq : 0u)) return false;
+        } else {
+            if (!active_peers[0]->raise(tl, nullptr, nullptr, err, 0u)) return false;
+        }
     }
 
     // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed.
@@ -368,11 +433,21 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             tier_->release_fetch(st);
         }
     }
-    // the second card's fetched experts run once their copies land, long after these launches
-    if (peer && !peer->run_fetched(err)) return false;
-    // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
+    // Ensure all peer shares have finished raising (so dma_row_of is populated) and fetched experts are queued.
+    if (multi_peer_async) {
+        for (int p = 0; p < n_peers; ++p)
+            if (!sc_->peer_launcher.wait_launched(p, peer_guard.seqs[p], err)) return false;
+    } else if (n_peers == 1) {
+        if (!active_peers[0]->run_fetched(err)) return false;
+    }
+    // the sum goes out now, behind the word the host writes once the CPU's and the second cards' rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
-    float* peer_out = (!p2p_direct && peer && peer->dma_out()) ? peer_d_out(peer) : nullptr;
+    bool peer_p2p[PeerArm::kMax] = {};
+    float* peer_out[PeerArm::kMax] = {};
+    for (int p = 0; p < n_peers; ++p) {
+        peer_p2p[p] = active_peers[p]->p2p_output();
+        peer_out[p] = (!peer_p2p[p] && active_peers[p]->dma_out()) ? peer_d_out(active_peers[p]) : nullptr;
+    }
     static_assert(kMaxRows <= 64, "host_mask bitset covers every window row");
     WindowRowPtrs rp{};
     int host_idx[kMaxRows][kMaxK] = {};
@@ -386,14 +461,23 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         for (int k = 0; k < K; ++k) {
             const int r = t * K + k;
             const int u = uidx[r];
-            if (lk.dev[u] || (p2p_direct && lk.peer[u])) {
+            if (lk.dev[u]) {
                 rp.p[r] = ex_rows_ + (size_t) r * n;
             } else if (lk.dropped[u]) {
                 rp.p[r] = tier_->zero_row();
-            } else if (lk.peer[u] && peer_out) {
-                const int dr = peer->dma_row_of(r);
-                if (dr >= 0) {
-                    rp.p[r] = peer_out + (size_t) dr * n;
+            } else if (lk.peer[u]) {
+                const int pc = lk.peer_card[u];
+                const int pslot = (pc >= 0 && pc < PeerArm::kMax) ? card_to_slot[pc] : -1;
+                if (pslot >= 0 && peer_p2p[pslot]) {
+                    rp.p[r] = ex_rows_ + (size_t) r * n;
+                } else if (pslot >= 0 && peer_out[pslot]) {
+                    const int dr = active_peers[pslot]->dma_row_of(r);
+                    if (dr >= 0) {
+                        rp.p[r] = peer_out[pslot] + (size_t) dr * n;
+                    } else {
+                        host_idx[t][hc++] = r;
+                        rp.p[r] = d_rows_ + (size_t) r * n;
+                    }
                 } else {
                     host_idx[t][hc++] = r;
                     rp.p[r] = d_rows_ + (size_t) r * n;
@@ -439,9 +523,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    const bool defer_peer_finish =
-        p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
-    if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+    const bool defer_peer_finish = p2p_join && n_peers == 1 && shared_out != nullptr && il + 1 < g_.n_layers &&
+                                     tier_->peer_for(tl + 1) == active_peers[0];
+    if (multi_peer_async) {
+        if (!peer_guard.join_all(err)) return false;
+    } else if (!defer_peer_finish && n_peers == 1) {
+        if (!active_peers[0]->finish(nullptr, err)) return false;
+    }
     if (n_reduce > 0) {
         struct HostReduceCtx {
             const float* h_rows;
@@ -527,19 +615,44 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     cudaStream_t st = (cudaStream_t) stream;
     // Submit pending copies before arming the next share. Flush the primary stream first so a deferred peer wait
     // overlaps the already-queued head graph of this layer.
-    core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+    core::PeerExperts* active_peers[PeerArm::kMax] = {};
+    int active_peer_cards[PeerArm::kMax] = {};
+    int card_to_slot[PeerArm::kMax];
+    std::fill_n(card_to_slot, PeerArm::kMax, -1);
+    int n_peers = 0;
+    if (tier_->peer_split().on()) {
+        const auto& all_p = tier_->peers();
+        for (size_t c = 0; c < all_p.size() && n_peers < PeerArm::kMax; ++c) {
+            if (!all_p[c]) continue;
+            active_peers[n_peers] = all_p[c].get();
+            active_peer_cards[n_peers] = (int) c;
+            if (c < PeerArm::kMax) card_to_slot[c] = n_peers;
+            ++n_peers;
+        }
+    } else if (core::PeerExperts* single = tier_->peer_for(tl)) {
+        const int c = tier_->peer_card_index(tl);
+        active_peers[0] = single;
+        active_peer_cards[0] = c;
+        if (c >= 0 && c < PeerArm::kMax) card_to_slot[c] = 0;
+        n_peers = 1;
+    }
     PeerArm armed;
-    if (peer) {
+    if (n_peers > 0) {
         (void) cudaStreamQuery(st);
-        if (!peer->prepare_for_copy_pump(err)) return false;
+        for (int p = 0; p < n_peers; ++p)
+            if (!active_peers[p]->prepare_for_copy_pump(err)) return false;
     }
     tier_->pump(tl, 0);
-    if (peer) {
-        if (layer_is_trellis(el) && !peer->p2p_output()) (void) peer_d_out(peer);
+    if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
-        armed.peer = peer;
+        const int64_t g_groups = core::policy::peer_groups(1);
+        for (int p = 0; p < n_peers; ++p) {
+            core::PeerExperts* peer = active_peers[p];
+            if (layer_is_trellis(el) && !peer->p2p_output()) (void) peer_d_out(peer);
+            if (!peer->arm(limited, h_x_, 1, K, g_groups, err)) return false;
+            armed.add(peer);
+        }
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
@@ -548,33 +661,69 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     const int n_fetched = tier_->fetch(tl, lk);
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
-    bool cpu = false, reading = false, on_peer = false;
+    bool cpu = false, reading = false;
+    bool peer_has_work[PeerArm::kMax] = {};
     for (int k = 0; k < K; ++k) {
         cpu = cpu || (!lk.dev[k] && !lk.peer[k] && !lk.reading[k] && !lk.dropped[k]);
         reading = reading || lk.reading[k];
-        on_peer = on_peer || lk.peer[k];
+        if (lk.peer[k]) {
+            const int pc = lk.peer_card[k];
+            if (pc >= 0 && pc < PeerArm::kMax && card_to_slot[pc] >= 0) peer_has_work[card_to_slot[pc]] = true;
+        }
     }
-    const bool p2p_direct = peer != nullptr && peer->p2p_output();
-    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading;
+    int active_peer_count = 0, single_active_slot = -1;
+    for (int p = 0; p < n_peers; ++p) {
+        if (peer_has_work[p]) {
+            ++active_peer_count;
+            single_active_slot = p;
+        }
+    }
+    const bool on_peer = active_peer_count > 0;
+    const bool p2p_join = active_peer_count == 1 && !cpu && !reading &&
+                          active_peers[single_active_slot]->p2p_output() &&
+                          active_peers[single_active_slot]->p2p_signal();
     uint32_t peer_seq = 0;
     if (p2p_join) {
         peer_seq = ++sc_->peer_join_seq;
         if (peer_seq == 0) peer_seq = ++sc_->peer_join_seq;
     }
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-    // experts it fetched over its own link are planned beside the ones it holds
-    if (peer) {
-        int32_t kind[kLookupK] = {};
-        for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
-        if (!peer->raise(tl, lk.experts, kind, err, peer_seq)) return false;
-    }
-    // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
-    // the experts still being read from the file follow it
+    // Start the CPU pool immediately after fetch so GPU 0's fetch_stream never gets a fake head start over the CPU.
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
         tier_->start_cpu(tl, h_x_, lk, h_rows_);
         join.tier = tier_.get();
+    }
+    // Dispatch peers in parallel on persistent worker threads when n_peers > 1; single peer stays inline.
+    PeerLaunchGuard peer_guard;
+    const bool multi_peer_async = n_peers > 1;
+    if (multi_peer_async) {
+        sc_->peer_launcher.ensure(n_peers);
+        peer_guard.launcher = &sc_->peer_launcher;
+        peer_guard.n = n_peers;
+        for (int p = 0; p < n_peers; ++p) {
+            if (peer_has_work[p]) {
+                int32_t kind[kLookupK] = {};
+                const int pc = active_peer_cards[p];
+                for (int k = 0; k < K; ++k)
+                    kind[k] = (!lk.peer[k] || lk.peer_card[k] != pc) ? 0 : lk.fetched[k] ? 3 : 2;
+                peer_guard.seqs[p] = sc_->peer_launcher.start(p, active_peers[p], tl, lk.experts, kind, K, true,
+                                                              p2p_join ? peer_seq : 0u, /*do_finish=*/true);
+            } else {
+                peer_guard.seqs[p] =
+                    sc_->peer_launcher.start(p, active_peers[p], tl, nullptr, nullptr, 0, false, 0u, /*do_finish=*/false);
+            }
+        }
+    } else if (n_peers == 1) {
+        if (peer_has_work[0]) {
+            int32_t kind[kLookupK] = {};
+            const int pc = active_peer_cards[0];
+            for (int k = 0; k < K; ++k)
+                kind[k] = (!lk.peer[k] || lk.peer_card[k] != pc) ? 0 : lk.fetched[k] ? 3 : 2;
+            if (!active_peers[0]->raise(tl, lk.experts, kind, err, p2p_join ? peer_seq : 0u)) return false;
+        } else {
+            if (!active_peers[0]->raise(tl, nullptr, nullptr, err, 0u)) return false;
+        }
     }
 
     // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
@@ -813,23 +962,42 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
             tier_->release_fetch(st);
         }
     }
-    // the second card's fetched experts run once their copies land, long after these launches
-    if (peer && !peer->run_fetched(err)) return false;
-    // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
+    // Ensure all peer shares have finished raising (so dma_row_of is populated) and fetched experts are queued.
+    if (multi_peer_async) {
+        for (int p = 0; p < n_peers; ++p)
+            if (!sc_->peer_launcher.wait_launched(p, peer_guard.seqs[p], err)) return false;
+    } else if (n_peers == 1) {
+        if (!active_peers[0]->run_fetched(err)) return false;
+    }
+    // the sum goes out now, behind the word the host writes once the CPU's and the second cards' rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
-    float* peer_out = (!p2p_direct && peer && peer->dma_out()) ? peer_d_out(peer) : nullptr;
+    bool peer_p2p[PeerArm::kMax] = {};
+    float* peer_out[PeerArm::kMax] = {};
+    for (int p = 0; p < n_peers; ++p) {
+        peer_p2p[p] = active_peers[p]->p2p_output();
+        peer_out[p] = (!peer_p2p[p] && active_peers[p]->dma_out()) ? peer_d_out(active_peers[p]) : nullptr;
+    }
     RowPtrs rp{};
     int host_idx[kMaxK] = {};
     int host_cnt = 0;
     for (int k = 0; k < K; ++k) {
-        if (lk.dev[k] || (p2p_direct && lk.peer[k])) {
+        if (lk.dev[k]) {
             rp.p[k] = ex_rows_ + (size_t) k * g_.n_embd;
         } else if (lk.dropped[k]) {
             rp.p[k] = tier_->zero_row();
-        } else if (lk.peer[k] && peer_out) {
-            const int dr = peer->dma_row_of(k);
-            if (dr >= 0) {
-                rp.p[k] = peer_out + (size_t) dr * g_.n_embd;
+        } else if (lk.peer[k]) {
+            const int pc = lk.peer_card[k];
+            const int pslot = (pc >= 0 && pc < PeerArm::kMax) ? card_to_slot[pc] : -1;
+            if (pslot >= 0 && peer_p2p[pslot]) {
+                rp.p[k] = ex_rows_ + (size_t) k * g_.n_embd;
+            } else if (pslot >= 0 && peer_out[pslot]) {
+                const int dr = active_peers[pslot]->dma_row_of(k);
+                if (dr >= 0) {
+                    rp.p[k] = peer_out[pslot] + (size_t) dr * g_.n_embd;
+                } else {
+                    host_idx[host_cnt++] = k;
+                    rp.p[k] = d_rows_ + (size_t) k * g_.n_embd;
+                }
             } else {
                 host_idx[host_cnt++] = k;
                 rp.p[k] = d_rows_ + (size_t) k * g_.n_embd;
@@ -870,9 +1038,13 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    const bool defer_peer_finish =
-        p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
-    if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+    const bool defer_peer_finish = p2p_join && n_peers == 1 && shared_out != nullptr && il + 1 < g_.n_layers &&
+                                     tier_->peer_for(tl + 1) == active_peers[0];
+    if (multi_peer_async) {
+        if (!peer_guard.join_all(err)) return false;
+    } else if (!defer_peer_finish && n_peers == 1) {
+        if (!active_peers[0]->finish(nullptr, err)) return false;
+    }
     if (use_host_sum) {
         const float* srcs[kMaxK];
         float ws[kMaxK];
