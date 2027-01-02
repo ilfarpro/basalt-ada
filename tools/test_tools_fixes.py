@@ -528,6 +528,22 @@ class TestPplGate(unittest.TestCase):
             self.assertLess(elapsed, 5.0)
             (out_dir / "engine.log").unlink()  # fails on Windows if log handle leaked
 
+    def test_base_stats_reports_log_p_top1_range(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "base.kld"
+            # n_ctx=6 -> first=3, 2 scored rows (positions 3, 4 predicting tokens 4, 5).
+            n_ctx, n_vocab, n_chunk = 6, 4, 1
+            header = b"_logits_" + struct.pack("<Iii6i", n_ctx, n_vocab, n_chunk, 0, 1, 2, 3, 0, 1)
+            scale = 1.0 / 4096.0
+            span = 65535.0 * scale
+            row0 = struct.pack("<ff4H", scale, -span, 65535, 0, 0, 0)
+            row1 = struct.pack("<ff4H", scale, -3.0 - span, 0, 65535, 0, 0)
+            base.write_bytes(header + row0 + row1)
+            out = ppl.base_stats(str(base))
+            self.assertIn("row max log-prob: -3.0000 .. 0.0000", out)
+            self.assertIn("log p_top1 <= 0", out)
+            self.assertNotIn("should sit at 0", out)
+
 
 class TestPdlRoots(unittest.TestCase):
     def test_wide_multiply_only_pairs_the_addend(self):
