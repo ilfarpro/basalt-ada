@@ -549,7 +549,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         bool any_fused = false;
         for (const ActiveExp& ae : peer_lists[p])
             if (ae.ne <= kStqFusedRows) any_fused = true;
-        const bool use_f16 = (x_f16_ != nullptr && !any_fused);
+        const bool use_f16 = (x_f16_ != nullptr && (sp->fp16_x_only() || !any_fused));
         peer_f16_ok[p] = use_f16 ? 1 : 0;
         if (!sp->can_p2p()) {
             if (sp->fp16_x_only()) any_non_p2p_f16_only_active = true;
