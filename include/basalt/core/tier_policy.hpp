@@ -668,9 +668,18 @@ constexpr int kPeerFetchSlots = 8;
 inline int adaptive_peer_bus_count(int bus, double link0 = 1.0, double link1 = 1.0) {
     if (bus < 2) return 0;
     if (link0 <= 0.0 || link1 <= 0.0) return bus / 2;
-    const double share = link1 / (link0 + link1);
-    const int n = (int) std::floor((double) bus * share + 1e-9);
-    return std::clamp(n, 0, bus - 1);
+    int best_p = 0;
+    double best_t = (double) bus / link0;
+    for (int p = 1; p < bus; ++p) {
+        const double t0 = (double) (bus - p) / link0;
+        const double t1 = (double) p / link1;
+        const double t = t0 > t1 ? t0 : t1;
+        if (t < best_t - 1e-12) {
+            best_t = t;
+            best_p = p;
+        }
+    }
+    return best_p;
 }
 
 /// Of the bus's misses (bus_count), how many a second card fetches over its own link and computes, the main card's link
@@ -682,7 +691,7 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
-constexpr float kBusShareMin = 0.15f;
+constexpr float kBusShareMin = 0.05f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
@@ -705,7 +714,6 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
     // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
     int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
-    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;

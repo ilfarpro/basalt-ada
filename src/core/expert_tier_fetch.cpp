@@ -363,8 +363,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         observe = split.observe;
     } else {
         left = core::policy::adaptive_bus_count(np, nf, share);
-        // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
+        // An all-bus or all-CPU layer gives finish_cpu no paired observation. Occasionally probe by 1 miss.
         if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+        else if (left == 0 && np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = 1;
     }
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots

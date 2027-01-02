@@ -185,6 +185,7 @@ int main() {
     CHECK(adaptive_peer_bus_count(6, 31.5, 15.75) == 2);
     CHECK(adaptive_peer_bus_count(5, 15.75, 63.0) == 4);
     CHECK(adaptive_peer_bus_count(2, 15.75, 63.0) == 1);
+    CHECK(adaptive_peer_bus_count(2, 26.3, 14.1) == 1);   // minimax: max(1/26.3, 1/14.1) < 2/26.3
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16 - p; ++f) {
             const int n = peer_bus_count(p, f);
@@ -207,9 +208,9 @@ int main() {
         }
     CHECK(adaptive_bus_count(0, 5, kBusShareMax) == 0);   // no pinned miss: no bus fetch
     CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // single miss stays on the CPU (matches bus_count)
-    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);   // small-K T=1 window (e.g. deepseek41 K=6) still probes the bus at the floor
-    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
-    CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
+    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 0);   // floor no longer forces a bus fetch on small-K misses
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 0);
+    CHECK(adaptive_bus_count(20, 0, kBusShareMin) >= 1);  // at 5% floor, 20 misses still send 1 over the bus
     // one fetch observation nudges one step toward the idle side and the share never leaves the band
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
