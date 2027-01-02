@@ -179,6 +179,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/fitq_experts.cu
                         src/kernels/cuda/fitq_dense.cu
                         src/kernels/cuda/fitq_vhead.cu
+                        src/kernels/cuda/fitq_vhead_rescore.cu
                         src/kernels/cuda/fitq_dequant.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
