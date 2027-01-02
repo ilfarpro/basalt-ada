@@ -30,6 +30,52 @@ void launch_expert_rows(int type, const FitqExpertRowsArgs& a, void* stream) {
     std::exit(1);
 }
 
+bool is_mixed_v8_code(int type) noexcept {
+    const int idx = type - cpu::kFitqTypeBase;
+    return idx >= 6 && idx <= 9;
+}
+
+void launch_v8_buckets(const FitqRateBucket* buckets, int n_buckets, const FitqExpertRowsArgs& base_args,
+                       void* stream) {
+    FitqExpertMixedArgs ma{};
+    ma.base = base_args;
+    int total_slots = 0;
+    const FitqRateBucket* fallback[cpu::kFitqCodeCount];
+    int n_fallback = 0;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        const FitqRateBucket& b = buckets[bi];
+        if (b.count <= 0) continue;
+        if (is_mixed_v8_code(b.type) && ma.n_buckets < kFitqMixedMaxBuckets) {
+            total_slots += b.count;
+            ma.b[ma.n_buckets++] = {b.type - cpu::kFitqTypeBase, b.off, total_slots, b.up_off};
+        } else {
+            fallback[n_fallback++] = &b;
+        }
+    }
+    if (ma.n_buckets >= 2) {
+        ma.base.n_groups_launch = total_slots;
+        fitq_launch_rows_mixed_v8(ma, stream);
+        for (int fi = 0; fi < n_fallback; ++fi) {
+            const FitqRateBucket& b = *fallback[fi];
+            FitqExpertRowsArgs a = base_args;
+            a.grp_idx = base_args.grp_idx + b.off;
+            a.up_off = b.up_off;
+            a.n_groups_launch = b.count;
+            launch_expert_rows(b.type, a, stream);
+        }
+    } else {
+        for (int bi = 0; bi < n_buckets; ++bi) {
+            const FitqRateBucket& b = buckets[bi];
+            if (b.count <= 0) continue;
+            FitqExpertRowsArgs a = base_args;
+            a.grp_idx = base_args.grp_idx + b.off;
+            a.up_off = b.up_off;
+            a.n_groups_launch = b.count;
+            launch_expert_rows(b.type, a, stream);
+        }
+    }
+}
+
 struct FitqInlineMeta {
     alignas(8) uint32_t w[kFitqInlineMetaWords];
 };
@@ -306,25 +352,17 @@ void fitq_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                    grp_ptr, grp_start, n_groups, ent_tok, x, xa.a, xa.scale, xa.sum_a, 0, grp_vec_off, ne, nf);
     }
 
-    for (int bi = 0; bi < n_gu_buckets; ++bi) {
-        const FitqRateBucket& b = gu_buckets[bi];
-        if (b.count <= 0) continue;
-        FitqExpertRowsArgs gu_a{grp_ptr, grp_start, n_groups, gu_grp_idx + b.off, grp_vec_off, nullptr,
-                                xa, gu, 0, b.up_off, 0, 2, ne, nf, ne, nf, cap_entries, b.count};
-        launch_expert_rows(b.type, gu_a, stream);
-    }
+    const FitqExpertRowsArgs gu_base{grp_ptr, grp_start, n_groups, gu_grp_idx, grp_vec_off, nullptr,
+                                     xa, gu, 0, 0, 0, 2, ne, nf, ne, nf, cap_entries, 0};
+    launch_v8_buckets(gu_buckets, n_gu_buckets, gu_base, stream);
 
     launch_pdl(fitq_mid_kernel, dim3((unsigned) (nf / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
                grp_ptr, grp_start, n_groups, gu, ha.a, ha.scale, ha.sum_a, 0, grp_vec_off, ne, nf, cap_entries,
                swiglu_limit, gate_softcap, up_softcap);
 
-    for (int bi = 0; bi < n_d_buckets; ++bi) {
-        const FitqRateBucket& b = d_buckets[bi];
-        if (b.count <= 0) continue;
-        FitqExpertRowsArgs dn_a{grp_ptr, grp_start, n_groups, d_grp_idx + b.off, grp_vec_off, grp_down_off,
-                                ha, dn, 0, 0, 0, 1, ne, nf, nf, ne, cap_entries, b.count};
-        launch_expert_rows(b.type, dn_a, stream);
-    }
+    const FitqExpertRowsArgs dn_base{grp_ptr, grp_start, n_groups, d_grp_idx, grp_vec_off, grp_down_off,
+                                     ha, dn, 0, 0, 0, 1, ne, nf, nf, ne, cap_entries, 0};
+    launch_v8_buckets(d_buckets, n_d_buckets, dn_base, stream);
 
     launch_pdl(fitq_out_kernel, dim3((unsigned) (ne / kHad), (unsigned) cap_entries), dim3(kHad), 0, s,
                grp_ptr, grp_start, n_groups, ent_dst, dn, out, 0, grp_vec_off, ne, nf);

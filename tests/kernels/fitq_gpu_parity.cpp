@@ -314,28 +314,33 @@ bool check_experts_and_dequant(int gu_type, int d_type, int ne, int nf) {
     return ok;
 }
 
-bool check_experts_v8(int ne, int nf) {
-    uint64_t rng = 0x55AA12349876ULL;
-    const int gu_t[3] = {kFitqTypeBase + 4, kFitqTypeBase + 6, kFitqTypeBase + 8};
-    const int d_t[3] = {kFitqTypeBase + 6, kFitqTypeBase + 7, kFitqTypeBase + 9};
-    const int counts[3] = {2, 1, 3};
-    const int total_e = counts[0] + counts[1] + counts[2];
+bool check_experts_v8_codes(const std::vector<int>& gu_t, const std::vector<int>& d_t,
+                             const std::vector<int>& counts, int ne, int nf, const char* label) {
+    uint64_t rng = 0x55AA12349876ULL ^ (uint64_t) gu_t.size() * 131u;
+    const int groups = (int) gu_t.size();
+    int total_e = 0;
+    std::vector<int32_t> h_start(groups + 1, 0);
+    for (int g = 0; g < groups; ++g) {
+        total_e += counts[g];
+        h_start[g + 1] = total_e;
+    }
     const size_t tail_bytes = fitq_expert_tail_bytes(ne, nf);
 
     std::vector<float> x((size_t) total_e * ne);
     for (float& v : x) v = rand_f32(rng, 0.4f);
     std::vector<float> ref_out((size_t) total_e * ne, 0.0f);
 
-    uint8_t* d_blobs[3] = {};
-    unsigned long long h_ptr[3] = {};
-    int32_t h_start[4] = {0, 2, 3, 6};
-    uint32_t h_vec_off[3] = {}, h_dn_off[3] = {};
-    int32_t h_gu_idx[3] = {0, 1, 2}, h_d_idx[3] = {0, 1, 2};
-    FitqRateBucket gu_b[3] = {}, d_b[3] = {};
+    std::vector<uint8_t*> d_blobs(groups, nullptr);
+    std::vector<unsigned long long> h_ptr(groups, 0);
+    std::vector<uint32_t> h_vec_off(groups, 0), h_dn_off(groups, 0);
+    std::vector<int32_t> h_gu_idx(groups), h_d_idx(groups);
+    std::vector<FitqRateBucket> gu_b(groups), d_b(groups);
     std::vector<int32_t> h_dst(total_e), h_tok(total_e);
     for (int i = 0; i < total_e; ++i) { h_dst[i] = i; h_tok[i] = i; }
 
-    for (int g = 0; g < 3; ++g) {
+    for (int g = 0; g < groups; ++g) {
+        h_gu_idx[g] = g;
+        h_d_idx[g] = g;
         auto blob = make_expert_blob(rng, gu_t[g], d_t[g], ne, nf);
         const NativeExpertLayout L = fitq_expert_layout(gu_t[g], d_t[g], ne, nf);
         NativeFmt fmt{};
@@ -368,39 +373,39 @@ bool check_experts_v8(int ne, int nf) {
     uint32_t *d_vo = nullptr, *d_do = nullptr;
     float *d_x = nullptr, *d_out = nullptr;
     void* d_scr = nullptr;
-    const int32_t h_ng[1] = {3};
-    ck(cudaMalloc(&d_ptr, 24), "v8 ptr");
-    ck(cudaMalloc(&d_start, 16), "v8 st");
+    const int32_t h_ng[1] = {groups};
+    ck(cudaMalloc(&d_ptr, (size_t) groups * 8), "v8 ptr");
+    ck(cudaMalloc(&d_start, (size_t) (groups + 1) * 4), "v8 st");
     ck(cudaMalloc(&d_ng, 4), "v8 ng");
-    ck(cudaMalloc(&d_dst, total_e * 4), "v8 dst");
-    ck(cudaMalloc(&d_tok, total_e * 4), "v8 tok");
-    ck(cudaMalloc(&d_vo, 12), "v8 vo");
-    ck(cudaMalloc(&d_do, 12), "v8 do");
-    ck(cudaMalloc(&d_gu_i, 12), "v8 gi");
-    ck(cudaMalloc(&d_d_i, 12), "v8 di");
+    ck(cudaMalloc(&d_dst, (size_t) total_e * 4), "v8 dst");
+    ck(cudaMalloc(&d_tok, (size_t) total_e * 4), "v8 tok");
+    ck(cudaMalloc(&d_vo, (size_t) groups * 4), "v8 vo");
+    ck(cudaMalloc(&d_do, (size_t) groups * 4), "v8 do");
+    ck(cudaMalloc(&d_gu_i, (size_t) groups * 4), "v8 gi");
+    ck(cudaMalloc(&d_d_i, (size_t) groups * 4), "v8 di");
     ck(cudaMalloc(&d_x, x.size() * 4), "v8 x");
     ck(cudaMalloc(&d_out, ref_out.size() * 4), "v8 out");
     ck(cudaMalloc(&d_scr, fitq_expert_scratch_bytes(total_e, ne, nf)), "v8 scr");
-    ck(cudaMemcpy(d_ptr, h_ptr, 24, cudaMemcpyHostToDevice), "v8 cptr");
-    ck(cudaMemcpy(d_start, h_start, 16, cudaMemcpyHostToDevice), "v8 cst");
+    ck(cudaMemcpy(d_ptr, h_ptr.data(), (size_t) groups * 8, cudaMemcpyHostToDevice), "v8 cptr");
+    ck(cudaMemcpy(d_start, h_start.data(), (size_t) (groups + 1) * 4, cudaMemcpyHostToDevice), "v8 cst");
     ck(cudaMemcpy(d_ng, h_ng, 4, cudaMemcpyHostToDevice), "v8 cng");
-    ck(cudaMemcpy(d_dst, h_dst.data(), total_e * 4, cudaMemcpyHostToDevice), "v8 cdst");
-    ck(cudaMemcpy(d_tok, h_tok.data(), total_e * 4, cudaMemcpyHostToDevice), "v8 ctok");
-    ck(cudaMemcpy(d_vo, h_vec_off, 12, cudaMemcpyHostToDevice), "v8 cvo");
-    ck(cudaMemcpy(d_do, h_dn_off, 12, cudaMemcpyHostToDevice), "v8 cdo");
-    ck(cudaMemcpy(d_gu_i, h_gu_idx, 12, cudaMemcpyHostToDevice), "v8 cgi");
-    ck(cudaMemcpy(d_d_i, h_d_idx, 12, cudaMemcpyHostToDevice), "v8 cdi");
+    ck(cudaMemcpy(d_dst, h_dst.data(), (size_t) total_e * 4, cudaMemcpyHostToDevice), "v8 cdst");
+    ck(cudaMemcpy(d_tok, h_tok.data(), (size_t) total_e * 4, cudaMemcpyHostToDevice), "v8 ctok");
+    ck(cudaMemcpy(d_vo, h_vec_off.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "v8 cvo");
+    ck(cudaMemcpy(d_do, h_dn_off.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "v8 cdo");
+    ck(cudaMemcpy(d_gu_i, h_gu_idx.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "v8 cgi");
+    ck(cudaMemcpy(d_d_i, h_d_idx.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "v8 cdi");
     ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "v8 cx");
 
     fitq_expert_grouped_v8(ne, nf, d_ptr, d_start, d_ng, d_dst, d_tok, d_vo, d_do,
-                           d_gu_i, gu_b, 3, d_d_i, d_b, 3, total_e, d_x, d_scr, d_out, nullptr);
+                           d_gu_i, gu_b.data(), groups, d_d_i, d_b.data(), groups, total_e, d_x, d_scr, d_out, nullptr);
     std::vector<float> got(ref_out.size(), 0.0f);
     ck(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost), "v8 cout");
     const double err = rel_l2(got, ref_out);
     bool ok = err < 1e-4;
 
     // Verify fused FitqInlineMetaUpload matches the standard v8 path bitwise.
-    const int groups = 3, rows = total_e;
+    const int rows = total_e;
     const int off_start = 2 * groups;
     const int off_dst = off_start + groups + 1;
     const int off_tok = off_dst + rows;
@@ -411,15 +416,15 @@ bool check_experts_v8(int ne, int nf) {
     const int off_di = off_gui + groups;
     const int total_words = off_di + groups;
     std::vector<uint32_t> h_meta(total_words, 0u);
-    std::memcpy(h_meta.data(), h_ptr, (size_t) groups * 8u);
-    std::memcpy(h_meta.data() + off_start, h_start, (size_t) (groups + 1) * 4u);
+    std::memcpy(h_meta.data(), h_ptr.data(), (size_t) groups * 8u);
+    std::memcpy(h_meta.data() + off_start, h_start.data(), (size_t) (groups + 1) * 4u);
     std::memcpy(h_meta.data() + off_dst, h_dst.data(), (size_t) rows * 4u);
     std::memcpy(h_meta.data() + off_tok, h_tok.data(), (size_t) rows * 4u);
     std::memcpy(h_meta.data() + off_count, h_ng, 4u);
-    std::memcpy(h_meta.data() + off_vec, h_vec_off, (size_t) groups * 4u);
-    std::memcpy(h_meta.data() + off_dn, h_dn_off, (size_t) groups * 4u);
-    std::memcpy(h_meta.data() + off_gui, h_gu_idx, (size_t) groups * 4u);
-    std::memcpy(h_meta.data() + off_di, h_d_idx, (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_vec, h_vec_off.data(), (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_dn, h_dn_off.data(), (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_gui, h_gu_idx.data(), (size_t) groups * 4u);
+    std::memcpy(h_meta.data() + off_di, h_d_idx.data(), (size_t) groups * 4u);
     uint32_t* d_meta = nullptr;
     ck(cudaMalloc(&d_meta, (size_t) total_words * 4u), "v8 meta");
     ck(cudaMemset(d_meta, 0, (size_t) total_words * 4u), "v8 meta zero");
@@ -428,19 +433,36 @@ bool check_experts_v8(int ne, int nf) {
     fitq_expert_grouped_v8(ne, nf, (const unsigned long long*) d_meta, (const int32_t*) (d_meta + off_start),
                            (const int32_t*) (d_meta + off_count), (const int32_t*) (d_meta + off_dst),
                            (const int32_t*) (d_meta + off_tok), d_meta + off_vec, d_meta + off_dn,
-                           (const int32_t*) (d_meta + off_gui), gu_b, 3, (const int32_t*) (d_meta + off_di),
-                           d_b, 3, total_e, d_x, d_scr, d_out, nullptr, 0.f, 0.f, 0.f, &imu);
+                           (const int32_t*) (d_meta + off_gui), gu_b.data(), groups,
+                           (const int32_t*) (d_meta + off_di), d_b.data(), groups, total_e, d_x, d_scr, d_out, nullptr,
+                           0.f, 0.f, 0.f, &imu);
     std::vector<float> got_im(ref_out.size(), 0.0f);
     ck(cudaMemcpy(got_im.data(), d_out, got_im.size() * 4, cudaMemcpyDeviceToHost), "v8 im cout");
     const bool im_bw = (std::memcmp(got.data(), got_im.data(), got.size() * 4) == 0);
     const double im_err = rel_l2(got_im, ref_out);
     ok = ok && im_bw && (im_err < 1e-4);
     cudaFree(d_meta);
-    for (int g = 0; g < 3; ++g) cudaFree(d_blobs[g]);
+    for (int g = 0; g < groups; ++g) cudaFree(d_blobs[g]);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gu_i); cudaFree(d_d_i);
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
-    std::printf("%s expert_v8 (mixed 3 rates) rel_vs_cpu=%.5e inline_meta_bw=%d\n", ok ? "PASS" : "FAIL", err, (int) im_bw);
+    std::printf("%s expert_v8 (%s) rel_vs_cpu=%.5e inline_meta_bw=%d\n", ok ? "PASS" : "FAIL", label, err, (int) im_bw);
+    return ok;
+}
+
+bool check_experts_v8(int ne, int nf) {
+    bool ok = check_experts_v8_codes({kFitqTypeBase + 4, kFitqTypeBase + 6, kFitqTypeBase + 8},
+                                     {kFitqTypeBase + 6, kFitqTypeBase + 7, kFitqTypeBase + 9},
+                                     {2, 1, 3}, ne, nf, "mixed 3 rates");
+    ok = check_experts_v8_codes({kFitqTypeBase + 6, kFitqTypeBase + 7, kFitqTypeBase + 8, kFitqTypeBase + 9},
+                                {kFitqTypeBase + 9, kFitqTypeBase + 8, kFitqTypeBase + 7, kFitqTypeBase + 6},
+                                {1, 2, 1, 1}, ne, nf, "fused 4 rates fq2..fq3p5") && ok;
+    ok = check_experts_v8_codes({kFitqTypeBase + 4, kFitqTypeBase + 7, kFitqTypeBase + 8},
+                                {kFitqTypeBase + 8, kFitqTypeBase + 4, kFitqTypeBase + 7},
+                                {1, 1, 2}, ne, nf, "fused+fallback fq1p5,fq2p5,fq3") && ok;
+    // Single-group g=1 at 5120x2304 (exercises split_k=2 on wide-SM GPUs like RTX 4080 SUPER).
+    ok = check_experts_v8_codes({kFitqTypeBase + 8}, {kFitqTypeBase + 7}, {1}, 5120, 2304,
+                                "g=1 5120x2304 sk") && ok;
     return ok;
 }
 
@@ -699,6 +721,184 @@ void bench_experts(int type, int ne, int nf, int n_active_groups, int n_pairs, c
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
 }
 
+void bench_experts_v8_mixed_impl(const std::vector<int>& types, int ne, int nf, const char* label,
+                                bool use_seq_compare, int reps = 40) {
+    uint64_t rng = 0xBEEF12349876ULL ^ (uint64_t) types.size() * 97u;
+    const int groups = (int) types.size();
+    const int pairs = groups;
+    const size_t tail_bytes = fitq_expert_tail_bytes(ne, nf);
+    double set_bytes = 0.0;
+    std::vector<size_t> up_offs(groups, 0), blob_bytes(groups, 0);
+    for (int g = 0; g < groups; ++g) {
+        const NativeExpertLayout L = fitq_expert_layout(types[g], types[g], ne, nf);
+        up_offs[g] = L.up_off;
+        blob_bytes[g] = L.bytes;
+        set_bytes += (double) (L.bytes - tail_bytes);
+    }
+    // Rotate across enough independent sets so the working set exceeds RTX 4080S 64 MB L2 (> 160 MB).
+    const int n_pool = std::max(2, (int) ((160.0 * 1e6) / std::max(1.0, set_bytes)) + 1);
+    std::vector<std::vector<uint8_t*>> d_blobs(n_pool, std::vector<uint8_t*>(groups, nullptr));
+    std::vector<unsigned long long*> d_ptrs(n_pool, nullptr);
+    for (int p = 0; p < n_pool; ++p) {
+        std::vector<unsigned long long> h_ptr(groups, 0);
+        for (int g = 0; g < groups; ++g) {
+            auto h_blob = make_expert_blob(rng, types[g], types[g], ne, nf);
+            ck(cudaMalloc(&d_blobs[p][g], blob_bytes[g]), "bm blob");
+            ck(cudaMemcpy(d_blobs[p][g], h_blob.data(), blob_bytes[g], cudaMemcpyHostToDevice), "bm cblob");
+            h_ptr[g] = (unsigned long long) d_blobs[p][g];
+        }
+        ck(cudaMalloc(&d_ptrs[p], (size_t) groups * 8), "bm ptr");
+        ck(cudaMemcpy(d_ptrs[p], h_ptr.data(), (size_t) groups * 8, cudaMemcpyHostToDevice), "bm cptr");
+    }
+    std::vector<int32_t> h_start(groups + 1, 0), h_dst(pairs), h_tok(pairs), h_gi(groups), h_di(groups);
+    std::vector<uint32_t> h_vo(groups), h_do(groups);
+    std::vector<FitqRateBucket> gu_b(groups), d_b(groups);
+    for (int g = 0; g < groups; ++g) {
+        const NativeExpertLayout L = fitq_expert_layout(types[g], types[g], ne, nf);
+        h_start[g + 1] = g + 1;
+        h_dst[g] = g;
+        h_tok[g] = g;
+        h_gi[g] = g;
+        h_di[g] = g;
+        h_vo[g] = (uint32_t) (L.bytes - tail_bytes);
+        h_do[g] = (uint32_t) L.down_off;
+        gu_b[g] = {types[g], g, 1, L.up_off};
+        d_b[g] = {types[g], g, 1, 0};
+    }
+    std::vector<float> hx((size_t) pairs * ne);
+    for (float& v : hx) v = rand_f32(rng, 0.4f);
+    int32_t *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr, *d_gi = nullptr, *d_di = nullptr;
+    uint32_t *d_vo = nullptr, *d_do = nullptr;
+    float *d_x = nullptr, *d_out = nullptr;
+    void* d_scr = nullptr;
+    ck(cudaMalloc(&d_start, (size_t) (groups + 1) * 4), "bm st");
+    ck(cudaMalloc(&d_ng, 4), "bm ng");
+    ck(cudaMalloc(&d_dst, (size_t) pairs * 4), "bm dst");
+    ck(cudaMalloc(&d_tok, (size_t) pairs * 4), "bm tok");
+    ck(cudaMalloc(&d_vo, (size_t) groups * 4), "bm vo");
+    ck(cudaMalloc(&d_do, (size_t) groups * 4), "bm do");
+    ck(cudaMalloc(&d_gi, (size_t) groups * 4), "bm gi");
+    ck(cudaMalloc(&d_di, (size_t) groups * 4), "bm di");
+    ck(cudaMalloc(&d_x, hx.size() * 4), "bm x");
+    ck(cudaMalloc(&d_out, hx.size() * 4), "bm out");
+    ck(cudaMalloc(&d_scr, fitq_expert_scratch_bytes(pairs, ne, nf)), "bm scr");
+    ck(cudaMemcpy(d_start, h_start.data(), (size_t) (groups + 1) * 4, cudaMemcpyHostToDevice), "bm cst");
+    ck(cudaMemcpy(d_ng, &groups, 4, cudaMemcpyHostToDevice), "bm cng");
+    ck(cudaMemcpy(d_dst, h_dst.data(), (size_t) pairs * 4, cudaMemcpyHostToDevice), "bm cdst");
+    ck(cudaMemcpy(d_tok, h_tok.data(), (size_t) pairs * 4, cudaMemcpyHostToDevice), "bm ctok");
+    ck(cudaMemcpy(d_vo, h_vo.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "bm cvo");
+    ck(cudaMemcpy(d_do, h_do.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "bm cdo");
+    ck(cudaMemcpy(d_gi, h_gi.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "bm cgi");
+    ck(cudaMemcpy(d_di, h_di.data(), (size_t) groups * 4, cudaMemcpyHostToDevice), "bm cdi");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "bm cx");
+
+    auto al256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+    uint8_t* sp = (uint8_t*) d_scr;
+    FitqActBuf xa{};
+    xa.a = (int8_t*) sp; sp += al256((size_t) pairs * ne);
+    xa.scale = (float*) sp; sp += al256((size_t) pairs * (ne / 128) * 4);
+    xa.sum_a = (int32_t*) sp; sp += al256((size_t) pairs * (ne / 128) * 4);
+    float* gu = (float*) sp; sp += al256(2 * (size_t) pairs * nf * 4);
+    FitqActBuf ha{};
+    ha.a = (int8_t*) sp; sp += al256((size_t) pairs * nf);
+    ha.scale = (float*) sp; sp += al256((size_t) pairs * (nf / 128) * 4);
+    ha.sum_a = (int32_t*) sp; sp += al256((size_t) pairs * (nf / 128) * 4);
+    float* dn = (float*) sp;
+
+    auto launch_one_mode = [&](int idx, bool seq_mode) {
+        const unsigned long long* d_ptr = d_ptrs[idx % n_pool];
+        if (!seq_mode) {
+            fitq_expert_grouped_v8(ne, nf, d_ptr, d_start, d_ng, d_dst, d_tok, d_vo, d_do,
+                                   d_gi, gu_b.data(), groups, d_di, d_b.data(), groups, pairs, d_x, d_scr, d_out, nullptr);
+        } else {
+            for (int g = 0; g < groups; ++g) {
+                FitqExpertRowsArgs ga{d_ptr, d_start, d_ng, d_gi + g, d_vo, nullptr,
+                                      xa, gu, 0, gu_b[g].up_off, 0, 2, ne, nf, ne, nf, pairs, 1};
+                if (!fitq_launch_rows_lo(gu_b[g].type, ga, nullptr))
+                    fitq_launch_rows_hi(gu_b[g].type, ga, nullptr);
+            }
+            for (int g = 0; g < groups; ++g) {
+                FitqExpertRowsArgs da{d_ptr, d_start, d_ng, d_di + g, d_vo, d_do,
+                                      ha, dn, 0, 0, 0, 1, ne, nf, nf, ne, pairs, 1};
+                if (!fitq_launch_rows_lo(d_b[g].type, da, nullptr))
+                    fitq_launch_rows_hi(d_b[g].type, da, nullptr);
+            }
+        }
+    };
+
+    for (int i = 0; i < 6; ++i) launch_one_mode(i, false);
+    ck(cudaDeviceSynchronize(), "bm warm");
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    ck(cudaEventCreate(&e0), "bm e0");
+    ck(cudaEventCreate(&e1), "bm e1");
+
+    // Measure fused v8 path (includes in+gu+mid+dn+out)
+    ck(cudaEventRecord(e0), "bm r0");
+    for (int i = 0; i < reps; ++i) launch_one_mode(i, false);
+    ck(cudaEventRecord(e1), "bm r1");
+    ck(cudaEventSynchronize(e1), "bm sync");
+    float ms_fused = 0.0f;
+    ck(cudaEventElapsedTime(&ms_fused, e0, e1), "bm elap");
+    const double us_f = 1000.0 * (double) ms_fused / (double) reps;
+    std::printf("bench expert %-21s v8_fused g=%2d p=%2d: %7.2f us  (%6.1f GB/s, read=%.1f MB, pool=%d)\n",
+                label, groups, pairs, us_f, set_bytes / (us_f * 1e3), set_bytes / 1e6, n_pool);
+
+    if (use_seq_compare) {
+        // Also measure pure matmul: mixed_v8 vs sequential per-bucket launches (isolates fusion gain directly!)
+        FitqExpertMixedArgs ma_gu{}, ma_dn{};
+        ma_gu.base = {d_ptrs[0], d_start, d_ng, d_gi, d_vo, nullptr, xa, gu, 0, 0, 0, 2, ne, nf, ne, nf, pairs, groups};
+        ma_dn.base = {d_ptrs[0], d_start, d_ng, d_di, d_vo, d_do, ha, dn, 0, 0, 0, 1, ne, nf, nf, ne, pairs, groups};
+        ma_gu.n_buckets = groups;
+        ma_dn.n_buckets = groups;
+        for (int g = 0; g < groups; ++g) {
+            ma_gu.b[g] = {gu_b[g].type - kFitqTypeBase, g, g + 1, gu_b[g].up_off};
+            ma_dn.b[g] = {d_b[g].type - kFitqTypeBase, g, g + 1, 0};
+        }
+        for (int i = 0; i < 4; ++i) {
+            ma_gu.base.grp_ptr = d_ptrs[i % n_pool];
+            ma_dn.base.grp_ptr = d_ptrs[i % n_pool];
+            fitq_launch_rows_mixed_v8(ma_gu, nullptr);
+            fitq_launch_rows_mixed_v8(ma_dn, nullptr);
+        }
+        ck(cudaDeviceSynchronize(), "bm w2");
+        ck(cudaEventRecord(e0), "bm r2a");
+        for (int i = 0; i < reps; ++i) {
+            ma_gu.base.grp_ptr = d_ptrs[i % n_pool];
+            ma_dn.base.grp_ptr = d_ptrs[i % n_pool];
+            fitq_launch_rows_mixed_v8(ma_gu, nullptr);
+            fitq_launch_rows_mixed_v8(ma_dn, nullptr);
+        }
+        ck(cudaEventRecord(e1), "bm r2b");
+        ck(cudaEventSynchronize(e1), "bm s2");
+        float ms_mm_fused = 0.0f;
+        ck(cudaEventElapsedTime(&ms_mm_fused, e0, e1), "bm e2");
+
+        for (int i = 0; i < 4; ++i) launch_one_mode(i, true);
+        ck(cudaDeviceSynchronize(), "bm w3");
+        ck(cudaEventRecord(e0), "bm r3a");
+        for (int i = 0; i < reps; ++i) launch_one_mode(i, true);
+        ck(cudaEventRecord(e1), "bm r3b");
+        ck(cudaEventSynchronize(e1), "bm s3");
+        float ms_mm_seq = 0.0f;
+        ck(cudaEventElapsedTime(&ms_mm_seq, e0, e1), "bm e3");
+
+        const double uf = 1000.0 * (double) ms_mm_fused / (double) reps;
+        const double us = 1000.0 * (double) ms_mm_seq / (double) reps;
+        std::printf("  -> matmul-only %-16s fused=%6.2fus (%5.1f GB/s)  seq=%6.2fus (%5.1f GB/s)  gain=%+.2fus (%+.1f%%)\n",
+                    label, uf, set_bytes / (uf * 1e3), us, set_bytes / (us * 1e3), us - uf,
+                    100.0 * (us - uf) / us);
+    }
+
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (int p = 0; p < n_pool; ++p) {
+        for (int g = 0; g < groups; ++g) cudaFree(d_blobs[p][g]);
+        cudaFree(d_ptrs[p]);
+    }
+    cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+    cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gi); cudaFree(d_di);
+    cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
+}
+
 void run_bench() {
     bench_dense(kFitqTypeBase + 10, 1280, 32768, 1, 5, "wq_b_fq4", 40);
     bench_dense(kFitqTypeBase + 13, 1280, 32768, 1, 5, "wq_b_fq5p5", 40);
@@ -723,6 +923,8 @@ void run_bench() {
     bench_experts(kFitqTypeBase + 7,  5120, 2304, 1, 1, "main_fq2p5", 60);
     bench_experts(kFitqTypeBase + 8,  5120, 2304, 1, 1, "main_fq3", 60);
     bench_experts(kFitqTypeBase + 9,  5120, 2304, 1, 1, "main_fq3p5", 60);
+    bench_experts_v8_mixed_impl({kFitqTypeBase + 7, kFitqTypeBase + 8}, 5120, 2304, "v8_mixed_2g", true, 40);
+    bench_experts_v8_mixed_impl({kFitqTypeBase + 7, kFitqTypeBase + 8, kFitqTypeBase + 9}, 5120, 2304, "v8_mixed_3g", true, 40);
 }
 
 }  // namespace
