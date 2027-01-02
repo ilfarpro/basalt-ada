@@ -11,6 +11,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -41,9 +42,7 @@ double query_sm_hz(int dev) {
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BASALT_TARGET_AVX2_FMA_F16C
 void add_range_bf16_avx2(uint16_t* dst, const uint16_t* const* srcs, int n_src, size_t i0, size_t i1) {
     size_t i = i0;
     const __m256i round_bias = _mm256_set1_epi32(0x7FFF);
@@ -73,7 +72,7 @@ void add_range_bf16_avx2(uint16_t* dst, const uint16_t* const* srcs, int n_src, 
 
 void add_range_bf16(uint16_t* dst, const uint16_t* const* srcs, int n_src, size_t i0, size_t i1) {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    static const bool has_avx2 = basalt::platform::cpu_has_avx2();
     if (has_avx2) {
         add_range_bf16_avx2(dst, srcs, n_src, i0, i1);
         return;
