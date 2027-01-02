@@ -57,6 +57,48 @@ void ExpertTier::plan_compact_peers(OpenProbe& p, const std::vector<int>& rank_o
                                                         base_res, n_expert_, s_.layer_weights);
 }
 
+void ExpertTier::plan_compact_split_peers(OpenProbe& p, const std::vector<int>& rank_offset,
+                                          core::policy::PeerSplit& out_split) const {
+    out_split = {};
+    if (!p.any_per_expert || peers_.size() <= 1) return;
+    if (p.ranked_bytes.empty()) {
+        p.ranked_bytes.resize((size_t) n_layers_);
+        for (int l = 0; l < n_layers_; ++l) {
+            p.ranked_bytes[(size_t) l].resize((size_t) n_expert_);
+            for (int r = 0; r < n_expert_; ++r) p.ranked_bytes[(size_t) l][(size_t) r] = blob_bytes_at(l, ranked(l, r));
+        }
+    }
+    std::vector<uint64_t> eff_room = peer_init_room_;
+    if (!s_.gpus.given.empty() && eff_room.size() > 1) {
+        const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
+        if (sh.size() == eff_room.size()) {
+            uint64_t all = 0;
+            for (uint64_t r : eff_room) all += r;
+            for (size_t c = 0; c < eff_room.size(); ++c)
+                eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
+        }
+    }
+    constexpr uint64_t kPeerAllocSlack = 2ull << 20;
+    const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
+    std::vector<uint64_t> base_res(eff_room.size(), 0);
+    std::vector<uint64_t> fetch_res(eff_room.size(), 0);
+    std::vector<double> weights(peers_.size(), 0.0);
+    for (size_t c = 0; c < eff_room.size(); ++c) {
+        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
+        fetch_res[c] = base_res[c] + fetch_need + kPeerAllocSlack;
+        if (c < peers_.size() && peers_[c]) {
+            const int pdev = peers_[c]->device();
+            for (size_t i = 1; i < s_.gpus.cards.size(); ++i)
+                if (s_.gpus.cards[i].device == pdev) {
+                    weights[c] = s_.gpus.cards[i].info.mem_gbps;
+                    break;
+                }
+        }
+    }
+    out_split = core::policy::compact_split_peer_homes(p.ranked_bytes, rank_offset, eff_room, fetch_res, base_res,
+                                                       n_expert_, weights);
+}
+
 // Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.
 bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     auto is_exl3_or_stq = [](int t) {

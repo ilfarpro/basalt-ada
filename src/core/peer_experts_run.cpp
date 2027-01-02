@@ -415,9 +415,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     if (dma_out_) dma_row_map_.assign((size_t) cap, -1);
-    On on(device_);
-    const cudaStream_t s = stream_;
     if (x != x_host_) {
+        On on(device_);
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
         x_host_ = x;
     }
@@ -436,6 +435,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         queued_ = false;
         return true;
     }
+    On on(device_);
+    const cudaStream_t s = stream_;
     armed_stq_ = false;
     const Meta dm(d_meta_, cap);
     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
@@ -521,6 +522,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
         queued_ = true;
         if (groups > 0 && !launch_stq_v8(layer, armed_tok_ * armed_k_, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err))
             return false;
+        (void) cudaStreamQuery(stream_);
         return true;
     }
     std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
