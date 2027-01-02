@@ -269,14 +269,17 @@ private:
         const bool wkv_fq = kernels::cpu::fitq_dense_supported(wkv->type);
         const bool qa_fq = kernels::cpu::fitq_dense_supported(qa->type);
         const bool qb_fq = kernels::cpu::fitq_dense_supported(qb->type);
+        const size_t q_attn_bytes = (size_t) kSub * kAttnHeads * kAttnHeadDim * sizeof(float);
         if (wkv_fq) {
-            kernels::fitq_dense_gemm(wkv->type, wkv->fitq_hdr, wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, S, xq_, stream);
+            kernels::fitq_dense_gemm(wkv->type, wkv->fitq_hdr, wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, S, xq_, stream,
+                                     attn_, q_attn_bytes);
         } else {
             mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
             gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
         }
         if (qa_fq) {
-            kernels::fitq_dense_gemm(qa->type, qa->fitq_hdr, qa->ptr, x, qr_, kAttnEmbd, kAttnQRank, S, xq_, stream);
+            kernels::fitq_dense_gemm(qa->type, qa->fitq_hdr, qa->ptr, x, qr_, kAttnEmbd, kAttnQRank, S, xq_, stream,
+                                     attn_, q_attn_bytes);
         } else {
             if (wkv_fq || qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
             gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
@@ -284,7 +287,8 @@ private:
         adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         if (qb_fq) {
-            kernels::fitq_dense_gemm(qb->type, qb->fitq_hdr, qb->ptr, qr_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, S, xq_, stream);
+            kernels::fitq_dense_gemm(qb->type, qb->fitq_hdr, qb->ptr, qr_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, S,
+                                     xq_, stream, attn_, q_attn_bytes);
         } else {
             mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
             gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
@@ -306,17 +310,20 @@ private:
         const bool oa_fq = kernels::cpu::fitq_dense_supported(oa->type);
         const bool ob_fq = kernels::cpu::fitq_dense_supported(ob->type);
         const bool has_adapter = c_.adapter && *c_.adapter >= 0;
+        const size_t q_attn_bytes = (size_t) kSub * kAttnHeads * kAttnHeadDim * sizeof(float);
         if (oa_fq && ob_fq && !has_adapter) {
             kernels::fitq_dense_grouped_then_dense(oa->type, oa->fitq_hdr, oa->ptr,
                                                    ob->type, ob->fitq_hdr, ob->ptr,
                                                    attn_, oa_, out,
-                                                   kAttnGroupIn, kAttnOutRank, kAttnGroups, kAttnEmbd, S, xq_, stream);
+                                                   kAttnGroupIn, kAttnOutRank, kAttnGroups, kAttnEmbd, S, xq_, stream,
+                                                   q_, q_attn_bytes);
             adapt(il, {{At::OutAfter, out}}, out, S, stream);
             return true;
         }
         if (oa_fq) {
             kernels::fitq_dense_grouped_gemm(oa->type, oa->fitq_hdr, oa->ptr, attn_, oa_,
-                                             kAttnGroupIn, kAttnOutRank, kAttnGroups, S, xq_, stream);
+                                             kAttnGroupIn, kAttnOutRank, kAttnGroups, S, xq_, stream,
+                                             q_, q_attn_bytes);
         } else {
             mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
             mmq::Product p;
@@ -337,7 +344,8 @@ private:
         }
         if (ob_fq) {
             kernels::fitq_dense_gemm(ob->type, ob->fitq_hdr, ob->ptr, oa_, out,
-                                     kAttnGroups * kAttnOutRank, kAttnEmbd, S, xq_, stream);
+                                     kAttnGroups * kAttnOutRank, kAttnEmbd, S, xq_, stream,
+                                     q_, q_attn_bytes);
         } else {
             mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
             gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);

@@ -104,12 +104,14 @@ void fitq_dense_act_slice(const void* src_scratch, int src_rows, int row0, int n
 /// y[t * n_out + r] = (W * x[t])_r for `T >= 1` rows (x, y contiguous FP32). Handles rot_in/rot_out in {1, 128}.
 /// `hdr` is the host copy of the 32-byte FitqMatHeader at the start of `blob` (device pointer).
 void fitq_dense_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
-                     int64_t n_in, int64_t n_out, int T, void* scratch, void* stream);
+                     int64_t n_in, int64_t n_out, int T, void* scratch, void* stream,
+                     void* w_s8_tmp = nullptr, size_t w_s8_bytes = 0);
 
 /// Block-diagonal grouped dense FITQ 2.0 projection (e.g. n_groups=8, group_in=4096, group_out=1024).
 /// `x` is [T][n_groups * group_in], `y` is [T][n_groups * group_out]. `hdr` is host-side.
 void fitq_dense_grouped_gemm(int type, const cpu::FitqMatHeader& hdr, const void* blob, const float* x, float* y,
-                             int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream);
+                             int64_t group_in, int64_t group_out, int n_groups, int T, void* scratch, void* stream,
+                             void* w_s8_tmp = nullptr, size_t w_s8_bytes = 0);
 
 struct FitqExpertRowsArgs {
     const unsigned long long* grp_ptr;
@@ -158,6 +160,7 @@ struct FitqDenseRowsArgs {
     int n_groups;
     int T;
     int act_stride_k;  // n_groups * n_in
+    float c_eff = 0.0f;
 };
 
 struct FitqDensePairArgs {
@@ -182,7 +185,8 @@ void fitq_dense_pair_swiglu_down(int gu_type, const cpu::FitqMatHeader& g_hdr, c
                                  int dn_type, const cpu::FitqMatHeader& d_hdr, const void* d_blob,
                                  const float* x, float* sh_g, float* sh_u, float* out,
                                  int64_t n_in, int64_t n_ff, int T, float swiglu_limit,
-                                 void* act_in_scr, void* act_mid_scr, void* stream);
+                                 void* act_in_scr, void* act_mid_scr, void* stream,
+                                 void* w_s8_tmp = nullptr, size_t w_s8_bytes = 0);
 
 /// Block-diagonal grouped dense projection `a` followed immediately by dense projection `b`, fusing `a`'s output
 /// unrotation with `b`'s input rotation + A8 quantization into a single kernel.
@@ -190,7 +194,8 @@ void fitq_dense_grouped_then_dense(int a_type, const cpu::FitqMatHeader& a_hdr, 
                                    int b_type, const cpu::FitqMatHeader& b_hdr, const void* b_blob,
                                    const float* x, float* mid, float* y,
                                    int64_t group_in, int64_t group_out, int n_groups, int64_t final_out,
-                                   int T, void* scratch, void* stream);
+                                   int T, void* scratch, void* stream,
+                                   void* w_s8_tmp = nullptr, size_t w_s8_bytes = 0);
 
 /// Deterministic split-K factor (2) for small-band decode dense GEMMs to fill all SMs while preserving IEEE-754
 /// commutativity (a + b == b + a) for bitwise decode invariance.
@@ -214,6 +219,7 @@ bool fitq_launch_rows_mixed_v8(const FitqExpertMixedArgs& a, void* stream);
 bool fitq_launch_dense_lo(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_hi(int type, const FitqDenseRowsArgs& a, void* stream);
 bool fitq_launch_dense_tiled(int type, const FitqDenseRowsArgs& a, void* stream);
+bool fitq_launch_dense_tiled_s8(int type, const FitqDenseRowsArgs& a, void* w_s8_tmp, size_t w_s8_bytes, void* stream);
 bool fitq_launch_dense_pair_lo(int type, const FitqDensePairArgs& a, void* stream);
 bool fitq_launch_dense_pair_hi(int type, const FitqDensePairArgs& a, void* stream);
 

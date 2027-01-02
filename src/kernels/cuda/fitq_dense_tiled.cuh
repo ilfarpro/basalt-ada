@@ -44,18 +44,64 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_p
         : "r"(s));
 }
 
-template <int CodeIdx, bool Plain8, int BN, int WarpN>
+enum class TiledMode { Fq, Plain8, PreSignedS8 };
+
+// Decodes a FITQ 2.0 weight matrix once into signed INT8 [total_bands*16][n_in] for reuse across all BN CTAs.
+// Grid: (n_in / 128, (total_bands + 3) / 4), 128 threads (1 warp per 16-row band).
+template <int CodeIdx>
+__global__ void __launch_bounds__(128, 4) fitq_decode_s8_kernel(const uint32_t* __restrict__ w,
+                                                                 int8_t* __restrict__ dst,
+                                                                 int n_in, int total_bands) {
+    using T = FitqTraits<CodeIdx>;
+    const int warp = (int) (threadIdx.x >> 5);
+    const int band = (int) blockIdx.y * 4 + warp;
+    if (band >= total_bands) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int blk = (int) blockIdx.x;
+    const int kblk = blk * kHad;
+    const int kt_n = n_in / 16;
+
+    const FitqV4Lane<CodeIdx> v4(lane);
+    const FitqLoLane<CodeIdx> lo(lane);
+    const uint32_t* w_band = w + (size_t) band * (size_t) kt_n * (size_t) T::W;
+    const int r0 = band * 16 + gid;
+    const int r1 = r0 + 8;
+
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int kt0 = blk * 8 + p * 2;
+        uint32_t af[4];
+        if constexpr (CodeIdx >= 5) {
+            v4.decode_pair(w_band + (size_t) kt0 * (size_t) T::W, lane, af);
+        } else {
+            lo.decode_pair(w_band + (size_t) kt0 * (size_t) T::W, lane, af);
+        }
+        const int c0 = kblk + p * 32 + tid * 4;
+        const int c1 = c0 + 16;
+        *reinterpret_cast<uint32_t*>(dst + (size_t) r0 * (size_t) n_in + c0) = af[0];
+        *reinterpret_cast<uint32_t*>(dst + (size_t) r1 * (size_t) n_in + c0) = af[1];
+        *reinterpret_cast<uint32_t*>(dst + (size_t) r0 * (size_t) n_in + c1) = af[2];
+        *reinterpret_cast<uint32_t*>(dst + (size_t) r1 * (size_t) n_in + c1) = af[3];
+    }
+}
+
+template <int CodeIdx, TiledMode Mode, int BN, int WarpN>
 __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
     // CTA tile: BM=64 (4 bands of 16 rows), BN in {64, 128}, BK=128 (8 kt16 tiles = 4 k32 MMA steps).
     // Warp layout: 2 warps in M (each handles WM_T=2 m16 bands = 32 rows) x WarpN warps in N (each handles WN_T=4 n8 = 32 tok).
+    constexpr bool IsFq = (Mode == TiledMode::Fq);
+    constexpr bool IsPlain8 = (Mode == TiledMode::Plain8);
+    constexpr bool IsS8 = (Mode == TiledMode::PreSignedS8);
     constexpr int kBM = 64;
     constexpr int kBKVec = 8;   // 128 int8 bytes / 16 bytes per uint4
     constexpr int kWM = 2;
     constexpr int kWN = 4;
     constexpr int kWarps = 2 * WarpN;
     constexpr int kThreads = kWarps * 32;
-    constexpr float c_eff = Plain8 ? 0.0f : FitqTraits<CodeIdx>::c_eff;
-    constexpr int kW = Plain8 ? 0 : FitqTraits<CodeIdx>::W;
+    const float c_eff = IsPlain8 ? 0.0f : (IsS8 ? a.c_eff : FitqTraits<CodeIdx>::c_eff);
+    constexpr int kW = IsFq ? FitqTraits<CodeIdx>::W : 0;
 
     static_assert(BN == WarpN * 32, "BN must equal WarpN * 32");
 
@@ -87,14 +133,14 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
     const float* sc_base = a.act.scale + (size_t) (grp * a.n_in / kHad);
     const int32_t* sa_base = a.act.sum_a + (size_t) (grp * a.n_in / kHad);
 
-    const uint32_t* w_band0 = Plain8 ? nullptr
-                                     : (reinterpret_cast<const uint32_t*>(a.w) +
-                                        (size_t) band0 * (size_t) (a.n_in / 16) * (size_t) kW);
-    const uint8_t* p8_row0 = Plain8 ? (a.w + (size_t) band0 * 16u * (size_t) a.n_in) : nullptr;
-    const size_t band_stride_w = Plain8 ? 0 : (size_t) (a.n_in / 16) * (size_t) kW;
+    const uint32_t* w_band0 = (!IsFq) ? nullptr
+                                      : (reinterpret_cast<const uint32_t*>(a.w) +
+                                         (size_t) band0 * (size_t) (a.n_in / 16) * (size_t) kW);
+    const uint8_t* p8_row0 = (!IsFq) ? (a.w + (size_t) band0 * 16u * (size_t) a.n_in) : nullptr;
+    const size_t band_stride_w = (!IsFq) ? 0 : (size_t) (a.n_in / 16) * (size_t) kW;
 
-    using V4Type = std::conditional_t<!Plain8 && CodeIdx >= 5, FitqV4Lane<CodeIdx>, EmptyLane>;
-    using LoType = std::conditional_t<!Plain8 && CodeIdx < 5, FitqLoLane<CodeIdx>, EmptyLane>;
+    using V4Type = std::conditional_t<IsFq && CodeIdx >= 5, FitqV4Lane<CodeIdx>, EmptyLane>;
+    using LoType = std::conditional_t<IsFq && CodeIdx < 5, FitqLoLane<CodeIdx>, EmptyLane>;
     const V4Type v4(lane);
     const LoType lo(lane);
 
@@ -131,7 +177,7 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
     };
 
     auto decode_A_fq = [&](int stage, int blk) {
-        if constexpr (!Plain8) {
+        if constexpr (IsFq) {
             uint32_t* sm_u32 = reinterpret_cast<uint32_t*>(sm_A[stage]);
 #pragma unroll
             for (int pair = warp; pair < 16; pair += kWarps) {
@@ -176,9 +222,9 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
     // Prologue: prefetch stage 0, wait, and barrier so stage 0 is fully visible to every warp.
     if (n_blocks > 0) {
         issue_load_B(0, 0);
-        if constexpr (Plain8) issue_load_A_plain8(0, 0);
+        if constexpr (!IsFq) issue_load_A_plain8(0, 0);
         cp_async_commit();
-        if constexpr (!Plain8) decode_A_fq(0, 0);
+        if constexpr (IsFq) decode_A_fq(0, 0);
         cp_async_wait_group<0>();
         __syncthreads();
     }
@@ -189,7 +235,7 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
         // Safe: the barrier at the end of blk-1 guarantees every warp finished reading nxt.
         if (blk + 1 < n_blocks) {
             issue_load_B(nxt, blk + 1);
-            if constexpr (Plain8) issue_load_A_plain8(nxt, blk + 1);
+            if constexpr (!IsFq) issue_load_A_plain8(nxt, blk + 1);
             cp_async_commit();
         }
 
@@ -208,7 +254,7 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
                 const int r = (wm * 2 + m) * 16 + ld_a_row;
                 const int kv = (p * 2 + ld_a_koff) ^ (r & 7);
                 ldmatrix_x4(af[m], &sm_A[cur][r * kBKVec + kv]);
-                if constexpr (Plain8) {
+                if constexpr (IsPlain8) {
                     af[m][0] ^= 0x80808080u;
                     af[m][1] ^= 0x80808080u;
                     af[m][2] ^= 0x80808080u;
@@ -230,7 +276,7 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
             }
         }
 
-        if constexpr (!Plain8) {
+        if constexpr (IsFq) {
             if (blk + 1 < n_blocks) decode_A_fq(nxt, blk + 1);
         }
 
@@ -275,7 +321,7 @@ __device__ __forceinline__ void fitq_dense_tiled_stage(FitqDenseRowsArgs a) {
     static_assert((size_t) kOutTok * kOutStride * sizeof(float) <= sizeof(sm_B), "sm_out must fit in sm_B");
 
     const int ld_y = a.n_groups * a.n_out;
-    const float unit = Plain8 ? 1.0f : a.unit;
+    const float unit = IsPlain8 ? 1.0f : a.unit;
     float sc_r0[kWM], sc_r1[kWM];
 #pragma unroll
     for (int m = 0; m < kWM; ++m) {
