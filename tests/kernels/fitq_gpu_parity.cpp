@@ -296,7 +296,20 @@ bool check_experts_and_dequant(int gu_type, int d_type, int ne, int nf) {
     }
     const double dq_g_err = rel_l2(g_dq, g_ref);
     const double dq_u_err = rel_l2(u_dq, u_ref);
-    ok = ok && (dq_g_err < 2e-3) && (dq_u_err < 2e-3);
+
+    // Check dequantized DOWN matrix-vector product vs FP64 dense ref on token 0 (ff[0..nf-1]).
+    std::vector<float> d_ref(ne), d_dq(ne, 0.0f);
+    fitq_dense_ref_f64(d_type, blob.data() + L.down_off, tl.dn_s_row, tl.unit_d, tl.dn_sign_in, tl.dn_sign_out,
+                       128, 128, nf, ne, ff.data(), nf, 1, d_ref.data(), ne);
+    for (int r = 0; r < ne; ++r) {
+        double ad = 0.0;
+        for (int c = 0; c < nf; ++c) {
+            ad += (double) f32_from_f16(dn16[(size_t) r * nf + c]) * (double) ff[c];
+        }
+        d_dq[r] = (float) ad;
+    }
+    const double dq_d_err = rel_l2(d_dq, d_ref);
+    ok = ok && (dq_g_err < 2e-3) && (dq_u_err < 2e-3) && (dq_d_err < 2e-3);
 
     cudaFree(d_blob);
     cudaFree(d_ptr);
@@ -309,8 +322,8 @@ bool check_experts_and_dequant(int gu_type, int d_type, int ne, int nf) {
     cudaFree(d_scr);
     cudaFree(d_gu16);
     cudaFree(d_dn16);
-    std::printf("%s expert (%d/%d) rel_vs_cpu=%.5e dq_g=%.5e dq_u=%.5e\n",
-                ok ? "PASS" : "FAIL", gu_type, d_type, err, dq_g_err, dq_u_err);
+    std::printf("%s expert (%d/%d) rel_vs_cpu=%.5e dq_g=%.5e dq_u=%.5e dq_d=%.5e\n",
+                ok ? "PASS" : "FAIL", gu_type, d_type, err, dq_g_err, dq_u_err, dq_d_err);
     return ok;
 }
 
@@ -899,7 +912,63 @@ void bench_experts_v8_mixed_impl(const std::vector<int>& types, int ne, int nf, 
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
 }
 
+void bench_dequant(int gu_type, int d_type, int ne, int nf, const char* label, int reps = 40) {
+    uint64_t rng = 0xD00DBABE1234ULL ^ (uint64_t) gu_type * 31u ^ (uint64_t) d_type * 97u;
+    const NativeExpertLayout L = fitq_expert_layout(gu_type, d_type, ne, nf);
+    auto blob = make_expert_blob(rng, gu_type, d_type, ne, nf);
+    constexpr int n_pool = 16;   // L2-cold rotation (~85 MiB pool for 5120x2304)
+    std::vector<uint8_t*> d_blobs(n_pool, nullptr);
+    for (int p = 0; p < n_pool; ++p) {
+        ck(cudaMalloc(&d_blobs[p], blob.size()), "bdq blob");
+        ck(cudaMemcpy(d_blobs[p], blob.data(), blob.size(), cudaMemcpyHostToDevice), "bdq cpy");
+    }
+    uint16_t* d_gu16 = nullptr;
+    uint16_t* d_dn16 = nullptr;
+    const size_t gu_out_bytes = (size_t) 2 * nf * ne * 2u;
+    const size_t dn_out_bytes = (size_t) ne * nf * 2u;
+    ck(cudaMalloc(&d_gu16, gu_out_bytes), "bdq gu");
+    ck(cudaMalloc(&d_dn16, dn_out_bytes), "bdq dn");
+
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "bdq e0");
+    ck(cudaEventCreate(&e1), "bdq e1");
+    for (int w = 0; w < 5; ++w) {
+        fitq_dequant_gu_f16(L, d_blobs[w % n_pool], d_gu16, nullptr);
+        fitq_dequant_down_f16(L, d_blobs[w % n_pool], d_dn16, nullptr);
+    }
+    ck(cudaDeviceSynchronize(), "bdq sync");
+
+    ck(cudaEventRecord(e0), "bdq g0");
+    for (int r = 0; r < reps; ++r) fitq_dequant_gu_f16(L, d_blobs[r % n_pool], d_gu16, nullptr);
+    ck(cudaEventRecord(e1), "bdq g1");
+    ck(cudaEventSynchronize(e1), "bdq gs");
+    float ms_gu = 0.0f;
+    ck(cudaEventElapsedTime(&ms_gu, e0, e1), "bdq ge");
+
+    ck(cudaEventRecord(e0), "bdq d0");
+    for (int r = 0; r < reps; ++r) fitq_dequant_down_f16(L, d_blobs[r % n_pool], d_dn16, nullptr);
+    ck(cudaEventRecord(e1), "bdq d1");
+    ck(cudaEventSynchronize(e1), "bdq ds");
+    float ms_dn = 0.0f;
+    ck(cudaEventElapsedTime(&ms_dn, e0, e1), "bdq de");
+
+    const double us_gu = 1000.0 * (double) ms_gu / (double) reps;
+    const double us_dn = 1000.0 * (double) ms_dn / (double) reps;
+    std::printf("BENCH dequant %-14s (%dx%d)  GU=%6.2fus (%5.1f GB/s out)  DN=%6.2fus (%5.1f GB/s out)\n",
+                label, ne, nf, us_gu, (double) gu_out_bytes / (us_gu * 1e3),
+                us_dn, (double) dn_out_bytes / (us_dn * 1e3));
+
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    for (uint8_t* p : d_blobs) cudaFree(p);
+    cudaFree(d_gu16);
+    cudaFree(d_dn16);
+}
+
 void run_bench() {
+    bench_dequant(kFitqTypeBase + 4, kFitqTypeBase + 6, 5120, 2304, "fq1p5/fq2");
+    bench_dequant(kFitqTypeBase + 7, kFitqTypeBase + 8, 5120, 2304, "fq2p5/fq3");
+    bench_dequant(kFitqTypeBase + 10, kFitqTypeBase + 14, 5120, 2304, "fq4/fq6");
     bench_dense(kFitqTypeBase + 10, 1280, 32768, 1, 5, "wq_b_fq4", 40);
     bench_dense(kFitqTypeBase + 13, 1280, 32768, 1, 5, "wq_b_fq5p5", 40);
     bench_dense(kFitqTypeBase + 14, 1280, 32768, 1, 5, "wq_b_fq6", 40);
@@ -981,6 +1050,10 @@ int main(int argc, char** argv) {
     ok = check_grouped_then_dense(kFitqPlain8, kFitqTypeBase + 14, 256, 128, 8, 256, 17) && ok;
     ok = check_experts_and_dequant(kFitqTypeBase + 4, kFitqTypeBase + 6, 256, 128) && ok;
     ok = check_experts_and_dequant(kFitqTypeBase + 10, kFitqTypeBase + 14, 256, 128) && ok;
+    for (int i = 0; i < kFitqCodeCount; ++i) {
+        if (i == 4 || i == 6 || i == 10 || i == 14) continue;
+        ok = check_experts_and_dequant(kFitqTypeBase + i, kFitqTypeBase + i, 256, 128) && ok;
+    }
     ok = check_experts_v8(256, 128) && ok;
     return ok ? 0 : 1;
 }
