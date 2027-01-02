@@ -55,6 +55,9 @@ struct EngramArgs {
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream);
 
+/// Dequantize `n_rows` FITQ 2.0 packedrow Engram rows (types 260..274: 2B F16 scale + 4*W B streams) to FP32 `dst`.
+void engram_dequant_fitq_f32(int row_type, float unit, const uint8_t* src, int64_t n_rows, float* dst, void* stream);
+
 /// Hash constants of the Engram row lookup (the pack's meta.engram and the GGUF's token map).
 struct EngramHashParams {
     int n_gram = 4;                       ///< longest n-gram

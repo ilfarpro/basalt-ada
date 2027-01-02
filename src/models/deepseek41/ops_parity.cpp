@@ -4,11 +4,13 @@
 // microbench lines.
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -336,6 +338,116 @@ int main() {
     Dev<int32_t> dw(kMaxWords);
     dstest::bench_line("copy_words 18 to host", dstest::bench_stream_us([&](void* s) { copy_words(dw.p, dwh, 18, s); }),
                        18.0 * 4);
+    // copy_ids_and_weights: bitwise match of both ids and weights, untouched tail.
+    {
+        float* dfh = nullptr;
+        float* fh = mapped<float>(kMaxWords, &dfh);
+        for (int n : {1, 6, 18, 36, 48}) {
+            std::vector<int32_t> ids((size_t) n);
+            std::vector<float> ws((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                ids[(size_t) i] = (int32_t) (g() & 0x7fffffff);
+                ws[(size_t) i] = 0.05f * (float) (i + 1) - 0.3f;
+            }
+            Dev<int32_t> dids(ids);
+            Dev<float> dws(ws);
+            std::fill(wh, wh + kMaxWords, -1);
+            std::fill(fh, fh + kMaxWords, -999.f);
+            copy_ids_and_weights(dids.p, dwh, dws.p, dfh, n, st);
+            check(cudaStreamSynchronize(st), "copy_ids_and_weights sync");
+            const bool ids_ok = std::memcmp(wh, ids.data(), ids.size() * sizeof(int32_t)) == 0 &&
+                                std::all_of(wh + n, wh + kMaxWords, [](int32_t e) { return e == -1; });
+            const bool w_ok = std::memcmp(fh, ws.data(), ws.size() * sizeof(float)) == 0 &&
+                              std::all_of(fh + n, fh + kMaxWords, [](float f) { return f == -999.f; });
+            std::printf("copy_ids_and_weights %2d: ids %s, w %s\n", n, ids_ok ? "bitwise" : "DIFFER",
+                        w_ok ? "bitwise" : "DIFFER");
+            v.expect(ids_ok && w_ok, "copy_ids_and_weights matches ids and weights bitwise with untouched tail");
+        }
+        cudaFreeHost(fh);
+    }
+
+    // weighted_sum_rows_f32 (CPU) + weighted_sum_row_ptrs / weighted_sum_window (GPU float4 & scalar fallback).
+    {
+        for (int n : {kN, 5123}) {
+            for (int count = 1; count <= 6; ++count) {
+                std::vector<std::vector<float>> rows((size_t) count);
+                std::vector<const float*> ptrs((size_t) count);
+                std::vector<float> ws((size_t) count);
+                for (int k = 0; k < count; ++k) {
+                    rows[(size_t) k] = dstest::randn((size_t) n, 100 + count * 13 + k);
+                    ptrs[(size_t) k] = rows[(size_t) k].data();
+                    ws[(size_t) k] = 0.1f * (float) (k + 1) - 0.25f;
+                }
+                std::vector<float> got((size_t) n, 0.f);
+                basalt::kernels::cpu::weighted_sum_rows_f32(got.data(), ptrs.data(), ws.data(), count, n);
+                double max_err = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    double ref = 0.0;
+                    for (int k = 0; k < count; ++k) ref += (double) ws[(size_t) k] * (double) rows[(size_t) k][(size_t) i];
+                    max_err = std::max(max_err, std::fabs((double) got[(size_t) i] - ref));
+                }
+                v.expect(max_err < 1e-5, "cpu weighted_sum_rows_f32 matches FP64 reference");
+            }
+        }
+        std::printf("cpu weighted_sum_rows_f32 (count=1..6, n=5120/5123): ok\n");
+
+        auto check_wsum_gpu = [&](int T, int n, bool use_null_hs) {
+            constexpr int K = 6;
+            const std::vector<float> all = dstest::randn((size_t) T * K * n, 300 + T * 7 + n);
+            const std::vector<float> add = dstest::randn((size_t) T * n, 400 + T);
+            const std::vector<float> w = dstest::randn((size_t) T * K, 500 + T);
+            Dev<float> dall(all), dadd(add), dw(w), dout((size_t) T * n);
+            std::vector<float> hs_host((size_t) T * n, 0.f);
+            uint64_t hmask = 0;
+            WindowRowPtrs wrp{};
+            for (int t = 0; t < T; ++t) {
+                const bool reduce_t = use_null_hs && (t % 2 == 0);
+                if (reduce_t) {
+                    hmask |= (1ull << t);
+                    const float* srcs[3] = {
+                        all.data() + (size_t) (t * K + 1) * n,
+                        all.data() + (size_t) (t * K + 3) * n,
+                        all.data() + (size_t) (t * K + 4) * n,
+                    };
+                    const float ws[3] = {w[(size_t) (t * K + 1)], w[(size_t) (t * K + 3)], w[(size_t) (t * K + 4)]};
+                    basalt::kernels::cpu::weighted_sum_rows_f32(hs_host.data() + (size_t) t * n, srcs, ws, 3, n);
+                }
+                for (int k = 0; k < K; ++k) {
+                    const int r = t * K + k;
+                    const bool is_null = reduce_t && (k == 1 || k == 3 || k == 4);
+                    wrp.p[r] = is_null ? nullptr : dall.p + (size_t) r * n;
+                }
+            }
+            Dev<float> dhs(hs_host);
+            if (T == 1) {
+                RowPtrs rp{};
+                for (int k = 0; k < K; ++k) rp.p[k] = wrp.p[k];
+                weighted_sum_row_ptrs(rp, dw.p, K, n, dout.p, st, dadd.p, hmask ? dhs.p : nullptr);
+            } else {
+                weighted_sum_window(wrp, dw.p, T, K, n, dout.p, st, dadd.p, hmask ? dhs.p : nullptr, hmask);
+            }
+            check(cudaStreamSynchronize(st), "wsum parity sync");
+            const std::vector<float> got = dout.down();
+            double max_err = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < n; ++i) {
+                    double ref = (double) add[(size_t) t * n + i];
+                    for (int k = 0; k < K; ++k)
+                        ref += (double) w[(size_t) (t * K + k)] * (double) all[(size_t) (t * K + k) * n + i];
+                    max_err = std::max(max_err, std::fabs((double) got[(size_t) t * n + i] - ref));
+                }
+            }
+            std::printf("wsum gpu T=%d n=%d null+host_sum=%d: max_err=%.3e\n", T, n, use_null_hs ? 1 : 0, max_err);
+            v.expect(max_err < 1e-5, "weighted_sum gpu matches FP64 reference");
+        };
+        for (int T : {1, 6}) {
+            for (int n : {kN, 5122}) {
+                check_wsum_gpu(T, n, false);
+                check_wsum_gpu(T, n, true);
+            }
+        }
+    }
+
     Dev<float> bdst((size_t) 16 * 4 * kN);
     for (int N : {2304, kN}) {
         for (int T : {1, 6, 8}) {
