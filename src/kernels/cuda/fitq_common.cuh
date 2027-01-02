@@ -288,6 +288,7 @@ struct FitqV4Lane<CodeIdx, true>
         }
     }
 
+    template <bool ApplyXor = true>
     __device__ __forceinline__ uint32_t pack_step(uint32_t st, uint32_t fw) const {
         using T = FitqTraits<CodeIdx>;
         const uint32_t A = st * k0;
@@ -310,8 +311,33 @@ struct FitqV4Lane<CodeIdx, true>
         } else {
             p = (uint32_t) T::sc * cw + (uint32_t) T::delta * fw;
         }
-        if constexpr (T::xor_s8) p ^= 0x80808080u;
+        if constexpr (ApplyXor && T::xor_s8) p ^= 0x80808080u;
         return p;
+    }
+
+    // Decodes half of a 16x16 tile (rows 8*Half + (lane>>2), cols 4*(lane&3)+0..3) as unsigned packed bytes.
+    template <int Half>
+    __device__ __forceinline__ uint32_t decode_tile_half(const uint32_t* w, int lane) const {
+        using T = FitqTraits<CodeIdx>;
+        constexpr uint32_t M = 0xFFFFFFFFu;
+        const int wi = (Half == 0) ? wi0 : this->get_wi1(wi0);
+        const int lwi = (Half == 0) ? lwi0 : this->get_lwi1(lwi0);
+        const int off = (Half == 0) ? off0 : this->get_off1(off0);
+        if constexpr (T::W <= 32) {
+            const uint32_t w_reg = (T::W == 32 || lane < T::W) ? __ldcs(w + lane) : 0u;
+            uint32_t st = __funnelshift_l(__shfl_sync(M, w_reg, lwi), __shfl_sync(M, w_reg, wi), off);
+            if constexpr (T::L == 24) st >>= 8;
+            return pack_step<false>(st, fine_step<Half>(w_reg, lane, T::wc));
+        } else {
+            const uint32_t wc_reg = (lane < T::wc) ? __ldcs(w + lane) : 0u;
+            uint32_t wf_reg = 0u;
+            if constexpr (T::f_bits > 0) {
+                wf_reg = (lane < (T::W - T::wc)) ? __ldcs(w + T::wc + lane) : 0u;
+            }
+            uint32_t st = __funnelshift_l(__shfl_sync(M, wc_reg, lwi), __shfl_sync(M, wc_reg, wi), off);
+            if constexpr (T::L == 24) st >>= 8;
+            return pack_step<false>(st, fine_step_direct<Half>(wf_reg, lane + Half * 32));
+        }
     }
 
     __device__ __forceinline__ void decode_from_reg(uint32_t wc_reg, uint32_t wf_reg, int lane,
@@ -504,6 +530,20 @@ struct FitqLoLane<CodeIdx, true> {
         const uint32_t st1 = __funnelshift_l(lo1, hi1, off1);
         out0 = pack_lo(st0);
         out1 = pack_lo(st1);
+    }
+
+    // Decodes half of a 16x16 tile (rows 8*Half + (lane>>2), cols 4*(lane&3)+0..3) as unsigned packed bytes.
+    template <int Half>
+    __device__ __forceinline__ uint32_t decode_tile_half(const uint32_t* w, int lane) const {
+        using T = FitqTraits<CodeIdx>;
+        const uint32_t w_reg = (lane < T::W) ? __ldcs(w + lane) : 0u;
+        const int wi = (Half == 0) ? (int) (idx & 0xFFu) : (int) ((idx >> 16) & 0xFFu);
+        const int off = (Half == 0) ? (int) ((idx >> 8) & 0xFFu) : (int) (idx >> 24);
+        const int lwi = (wi + 1 < T::wc) ? (wi + 1) : 0;
+        const uint32_t hi = __shfl_sync(0xFFFFFFFFu, w_reg, wi);
+        const uint32_t lo = __shfl_sync(0xFFFFFFFFu, w_reg, lwi);
+        const uint32_t st = __funnelshift_l(lo, hi, off);
+        return pack_lo(st);
     }
 
     __device__ __forceinline__ void decode_pair(const uint32_t* w_kt0, int lane, uint32_t (&a)[4]) const {
