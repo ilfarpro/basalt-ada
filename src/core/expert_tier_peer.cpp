@@ -15,8 +15,11 @@
 
 namespace basalt::core {
 
-int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const {
-    if (!p.any_per_expert || peers_.empty()) return 0;
+void ExpertTier::plan_compact_peers(OpenProbe& p, const std::vector<int>& rank_offset,
+                                    core::policy::PeerBlocks& out_blocks, std::vector<int>& out_counts) const {
+    out_blocks = blocks_;
+    out_counts.assign((size_t) n_layers_, 0);
+    if (!p.any_per_expert || peers_.empty()) return;
     if (p.ranked_bytes.empty()) {
         p.ranked_bytes.resize((size_t) n_layers_);
         for (int l = 0; l < n_layers_; ++l) {
@@ -34,16 +37,24 @@ int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_of
                 eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
         }
     }
+    constexpr uint64_t kPeerAllocSlack = 2ull << 20;
     const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
     std::vector<uint64_t> base_res(eff_room.size(), 0);
     std::vector<uint64_t> fetch_res(eff_room.size(), 0);
     for (size_t c = 0; c < eff_room.size(); ++c) {
         base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
-        fetch_res[c] = base_res[c] + fetch_need;
+        fetch_res[c] = base_res[c] + fetch_need + kPeerAllocSlack;
     }
-    int n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_);
-    if (n <= 0) n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, base_res, n_expert_);
-    return n;
+    if (peers_.size() > 1) {
+        int h_uni = 0;
+        core::policy::PeerBlocks nb =
+            core::policy::split_compact_peer_blocks(p.ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_, h_uni);
+        if (h_uni <= 0)
+            nb = core::policy::split_compact_peer_blocks(p.ranked_bytes, rank_offset, eff_room, base_res, n_expert_, h_uni);
+        if (h_uni > 0) out_blocks = std::move(nb);
+    }
+    out_counts = core::policy::compact_peer_layer_slots(out_blocks, p.ranked_bytes, rank_offset, eff_room, fetch_res,
+                                                        base_res, n_expert_, s_.layer_weights);
 }
 
 // Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.

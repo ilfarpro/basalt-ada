@@ -90,7 +90,6 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
-        const core::policy::Homes hl{homes_.main, peer_n(l), ram_n(l), file_n(l)};
         int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         double stripe_share = 0.0;
         const bool uniform = !peer_compact_ && !has_per_expert(l);
@@ -209,8 +208,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     held_experts.push_back(e);
                     held_sizes.push_back(all_bytes.back());
                 }
+                const core::policy::Homes hl{homes_.main, peer_n(l), ram_n(l), file_n(l)};
                 for (int r = 0; r < n_expert_; ++r) {
-                    const auto at = core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r);
+                    const auto at = core::policy::place_of_rank(hl, homes_.main > 0 ? 0 : (int) base_n(l), r);
                     if (at == core::policy::Place::Ram || at == core::policy::Place::File)
                         off_gpu_bytes.push_back(blob_bytes_at(l, ranked(l, r)));
                 }

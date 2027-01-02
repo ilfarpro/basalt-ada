@@ -410,7 +410,8 @@ private:
     int copies_in(const OpenProbe& p, uint64_t room) const;
     int main_homes_in(const OpenProbe& p, uint64_t room) const;
     uint64_t cold_ram_bytes(int homed) const;
-    int peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const;
+    void plan_compact_peers(OpenProbe& p, const std::vector<int>& rank_offset, core::policy::PeerBlocks& out_blocks,
+                            std::vector<int>& out_counts) const;
     bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
     bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
                      uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
