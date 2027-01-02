@@ -42,7 +42,7 @@ __device__ __forceinline__ void load_plain8_block128_swizzled(const uint8_t* w_b
         const int idx = i * 32 + lane;
         const int row = idx >> 3;
         const int vec = idx & 7;
-        uint4 v = __ldg(reinterpret_cast<const uint4*>(w_band + (size_t) row * (size_t) n_in + kblk) + vec);
+        uint4 v = __ldcs(reinterpret_cast<const uint4*>(w_band + (size_t) row * (size_t) n_in + kblk) + vec);
         v.x ^= 0x80808080u;
         v.y ^= 0x80808080u;
         v.z ^= 0x80808080u;
@@ -94,13 +94,13 @@ __device__ __forceinline__ void write_band_epilogue(const float* s_row_band, flo
     }
 }
 
-template <int CodeIdx, bool SplitK = false>
-__device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, const float* s_row_band, float unit,
-                                                     const int8_t* a_base, const float* sc_base,
-                                                     const int32_t* sa_base, int n_in, int act_stride_k, int t0,
-                                                     int n_tok, float* y_base, int ld_y, int r_base,
-                                                     KSplitRedSmem& red, int warp, int lane,
-                                                     int ks = 0, int n_ks = 1) {
+template <int CodeIdx, bool SplitK = false, bool SingleWarp = false>
+__device__ __forceinline__ void fitq_band_kloop(const uint32_t* w_band, const float* s_row_band, float unit,
+                                                const int8_t* a_base, const float* sc_base,
+                                                const int32_t* sa_base, int n_in, int act_stride_k, int t0,
+                                                int n_tok, float* y_base, int ld_y, int r_base,
+                                                KSplitRedSmem* red, int warp, int lane,
+                                                int ks = 0, int n_ks = 1) {
     using T = FitqTraits<CodeIdx>;
     const int n_blocks = n_in / kHad;
     const int n_sc_blocks = act_stride_k / kHad;
@@ -114,11 +114,138 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float b0 = 0.0f, b1 = 0.0f;
-    const int blk0 = SplitK ? (ks * kRowsWarps + warp) : warp;
-    const int blk_step = SplitK ? (kRowsWarps * n_ks) : kRowsWarps;
-    for (int blk = blk0; blk < n_blocks; blk += blk_step) {
-        int32_t isum[4] = {0, 0, 0, 0};
-        if constexpr (T::W <= 16) {
+    const int blk0 = SingleWarp ? 0 : (SplitK ? (ks * kRowsWarps + warp) : warp);
+    const int blk_step = SingleWarp ? 1 : (SplitK ? (kRowsWarps * n_ks) : kRowsWarps);
+    if constexpr (CodeIdx >= 5 && T::W == 32) {
+        const uint32_t* w_lane = w_band + lane;
+        for (int blk = blk0; blk < n_blocks; blk += blk_step) {
+            int32_t isum[4] = {0, 0, 0, 0};
+            const uint32_t* wb = w_lane + (size_t) (blk * 8) * (size_t) T::W;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t wr[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    wr[i] = __ldcs(wb + (h * 4 + i) * 32);
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int p = h * 2 + q;
+                    const int kt0 = blk * 8 + p * 2;
+                    uint32_t af[4];
+                    v4.decode_from_reg(wr[2 * q], wr[2 * q], lane, 0, T::wc, af[0], af[1]);
+                    v4.decode_from_reg(wr[2 * q + 1], wr[2 * q + 1], lane, 0, T::wc, af[2], af[3]);
+                    uint32_t bx0 = 0u, bx1 = 0u;
+                    if (tok_ok) {
+                        const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
+                        bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                        bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
+                    }
+                    mma_s8_m16n8k32(isum, af, bx0, bx1);
+                }
+            }
+            const float s0 = c0_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
+            const float s1 = c1_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
+            acc[0] = fmaf((float) isum[0], s0, acc[0]);
+            acc[1] = fmaf((float) isum[1], s1, acc[1]);
+            acc[2] = fmaf((float) isum[2], s0, acc[2]);
+            acc[3] = fmaf((float) isum[3], s1, acc[3]);
+            if (c0_ok) b0 = fmaf(s0, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk), b0);
+            if (c1_ok) b1 = fmaf(s1, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk), b1);
+        }
+    } else if constexpr (CodeIdx >= 5 && T::W > 16 && T::W < 32) {
+        const uint32_t* w_lane = w_band + lane;
+        uint32_t cw0 = 0u, cw1 = 0u;
+        if (blk0 < n_blocks) {
+            const uint32_t* p0 = w_lane + (size_t) (blk0 * 8) * (size_t) T::W;
+            cw0 = (lane < T::W) ? __ldcs(p0) : 0u;
+            cw1 = (lane < T::W) ? __ldcs(p0 + T::W) : 0u;
+        }
+        for (int blk = blk0; blk < n_blocks; blk += blk_step) {
+            int32_t isum[4] = {0, 0, 0, 0};
+            const uint32_t* wb = w_lane + (size_t) (blk * 8) * (size_t) T::W;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                uint32_t nw0 = 0u, nw1 = 0u;
+                if (p < 3) {
+                    const uint32_t* pn = wb + (p + 1) * 2 * T::W;
+                    nw0 = (lane < T::W) ? __ldcs(pn) : 0u;
+                    nw1 = (lane < T::W) ? __ldcs(pn + T::W) : 0u;
+                } else if (blk + blk_step < n_blocks) {
+                    const uint32_t* pn = w_lane + (size_t) ((blk + blk_step) * 8) * (size_t) T::W;
+                    nw0 = (lane < T::W) ? __ldcs(pn) : 0u;
+                    nw1 = (lane < T::W) ? __ldcs(pn + T::W) : 0u;
+                }
+                const int kt0 = blk * 8 + p * 2;
+                uint32_t af[4];
+                v4.decode_from_reg(cw0, cw0, lane, 0, T::wc, af[0], af[1]);
+                v4.decode_from_reg(cw1, cw1, lane, 0, T::wc, af[2], af[3]);
+                uint32_t bx0 = 0u, bx1 = 0u;
+                if (tok_ok) {
+                    const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
+                    bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                    bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
+                }
+                mma_s8_m16n8k32(isum, af, bx0, bx1);
+                cw0 = nw0;
+                cw1 = nw1;
+            }
+            const float s0 = c0_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
+            const float s1 = c1_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
+            acc[0] = fmaf((float) isum[0], s0, acc[0]);
+            acc[1] = fmaf((float) isum[1], s1, acc[1]);
+            acc[2] = fmaf((float) isum[2], s0, acc[2]);
+            acc[3] = fmaf((float) isum[3], s1, acc[3]);
+            if (c0_ok) b0 = fmaf(s0, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk), b0);
+            if (c1_ok) b1 = fmaf(s1, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk), b1);
+        }
+    } else if constexpr (T::W > 32) {
+        const uint32_t* w_lane = w_band + lane;
+        auto load_pair3 = [&](const uint32_t* p_lane, uint32_t& r0, uint32_t& r1, uint32_t& r2) {
+            r0 = __ldcs(p_lane);
+            r1 = __ldcs(p_lane + 32);
+            r2 = (2 * T::W == 96 || lane < (2 * T::W - 64)) ? __ldcs(p_lane + 64) : 0u;
+        };
+        uint32_t cw0 = 0u, cw1 = 0u, cw2 = 0u;
+        if (blk0 < n_blocks) {
+            load_pair3(w_lane + (size_t) (blk0 * 8) * (size_t) T::W, cw0, cw1, cw2);
+        }
+        for (int blk = blk0; blk < n_blocks; blk += blk_step) {
+            int32_t isum[4] = {0, 0, 0, 0};
+            const uint32_t* wb = w_lane + (size_t) (blk * 8) * (size_t) T::W;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                uint32_t nw0 = 0u, nw1 = 0u, nw2 = 0u;
+                if (p < 3) {
+                    load_pair3(wb + (p + 1) * 2 * T::W, nw0, nw1, nw2);
+                } else if (blk + blk_step < n_blocks) {
+                    load_pair3(w_lane + (size_t) ((blk + blk_step) * 8) * (size_t) T::W, nw0, nw1, nw2);
+                }
+                const int kt0 = blk * 8 + p * 2;
+                uint32_t af[4];
+                v4.decode_pair_from_3reg(cw0, cw1, cw2, lane, af);
+                uint32_t bx0 = 0u, bx1 = 0u;
+                if (tok_ok) {
+                    const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
+                    bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                    bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
+                }
+                mma_s8_m16n8k32(isum, af, bx0, bx1);
+                cw0 = nw0;
+                cw1 = nw1;
+                cw2 = nw2;
+            }
+            const float s0 = c0_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
+            const float s1 = c1_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
+            acc[0] = fmaf((float) isum[0], s0, acc[0]);
+            acc[1] = fmaf((float) isum[1], s1, acc[1]);
+            acc[2] = fmaf((float) isum[2], s0, acc[2]);
+            acc[3] = fmaf((float) isum[3], s1, acc[3]);
+            if (c0_ok) b0 = fmaf(s0, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk), b0);
+            if (c1_ok) b1 = fmaf(s1, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk), b1);
+        }
+    } else {
+        for (int blk = blk0; blk < n_blocks; blk += blk_step) {
+            int32_t isum[4] = {0, 0, 0, 0};
             const uint32_t* wb = w_band + (size_t) (blk * 8) * (size_t) T::W + lane;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -146,73 +273,50 @@ __device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, con
                     mma_s8_m16n8k32(isum, af, bx0, bx1);
                 }
             }
-        } else if constexpr (CodeIdx >= 5 && T::W <= 32) {
-            const uint32_t* wb = w_band + (size_t) (blk * 8) * (size_t) T::W + lane;
+            const float s0 = c0_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
+            const float s1 = c1_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
+            acc[0] = fmaf((float) isum[0], s0, acc[0]);
+            acc[1] = fmaf((float) isum[1], s1, acc[1]);
+            acc[2] = fmaf((float) isum[2], s0, acc[2]);
+            acc[3] = fmaf((float) isum[3], s1, acc[3]);
+            if (c0_ok) b0 = fmaf(s0, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk), b0);
+            if (c1_ok) b1 = fmaf(s1, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk), b1);
+        }
+    }
+    if constexpr (SingleWarp) {
+        write_band_epilogue<false>(s_row_band, unit, T::c_eff, acc, b0, b1, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
+    } else {
+        if (warp > 0) {
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                uint32_t wr[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    wr[i] = (T::W == 32 || lane < T::W) ? __ldcs(wb + (h * 4 + i) * T::W) : 0u;
-#pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    const int p = h * 2 + q;
-                    const int kt0 = blk * 8 + p * 2;
-                    uint32_t af[4];
-                    v4.decode_from_reg(wr[2 * q], wr[2 * q], lane, 0, T::wc, af[0], af[1]);
-                    v4.decode_from_reg(wr[2 * q + 1], wr[2 * q + 1], lane, 0, T::wc, af[2], af[3]);
-                    uint32_t bx0 = 0u, bx1 = 0u;
-                    if (tok_ok) {
-                        const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
-                        bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
-                        bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
-                    }
-                    mma_s8_m16n8k32(isum, af, bx0, bx1);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int kt0 = blk * 8 + p * 2;
-                uint32_t af[4];
-                decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, &lo, af);
-                uint32_t bx0 = 0u, bx1 = 0u;
-                if (tok_ok) {
-                    const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
-                    bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
-                    bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
-                }
-                mma_s8_m16n8k32(isum, af, bx0, bx1);
+            for (int i = 0; i < 4; ++i) red->acc[warp - 1][lane][i] = acc[i];
+            if (gid == 0) {
+                red->b[warp - 1][tid * 2 + 0] = b0;
+                red->b[warp - 1][tid * 2 + 1] = b1;
             }
         }
-        const float s0 = c0_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
-        const float s1 = c1_ok ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
-        acc[0] = fmaf((float) isum[0], s0, acc[0]);
-        acc[1] = fmaf((float) isum[1], s1, acc[1]);
-        acc[2] = fmaf((float) isum[2], s0, acc[2]);
-        acc[3] = fmaf((float) isum[3], s1, acc[3]);
-        if (c0_ok) b0 = fmaf(s0, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk), b0);
-        if (c1_ok) b1 = fmaf(s1, (float) __ldg(sa_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk), b1);
-    }
-    if (warp > 0) {
+        __syncthreads();
+        if (warp == 0) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) red.acc[warp - 1][lane][i] = acc[i];
-        if (gid == 0) {
-            red.b[warp - 1][tid * 2 + 0] = b0;
-            red.b[warp - 1][tid * 2 + 1] = b1;
+            for (int w = 0; w < kRowsWarps - 1; ++w) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[i] += red->acc[w][lane][i];
+                b0 += red->b[w][tid * 2 + 0];
+                b1 += red->b[w][tid * 2 + 1];
+            }
+            write_band_epilogue<SplitK>(s_row_band, unit, T::c_eff, acc, b0, b1, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
         }
     }
-    __syncthreads();
-    if (warp == 0) {
-#pragma unroll
-        for (int w = 0; w < kRowsWarps - 1; ++w) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] += red.acc[w][lane][i];
-            b0 += red.b[w][tid * 2 + 0];
-            b1 += red.b[w][tid * 2 + 1];
-        }
-        write_band_epilogue<SplitK>(s_row_band, unit, T::c_eff, acc, b0, b1, valid_tok, t0, gid, tid, y_base, ld_y, r_base);
-    }
+}
+
+template <int CodeIdx, bool SplitK = false>
+__device__ __forceinline__ void fitq_band_ksplit_cta(const uint32_t* w_band, const float* s_row_band, float unit,
+                                                     const int8_t* a_base, const float* sc_base,
+                                                     const int32_t* sa_base, int n_in, int act_stride_k, int t0,
+                                                     int n_tok, float* y_base, int ld_y, int r_base,
+                                                     KSplitRedSmem& red, int warp, int lane,
+                                                     int ks = 0, int n_ks = 1) {
+    fitq_band_kloop<CodeIdx, SplitK, false>(w_band, s_row_band, unit, a_base, sc_base, sa_base, n_in, act_stride_k,
+                                            t0, n_tok, y_base, ld_y, r_base, &red, warp, lane, ks, n_ks);
 }
 
 template <int CodeIdx, int NT>
@@ -308,14 +412,14 @@ __device__ __forceinline__ void plain8_band_ksplit_cta(const uint8_t* w_band, co
             uint32_t bx0 = 0u, bx1 = 0u;
             if (tok_ok) {
                 const int8_t* ar = a_base + (size_t) (t0 + gid) * (size_t) act_stride_k + k0;
-                bx0 = *reinterpret_cast<const uint32_t*>(ar + tid * 4);
-                bx1 = *reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4);
+                bx0 = __ldg(reinterpret_cast<const uint32_t*>(ar + tid * 4));
+                bx1 = __ldg(reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4));
             }
             mma_s8_m16n8k32(isum, af, bx0, bx1);
         }
         __syncwarp();
-        const float s0 = (tid * 2 + 0 < valid_tok) ? sc_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk] : 0.0f;
-        const float s1 = (tid * 2 + 1 < valid_tok) ? sc_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk] : 0.0f;
+        const float s0 = (tid * 2 + 0 < valid_tok) ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk) : 0.0f;
+        const float s1 = (tid * 2 + 1 < valid_tok) ? __ldg(sc_base + (size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk) : 0.0f;
         acc[0] = fmaf((float) isum[0], s0, acc[0]);
         acc[1] = fmaf((float) isum[1], s1, acc[1]);
         acc[2] = fmaf((float) isum[2], s0, acc[2]);
@@ -446,6 +550,29 @@ __device__ __forceinline__ void fitq_dense_decode_stage(unsigned bx, unsigned by
                                           a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
                                           grp * a.n_out + band_in_g * 16, red, warp, lane,
                                           SplitK ? (int) bz : 0, SplitK ? (int) gz : 1);
+}
+
+template <int CodeIdx>
+__device__ __forceinline__ void fitq_dense_decode_wpb_stage(unsigned bx, unsigned by, unsigned tx,
+                                                            FitqDenseRowsArgs a) {
+    pdl_wait();
+    constexpr int kWpbWarps = 2;
+    using T = FitqTraits<CodeIdx>;
+    const int warp = (int) (tx >> 5), lane = (int) (tx & 31);
+    const int t0 = (int) by * 8;
+    if (t0 >= a.T) return;
+    const int bands_per_group = a.n_out / 16;
+    const int band_global = (int) bx * kWpbWarps + warp;
+    if (band_global >= a.n_groups * bands_per_group) return;
+    const int grp = band_global / bands_per_group, band_in_g = band_global % bands_per_group;
+    const uint32_t* w_band = reinterpret_cast<const uint32_t*>(a.w) +
+                             (size_t) band_global * (size_t) (a.n_in / 16) * (size_t) T::W;
+    fitq_band_kloop<CodeIdx, false, true>(w_band, a.s_row + band_global * 16, a.unit,
+                                          a.act.a + (size_t) grp * (size_t) a.n_in,
+                                          a.act.scale + (size_t) (grp * a.n_in / kHad),
+                                          a.act.sum_a + (size_t) (grp * a.n_in / kHad),
+                                          a.n_in, a.act_stride_k, t0, a.T - t0, a.y, a.n_groups * a.n_out,
+                                          grp * a.n_out + band_in_g * 16, nullptr, 0, lane, 0, 1);
 }
 
 template <int CodeIdx, int NT>

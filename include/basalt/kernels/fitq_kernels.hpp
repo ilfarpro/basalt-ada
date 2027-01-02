@@ -167,7 +167,17 @@ void fitq_dense_grouped_then_dense(int a_type, const cpu::FitqMatHeader& a_hdr, 
 /// Deterministic split-K factor (2) for small-band decode dense GEMMs to fill all SMs while preserving IEEE-754
 /// commutativity (a + b == b + a) for bitwise decode invariance.
 inline int fitq_dense_decode_split_k(int bands, int n_in, int T) {
-    return (T <= 8 && bands > 0 && bands <= 160 && (n_in / 128) >= 8) ? 2 : 1;
+    if (T > 8 || bands <= 0) return 1;
+    const int n_blocks = n_in / 128;
+    if (bands <= 160 && n_blocks >= 8) return 2;
+    if (bands <= 320 && n_blocks >= 16) return 2;
+    return 1;
+}
+
+/// Tall-skinny decode matrices (e.g. wq_b: 2048 bands, n_in=1280 = 10 K-blocks) suffer warp load imbalance
+/// under 4-warp K-split and already have abundant band parallelism: assign 1 warp per band (zero SMEM/barriers).
+inline bool fitq_dense_decode_warp_per_band(int bands, int n_in, int T) {
+    return T <= 8 && bands >= 512 && (n_in / 128) <= 16;
 }
 
 bool fitq_launch_rows_lo(int type, const FitqExpertRowsArgs& a, void* stream);
