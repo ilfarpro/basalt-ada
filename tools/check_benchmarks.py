@@ -350,6 +350,8 @@ def list_runs(root):
             problems.append(f"{rel}: only model folders belong directly in {RUNS_DIR}/")
             continue
         for name in sorted(os.listdir(d)):
+            if name.startswith("."):
+                continue  # placeholders such as .gitkeep keep empty model folders in git
             full = os.path.join(d, name)
             if os.path.isfile(full) and re.fullmatch(r"[0-9a-f]{%d}\.json" % ID_LEN, name):
                 found.append((f"{rel}/{name}", full))

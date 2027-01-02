@@ -79,7 +79,7 @@ function drawBench(c,d){
   x.font='400 24px "Geist Mono"';x.fillStyle="#7E8993";x.fillText("tok/s",L+404,y);});
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
  x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
- x.textAlign="right";x.fillText("basaltllm.com",W-L,592);x.textAlign="left";
+ x.textAlign="right";x.fillText("github.com/ilfarpro/basalt-ada",W-L,592);x.textAlign="left";
 }
 
 function drawBest(c,d){
@@ -100,7 +100,7 @@ function drawBest(c,d){
  x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";if(d.cpu)x.fillText(d.cpu,L,522);
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
  x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
- x.textAlign="right";x.fillText("basaltllm.com",W-L,592);x.textAlign="left";
+ x.textAlign="right";x.fillText("github.com/ilfarpro/basalt-ada",W-L,592);x.textAlign="left";
 }
 
 /* The playful card, the Switch style button's other look: the pixel Salty on a trading card, one of six poses at random. His pictures and the ground
@@ -176,7 +176,7 @@ function drawSaltyCard(c, d, k) {
  if (d.build) { const vx = L + 44 + x.measureText("Basalt").width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
  // the site in the bottom-right corner, over the glow
  x.save(); x.textAlign = "right"; x.shadowColor = "rgba(0,0,0,.85)"; x.shadowBlur = 6; x.font = '400 15px "Geist Mono"'; x.fillStyle = "#E9ECEE";
- x.fillText("basaltllm.com", W - 40, 587); x.restore();
+ x.fillText("github.com/ilfarpro/basalt-ada", W - 40, 587); x.restore();
 }
 // him over the card without him (`under`): only his cell is drawn anew
 function drawSaltyFrame(c, under, d, k, frame) {

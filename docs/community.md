@@ -1,6 +1,8 @@
 # Community runs
 
-[basaltllm.com/community](https://basaltllm.com/community/) lists benchmark runs submitted by users, all taken with the same preset so the rows compare. Each run is one file, `docs/community/runs/<model>/<id>.json`, and the preset all of them share is `docs/community/preset.json`. When a run lands on `main`, an action copies the files into the table the page reads, so a merged run shows up within minutes.
+[basaltllm.com/community](https://basaltllm.com/community/) lists the benchmark runs submitted to the upstream repository [`jesdga95/basalt`](https://github.com/jesdga95/basalt), all taken with the same preset so the rows compare. Each run is one file, `docs/community/runs/<model>/<id>.json`, and the preset all of them share is `docs/community/preset.json`. When an upstream run lands on its `main`, an action copies the files into the table the page reads, so a merged run shows up within minutes.
+
+**This fork collects its own runs here, not upstream.** Submit a pull request to `ilfarpro/basalt-ada`, never to `jesdga95/basalt`: upstream checks the engine commit each row records against its own `main`, so a build of this fork - any Ada (sm_89) run included - can never be accepted there. A run merged into this fork lives in this repository's `docs/community/runs` and does not appear on basaltllm.com.
 
 ## Add your run
 
@@ -8,11 +10,11 @@
 
    The bench starts the engine once per measurement, shows load progress on stderr, writes its row under `docs/community/runs/` and prints it. GPU 0 runs alone by default. For more cards, list the main card first and give a mode, for example `--gpu 0,1 --gpu-mode peer` or `--gpu 0,1 --gpu-mode split --gpu-share 3,1`. Where the driver enumerates an older card first - a Blackwell card with an `-DPEER_ADA=ON` peer - put the Blackwell card first (`CUDA_VISIBLE_DEVICES=1` or `CUDA_VISIBLE_DEVICES=1,0`) because the harness samples power and clocks from the first visible card while it measures. The row records power and sampled clocks for each card the engine identifies, including peers. See [GPUs](configuration/gpus.md) for the modes and shares each model supports.
 2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `--notes TEXT` (up to 200 characters, no links, `@` or markup) is optional; you can also add or edit `notes` in the JSON file by hand.
-3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file. It keeps the existing `notes` unless you provide new ones with `--notes`. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
+3. Review the new file under `docs/community/runs/`, commit it and open a pull request against `ilfarpro/basalt-ada` (see the note above: keep runs of this fork out of `jesdga95/basalt`). The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file. It keeps the existing `notes` unless you provide new ones with `--notes`. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
 
 ### From a release archive
 
-Release archives omit `docs/community/` and `tools/check_benchmarks.py`. Clone the repository at your release tag and pass `--community-dir CLONE/docs/community` to `basalt-bench --community`. Run the checker and commit the row from that clone, then open a pull request from your fork. The archive alone cannot submit a run.
+Release archives omit `docs/community/` and `tools/check_benchmarks.py`. Clone the repository at your release tag and pass `--community-dir CLONE/docs/community` to `basalt-bench --community`. Run the checker and commit the row from that clone, then open a pull request from your fork against `ilfarpro/basalt-ada` - not `jesdga95/basalt`, whose gate rejects a commit that is not on its `main`. The archive alone cannot submit a run.
 
 The row records the executable version (`engine_version`) and commit, the registered model name
 (`model`), the weight format (`quant`) and the KV cache format (`kv`). UD packs that mix expert
